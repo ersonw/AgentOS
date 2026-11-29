@@ -23,6 +23,10 @@
 #include <glob.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <sys/ioctl.h>
 #include <linux/uinput.h>
 #include <linux/input.h>
@@ -71,6 +75,27 @@ static void env_from_cmdline(void)
     }
 }
 
+
+/* 循环回路上电：initramfs 里没人跑 systemd/networkd，lo 默认是 DOWN。
+ * 引擎 bind 127.0.0.1 能成功（bind 不看 lo），但 PID1 用 connect() 探活会拿到
+ * ENETUNREACH —— 表现就是"引擎 pid 一直存活、端口却在监听、客户端永远连不上"。
+ * 不引 iproute2，直接 IOCTL 拉起 lo，真机上同样适用。 */
+static int bring_up_lo(void)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, "lo", IFNAMSIZ - 1);
+    int r = -1;
+    if (ioctl(fd, SIOCGIFFLAGS, &ifr) == 0) {
+        ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
+        r = ioctl(fd, SIOCSIFFLAGS, &ifr);
+    }
+    close(fd);
+    return r;
+}
+
 static int try_mount(const char *src, const char *dst)
 {
     if (access(dst, F_OK) != 0) mkdir(dst, 0755);
@@ -90,19 +115,27 @@ static int try_mount(const char *src, const char *dst)
 
 static const char *first_model(char *buf, size_t cap)
 {
-    DIR *d = opendir("/models");
+    /* 真实机器上模型可能在：initramfs 内 /models、安装后的 /opt/agentos/models、
+     * 或者 MODELS 分区挂载点。逐个试，全部落空才报缺模型——否则会把"目录没挂上"
+     * 误判成"没模型"，UI 停在推理中而串口一片寂静（本轮踩的就是这个）。 */
+    static const char *dirs[] = { "/models", "/opt/agentos/models", "/var/agent/models", "/" };
     buf[0] = 0;
-    if (!d) return NULL;
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        size_t l = strlen(e->d_name);
-        if (l > 5 && !strcmp(e->d_name + l - 5, ".gguf")) {
-            snprintf(buf, cap, "/models/%s", e->d_name);
-            break;
+    for (size_t i = 0; i < sizeof(dirs)/sizeof(dirs[0]); i++) {
+        DIR *d = opendir(dirs[i]);
+        if (!d) { logline("model dir %s 打不开（errno）", dirs[i]); continue; }
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            size_t l = strlen(e->d_name);
+            if (l > 5 && !strcmp(e->d_name + l - 5, ".gguf")) {
+                snprintf(buf, cap, "%s/%s", dirs[i], e->d_name);
+                break;
+            }
         }
+        closedir(d);
+        if (buf[0]) { logline("模型 = %s", buf); return buf; }
+        logline("model dir %s 里没有 .gguf", dirs[i]);
     }
-    closedir(d);
-    return buf[0] ? buf : NULL;
+    return NULL;
 }
 
 static void sanitize(char *s)   /* 去掉 
@@ -345,11 +378,18 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
         return;
     }
 
+    logline("submit_turn enter model=%s", model);
     engine_set_logger(eng_log_bridge);   /* 引擎日志并进串口，真机上唯一可见窗口 */
     long wait_ms = 120000;
     const char *w = getenv("AGO_ENGINE_WAIT");
     if (w) wait_ms = atol(w);
-    if (!g_ep_ready && engine_start(&g_ep, model, 4, wait_ms) != 0) {
+    /* 线程数按真实核数走：真机上 4 线程硬编码在 2 核机器上就是自伤 */
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    if (ncpu > 8) ncpu = 8;   /* 0.5B 模型用不到更多线程，超过只会抢核 */
+    int threads = (int)ncpu;
+    logline("engine_start 调用（wait=%ld ms, threads=%d）", wait_ms, threads);
+    if (!g_ep_ready && engine_start(&g_ep, model, threads, wait_ms) != 0) {
         /* 失败必须上串口：只写进 /tmp/.srv.log 的话，真机上根本看不到 */
         logline("engine start FAILED status=%d（详见 /tmp/.srv.log、/tmp/.exec_err）", engine_reap(&g_ep));
         { FILE *sf = fopen("/tmp/.srv.log", "r");
@@ -497,17 +537,9 @@ int main(int argc, char **argv)
     (void)argc; (void)argv;
     env_from_cmdline();
     int is_pid1 = (getpid() == 1);
-
-/* AGO_SHELL=1：把 PID1 换成 /dev/ttyS1 上的 busybox sh。
-     * 真机上唯一能在 guest 内部取证的手段（QEMU 的 sendkey 送不到 evdev，已实测） */
-    if (getenv("AGO_SHELL")) {
-        int c = open("/dev/ttyS1", O_RDWR);
-        if (c >= 0) { dup2(c, 0); dup2(c, 1); dup2(c, 2); close(c); }
-        logline("AGO_SHELL: 切到 /dev/ttyS1 上的 shell");
-        execl("/bin/sh", "sh", "-i", (char *)NULL);
-        logline("exec /bin/sh 失败");
-    }
-
+    { FILE *cf = fopen("/proc/cmdline", "r"); char cb[512] = "?"; size_t n = 0;
+      if (cf) { n = fread(cb, 1, sizeof(cb)-1, cf); cb[n] = 0; fclose(cf); }
+      logline("cmdline=%.300s", cb); }
 
 
     /* PID1 不读 /etc/profile，环境变量必须在这里设给子进程继承 */
@@ -533,6 +565,21 @@ int main(int argc, char **argv)
             logline("devpts mount failed");
         try_mount("/dev/disk/by-label/DATA", "/var/agent");
         try_mount("/dev/disk/by-label/MODELS", "/models");
+        logline("lo 上电 %s", bring_up_lo() == 0 ? "ok" : "失败");
+        /* AGO_SHELL=1：fork 一个子 shell 挂到 /dev/ttyS1（QEMU -serial pty 接宿主 pty）。
+         * 早先的版本直接把 PID1 exec 成 sh，导致 PID1 自己的串口日志全丢——所以改成子进程，
+         * 主机日志照旧走 ttyS0，同时留一条可交互通道做 guest 内取证。 */
+        if (getenv("AGO_SHELL")) {
+            pid_t sh = fork();
+            if (sh == 0) {
+                setsid();
+                int c = open("/dev/ttyS1", O_RDWR);
+                if (c >= 0) { dup2(c, 0); dup2(c, 1); dup2(c, 2); close(c); }
+                execl("/bin/sh", "sh", "-i", (char *)NULL);
+                _exit(127);
+            }
+            logline("AGO_SHELL: 子 shell pid=%d 挂在 /dev/ttyS1", (int)sh);
+        }
     }
 
     /* 字体与输入法表：按候选目录探测，缺哪个报哪个 */

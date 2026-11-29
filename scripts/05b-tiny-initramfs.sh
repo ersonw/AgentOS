@@ -39,13 +39,16 @@ for a in sh ls cat mount umount mkdir ps dmesg sleep echo insmod lsmod reboot po
 done
 
 echo "[3/5] 装 agent-init（静态 PID1）"
-sudo install -m 755 "$SRC/build/agent-init-static" "$TINY/opt/agentos/bin/agent-init"
 sudo ln -sf /opt/agentos/bin/agent-init "$TINY/init"
 
 echo "[4/5] 装 payload（引擎 + 全部后端变体 + 字体词表）"
 sudo cp -a "$PAYLOAD/bin/." "$TINY/opt/agentos/bin/"
 sudo cp -a "$PAYLOAD/share/." "$TINY/opt/agentos/share/"
 sudo cp -a "$PAYLOAD/lib/." "$TINY/opt/agentos/lib/" 2>/dev/null || true
+# 关键顺序：payload/bin 里也有一份 agent-init，必须先拷 payload 再装 PID1，
+# 否则鲜活编译出来的 PID1 会被 payload 里的旧副本覆盖（本轮两次探针"没印出来"的真因）
+sudo install -m 755 "$SRC/build/agent-init-static" "$TINY/opt/agentos/bin/agent-init"
+cmp -s "$SRC/build/agent-init-static" "$TINY/opt/agentos/bin/agent-init" || { echo "装进镜像的 agent-init 与 build 产物不一致"; exit 1; }
 
 # glibc：llama-server 是动态链接，init 自己是静态的
 for so in $(ldd "$PAYLOAD/bin/llama-server" 2>/dev/null | grep -oE '/[^ ()]+' | sort -u || true); do

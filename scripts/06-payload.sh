@@ -18,6 +18,11 @@ OUT=${1:-$ROOT/build/payload}
 echo "== 组装 payload =="
 mkdir -p "$OUT/bin" "$OUT/lib/backends/base" "$OUT/share"
 
+# payload/bin 就是安装后的 /opt/agentos/bin，必须放最新 PID1，
+# 否则 05b 先拷 payload 再装 init 的旧顺序会把新鲜二进制盖掉
+SRC_BUILD="$(dirname "$0")/../build/agent-init-static"
+if [ -x "$SRC_BUILD" ]; then install -m 755 "$SRC_BUILD" "$OUT/bin/agent-init"; else echo "缺 $SRC_BUILD（先 make init）"; exit 1; fi
+
 # 1) 引擎二进制与运行库（静态 libstdc++ 之外的部分）
 for f in llama-server llama-cli; do
     [ -x "$SRC/$f" ] && cp -f "$SRC/$f" "$OUT/bin/"
