@@ -1,156 +1,216 @@
-/* engine.c — 推理引擎带 pty 的驱动器
+/* engine.c — 引擎服务端（llama-server）驱动
  *
- * 为什么必须用 pty：llama.cpp 的 CLI 前端把界面写到 /dev/tty，
- * 而不是 stdout。没有控制终端时它一句都不打印（还会正常 exit 0），
- * 任何 popen/重定向都拿不到内容。给它一个 pty 既解决采集，
- * 也顺便拿到了逐字流式输出，正好喂给对话框。
+ * 走 HTTP 而不是抓 CLI 的终端画面：
+ *   llama-cli 是交互式 TUI，把内容写到 /dev/tty，还用 \r 原地重绘、
+ *   打印菜单和 banner，从 pty 里抠正文既脆又脏（实测过）。
+ *   llama-server 暴露 /v1/chat/completions，返回结构化 JSON，
+ *   同一套代码对 CPU / CUDA / HIP / Vulkan 后端全都适用，
+ *   以后接 MCP 工具调用也是这条通道。
  */
 #include "agentos.h"
 #include "engine.h"
 
-#include "pty.h"      /* 向后兼容头 */
-#include "termios.h"
-#include "sys/ioctl.h"
-#include "sys/wait.h"
-#include "fcntl.h"
-#include "poll.h"
-#include "errno.h"
-#include "stdio.h"
-#include "stdlib.h"
-#include "string.h"
-#include "unistd.h"
-
-#define MAX_READ 4096
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <errno.h>
+#include <sys/wait.h>
+#include <time.h>
 
 int g_eng_status = -999, g_eng_raw = 0;
 
-/* 去掉 ANSI 转义、回车、制表，只留可绘制的 UTF-8 文本 */
-static size_t scrub(const char *in, size_t n, char *out, size_t cap)
+static int port(void) { const char *e = getenv("AGO_ENGINE_PORT"); return e ? atoi(e) : 18765; }
+#define ENGINE "/opt/agentos/bin/llama-server"
+
+static int tcp_ready(int ms)
 {
-    size_t o = 0;
-    for (size_t i = 0; i < n && o + 1 < cap; i++) {
-        unsigned char c = (unsigned char)in[i];
-        if (c == 0x1b) {                       /* ESC [ ... m 之类，整段丢掉 */
-            i++;
-            if (i < n && in[i] == '[') {
-                i++;
-                while (i < n && !((in[i] >= 'A' && in[i] <= 'Z') || (in[i] >= 'a' && in[i] <= 'z'))) i++;
-            }
-            continue;
+    long spent = 0;
+    while (spent < ms) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd >= 0) {
+            struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port()),
+                                     .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+            if (connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0) { close(fd); return 0; }
+            close(fd);
         }
-        if (c == '\r') { out[o++] = '\n'; continue; }   /* 进度条是用 \r 覆写的，转成换行才不会丢内容 */
-        if (c == '\t') { out[o++] = ' '; continue; }
-        if (c == '\b') { if (o) o--; continue; }
-        out[o++] = (char)c;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 100 * 1000000L };
+        nanosleep(&ts, NULL);
+        spent += 100;
     }
-    out[o] = 0;
-    return o;
+    return -1;
 }
 
-/* 引擎输出的噪声行（进度条、日志、统计） */
-static int is_noise(const char *line)
+int engine_start(eng_proc_t *ep, const char *model, int threads, long timeout_ms)
 {
-    static const char *pat[] = {
-        "llama_", "ggml_", "load time", "load_tensors", "print_info", "init:",
-        "Prompt:", "Generation:", "Exiting", "Loading model", "AMX is not",
-        "available commands", "/read", "/glob", "/exit", "/help", "-h,",
-        "> ", NULL
-    };
-    for (int i = 0; pat[i]; i++) {
-        const char *p = strstr(line, pat[i]);
-        if (p) {
-            /* "> " 只允许出现在行首，避免误伤正文 */
-            if (pat[i][0] == '>' && p != line) continue;
-            return 1;
-        }
-    }
-    return 0;
-}
+    if (tcp_ready(100) == 0) return 0;          /* 已经有一份在跑，直接复用 */
 
-int engine_start(eng_proc_t *ep, const char *model, const char *prompt, int n_predict, int threads)
-{
-    char path[512];
-    snprintf(path, sizeof(path), "%s", "/opt/agentos/bin/llama-cli");
-
-    struct winsize ws = { .ws_row = 40, .ws_col = 120, .ws_xpixel = 0, .ws_ypixel = 0 };
-    int master = -1;
-    pid_t pid = forkpty(&master, NULL, NULL, &ws);
+    pid_t pid = fork();
     if (pid < 0) return -1;
-
     if (pid == 0) {
-        setenv("TERM", "dumb", 1);
-        setenv("NO_COLOR", "1", 1);
+        char tb[16], cb[16], pb[16];
+        snprintf(tb, sizeof(tb), "%d", threads);
+        snprintf(cb, sizeof(cb), "%d", 2048);
+        snprintf(pb, sizeof(pb), "%d", port());
         char *argv[] = {
-            path,
-            "-m", (char *)model,
-            "-p", (char *)prompt,
-            "-n", NULL, "-t", NULL,
-            "--no-warmup", "--no-display-prompt", "-st", "--no-perf", "--log-disable",
+            ENGINE, "-m", (char *)model,
+            "--host", "127.0.0.1", "--port", pb,
+            "-t", tb, "-c", cb, "-np", "1",
+            "--no-warmup", "--no-webui", "--log-disable",
             NULL
         };
-        char nb[16], tb[16];
-        snprintf(nb, sizeof(nb), "%d", n_predict);
-        snprintf(tb, sizeof(tb), "%d", threads);
-        argv[6] = nb; argv[8] = tb;   /* 下标必须对准 -n / -t 后面的 NULL 占位 */
-        execv(path, argv);
+        {   /* 引擎自己的日志留档，起来失败时能回看 */
+            int lf = open("/tmp/.srv.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (lf >= 0) { dup2(lf, 1); dup2(lf, 2); close(lf); }
+        }
+        execv(ENGINE, argv);
+        {   FILE *e = fopen("/tmp/.exec_err", "w"); if (e) { fprintf(e, "execv(%s) failed, errno=%d\n", ENGINE, errno); fclose(e); } }
         _exit(127);
     }
+    ep->pid = pid; ep->master = -1;
 
-    ep->master = master; ep->pid = pid;
+    if (tcp_ready((int)timeout_ms) != 0) {
+        g_eng_status = -2;
+        FILE *e = fopen("/tmp/.exec_err", "r");   /* 有就说明 exec 就没成功，不是慢 */
+        if (e) { char b[256]; if (fgets(b, sizeof(b), e)) fprintf(stderr, "[engine] %s", b); fclose(e); }
+        return -1;
+    }
+    g_eng_status = 0;
     return 0;
 }
 
-/* 读一块可显示文本；返回写入 out 的字节数，EOF 返回 -1 */
-int engine_read(eng_proc_t *ep, char *out, size_t cap)
+/* ---- 极简 HTTP/1.1 客户端（只处理 Content-Length 响应） ---- */
+
+static int http_buf(char *out, size_t cap, int used, const char *s, size_t n)
 {
-    char raw[MAX_READ];
-    ssize_t r = read(ep->master, raw, sizeof(raw));
-    if (r <= 0) return (r == 0) ? -1 : -2;
-    g_eng_raw += (int)r;
-    {   /* 原样留档，排查「有输出但被过滤光」时用 */
-        FILE *dbg = fopen("/tmp/.eng", "a");
-        if (dbg) { fwrite(raw, 1, (size_t)r, dbg); fclose(dbg); }
+    if (used + (int)n >= (int)cap) n = cap - used - 1;
+    memcpy(out + used, s, n);
+    return used + (int)n;
+}
+
+/* 从 JSON 里取 "content":"..."，处理 \" \n \\ 与 \uXXXX */
+static int json_content(const char *src, char *out, size_t cap)
+{
+    const char *p = strstr(src, "\"content\":\"");
+    if (!p) return -1;
+    p += 11;
+    size_t o = 0;
+    while (*p && o + 4 < cap) {
+        if (*p == '"') break;
+        if (*p == '\\') {
+            p++;
+            switch (*p) {
+            case 'n': out[o++] = '\n'; break;
+            case 't': out[o++] = ' ';  break;
+            case 'r': out[o++] = '\n'; break;
+            case 'u': {
+                unsigned v = 0;
+                for (int i = 1; i <= 4 && p[i]; i++) {
+                    v <<= 4;
+                    char c = p[i];
+                    v += (c >= '0' && c <= '9') ? (unsigned)(c - '0')
+                       : (c >= 'a' && c <= 'f') ? (unsigned)(c - 'a' + 10)
+                       : (unsigned)(c - 'A' + 10);
+                }
+                if (v >= 0x20) {   /* 控制字符丢掉 */
+                    if (v < 0x80) out[o++] = (char)v;
+                    else if (v < 0x800) { out[o++] = (char)(0xC0 | (v >> 6)); out[o++] = (char)(0x80 | (v & 0x3F)); }
+                    else { out[o++] = (char)(0xE0 | (v >> 12)); out[o++] = (char)(0x80 | ((v >> 6) & 0x3F)); out[o++] = (char)(0x80 | (v & 0x3F)); }
+                }
+                p += 4;
+                break;
+            }
+            default: out[o++] = *p; break;
+            }
+            p++;
+            continue;
+        }
+        out[o++] = *p++;
     }
-    return (int)scrub(raw, (size_t)r, out, cap);
+    out[o] = 0;
+    return (int)o;
 }
 
-int engine_reap(eng_proc_t *ep)
-{
-    int st = 0;
-    if (ep->master >= 0) { close(ep->master); ep->master = -1; }
-    waitpid(ep->pid, &st, 0);
-    g_eng_status = WIFEXITED(st) ? WEXITSTATUS(st) : -(WTERMSIG(st));
-    return g_eng_status;
-}
-
-/* 阻塞跑完一轮，把清洗后的正文拼到 out；返回正文字节数 */
 int engine_ask(eng_proc_t *ep, const char *model, const char *prompt,
                int n_predict, int threads, char *out, size_t cap, long timeout_ms)
 {
-    unlink("/tmp/.eng"); g_eng_raw = 0; g_eng_status = -999;
-    if (engine_start(ep, model, prompt, n_predict, threads) != 0) return -1;
-
-    size_t used = 0; char chunk[512]; long waited = 0;
-    struct pollfd pfd = { .fd = ep->master, .events = POLLIN };
-
-    while (waited < timeout_ms) {
-        int pr = poll(&pfd, 1, 100);
-        waited += 100;
-        if (pr <= 0) continue;
-        int n = engine_read(ep, chunk, sizeof(chunk));
-        if (n == -1) break;
-        if (n <= 0) continue;
-
-        /* 逐行过滤噪声，正文按行保留 */
-        char *save = NULL;
-        for (char *line = strtok_r(chunk, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-            if (!*line || is_noise(line)) continue;
-            size_t l = strlen(line);
-            if (used + l + 2 >= cap) break;
-            memcpy(out + used, line, l); used += l; out[used++] = '\n';
-        }
+    const char *w = getenv("AGO_ENGINE_WAIT");
+    long boot_wait = w ? atol(w) : 120000;   /* 首模型装载时间；TCG 无加速时会很长 */
+    if (engine_start(ep, model ? model : "", threads, boot_wait) != 0) {
+        snprintf(out, cap, "(引擎启动失败 status=%d)", g_eng_status);
+        return 0;
     }
-    out[used] = 0;
-    engine_reap(ep);
-    return (int)used;
+
+    char body[2048], req[4096];
+    /* 小模型对 markdown 很敏感，指令里明确要求纯文本 */
+    snprintf(body, sizeof(body),
+             "{\"model\":\"local\",\"temperature\":0.7,\"top_p\":0.9,\"max_tokens\":%d,"
+             "\"messages\":[{\"role\":\"system\",\"content\":\"你是 AgentOS 的内置助手，回答必须简短、口语化，不要 markdown。\"},"
+             "{\"role\":\"user\",\"content\":\"%s\"}]}", n_predict, prompt);
+    int blen = (int)strlen(body);
+
+    long wait_left = timeout_ms;
+    int attempt = 0;
+retry:
+    if (++attempt > 60) { snprintf(out, cap, "(引擎一直 503：装载未完成)"); return 0; }
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { snprintf(out, cap, "(socket 失败)"); return 0; }
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port()),
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    if (connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) {
+        close(fd); snprintf(out, cap, "(连不上引擎)"); return 0;
+    }
+
+    snprintf(req, sizeof(req),
+             "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+             "Content-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", blen);
+    int rl = (int)strlen(req);
+    if (write(fd, req, rl) != rl || write(fd, body, blen) != blen) {
+        close(fd); snprintf(out, cap, "(请求写入失败)"); return 0;
+    }
+
+    static char resp[65536];
+    int used = 0; long spent = 0;
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    while (spent < timeout_ms) {
+        int pr = poll(&pfd, 1, 100);
+        spent += 100;
+        if (pr <= 0) continue;
+        char buf[4096];
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        used = http_buf(resp, sizeof(resp), used, buf, (size_t)n);
+        g_eng_raw = used;
+        if (strstr(resp, "\"finish_reason\"")) break;
+    }
+    close(fd);
+    resp[used] = 0;
+
+    /* llama-server 在模型装载期间对请求回 503，这里等它装完再来 */
+    if (strstr(resp, "503") || strstr(resp, "Loading model")) {
+        struct timespec ts = { .tv_sec = 1, .tv_nsec = 0 };
+        nanosleep(&ts, NULL);
+        wait_left -= 1000;
+        if (wait_left > 0) goto retry;
+    }
+
+    int r = json_content(resp, out, cap);
+    if (r <= 0) {
+        snprintf(out, cap, "(引擎未返回内容) HTTP: %.200s", resp[0] ? resp : "空");
+        return 0;
+    }
+    char *s = out; while (*s == ' ' || *s == '\n') s++;
+    size_t l = strlen(s); while (l && (s[l-1] == ' ' || s[l-1] == '\n')) s[--l] = 0;
+    if (s != out) memmove(out, s, l + 1);
+    return (int)l;
 }
+
+int engine_read(eng_proc_t *ep, char *out, size_t cap) { (void)ep; (void)out; (void)cap; return -1; }
+int engine_reap(eng_proc_t *ep) { (void)ep; return g_eng_status; }

@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
-# 05b-tiny-initramfs.sh — 极简可启动镜像：busybox + 引擎 + 模型 + agent-init
+# 05b-tiny-initramfs.sh — 极简可启动镜像：busybox + payload（引擎/后端/字体）+ 模型 + agent-init
 #
-# 不复用 959MB 的 debootstrap rootfs，只装「跑得起来的那几十 MB」，
-# 这样 M1 验收（加电 → agent-init → 真推理）不依赖任何磁盘挂载。
+# 镜像里的布局就是正式安装后的布局：/opt/agentos/{bin,lib/backends,share}
+# 只装「跑得起来的那几十 MB」，不依赖任何磁盘挂载 —— 加电即进对话框。
 set -euo pipefail
 
+SRC=$(cd "$(dirname "$0")/.." && pwd)
 AGO=/home/user/agentos
-ENG=$AGO/rootfs/opt/agentos/bin
-SRC=/home/user/Doubao/chats/38457241502714370/agentos
+PAYLOAD=${PAYLOAD:-$SRC/build/payload}
 MODEL=${MODEL:-$AGO/models/qwen2.5-0.5b-instruct-q4_k_m.gguf}
-TINY=/tmp/ago-tiny
+TINY=${TINY:-/tmp/ago-tiny}
 OUT=${OUT:-$AGO/agentos-tiny.cpio.gz}
 
-echo "[1/4] 取 busybox"
+command -v cpio >/dev/null || { echo "缺 cpio（apt-get install cpio）"; exit 1; }
+[ -x "$PAYLOAD/bin/llama-server" ] || { echo "缺 payload：先跑 scripts/06-payload.sh"; exit 1; }
+
+echo "[1/5] 取 busybox（必须静态）"
 BB=$(command -v busybox || true)
 if [ -z "$BB" ] || ! file "$BB" | grep -q "statically linked"; then
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq busybox-static >/dev/null
@@ -20,29 +23,38 @@ if [ -z "$BB" ] || ! file "$BB" | grep -q "statically linked"; then
 fi
 file "$BB" | grep -q statically || { echo "busybox 不是静态链接"; exit 1; }
 
-echo "[2/4] 搭骨架"
+echo "[2/5] 搭骨架"
 sudo rm -rf "$TINY"
-sudo mkdir -p "$TINY"/{bin,dev,proc,sys,tmp,etc,opt/agentos/{bin,share},models}
+sudo mkdir -p "$TINY"/{bin,dev,proc,sys,tmp,etc,opt/agentos/{bin,share,lib/backends},models}
 sudo cp "$BB" "$TINY/bin/busybox"; sudo chmod 755 "$TINY/bin/busybox"
-for a in sh ls cat mount umount mkdir ps dmesg insmod sleep echo; do
+for a in sh ls cat mount umount mkdir ps dmesg sleep echo insmod lsmod reboot poweroff; do
   sudo ln -sf /bin/busybox "$TINY/bin/$a"
 done
 
-echo "[3/4] 装引擎与界面资源"
+echo "[3/5] 装 agent-init（静态 PID1）"
 sudo install -m 755 "$SRC/build/agent-init-static" "$TINY/opt/agentos/bin/agent-init"
 sudo ln -sf /opt/agentos/bin/agent-init "$TINY/init"
-sudo cp -a "$ENG"/llama-cli "$ENG"/lib*.so* "$TINY/opt/agentos/bin/" 2>/dev/null || true
-sudo cp -a "$SRC/font"/*.fnt "$SRC/font"/pinyin.tsv "$TINY/opt/agentos/share/"
-# glibc（llama-cli 是动态的，init 自己是静态的）
-for so in $(sudo chroot "$AGO/rootfs" ldd /opt/agentos/bin/llama-cli 2>/dev/null | grep -oE '/[^ ()]+' | sort -u || true); do
-  sudo mkdir -p "$TINY$(dirname "$so")"; sudo cp -aL "$AGO/rootfs$so" "$TINY$so" 2>/dev/null || true
+
+echo "[4/5] 装 payload（引擎 + 全部后端变体 + 字体词表）"
+sudo cp -a "$PAYLOAD/bin/." "$TINY/opt/agentos/bin/"
+sudo cp -a "$PAYLOAD/share/." "$TINY/opt/agentos/share/"
+sudo cp -a "$PAYLOAD/lib/." "$TINY/opt/agentos/lib/" 2>/dev/null || true
+
+# glibc：llama-server 是动态链接，init 自己是静态的
+for so in $(ldd "$PAYLOAD/bin/llama-server" 2>/dev/null | grep -oE '/[^ ()]+' | sort -u || true); do
+  [ -e "$so" ] || continue
+  sudo mkdir -p "$TINY$(dirname "$so")"
+  sudo cp -L "$so" "$TINY$so"
 done
-sudo cp -aL "$AGO/rootfs/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" "$TINY/lib/" 2>/dev/null || \
-sudo cp -aL "$AGO/rootfs/lib64/ld-linux-x86-64.so.2" "$TINY/lib64/" 2>/dev/null || true
+sudo mkdir -p "$TINY/lib64"
+sudo cp -L /lib64/ld-linux-x86-64.so.2 "$TINY/lib64/" 2>/dev/null || \
+sudo cp -L /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$TINY/lib/" 2>/dev/null || true
 
 if [ -f "$MODEL" ]; then
-  echo "[4/4] 塞模型 $(basename "$MODEL")"
+  echo "[5/5] 塞模型 $(basename "$MODEL")（$(du -h "$MODEL" | cut -f1)）"
   sudo cp "$MODEL" "$TINY/models/"
+else
+  echo "[5/5] 未找到模型 $MODEL（镜像里将出现『缺模型』提示）"
 fi
 
 ( cd "$TINY" && sudo find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -1 ) > "$OUT"

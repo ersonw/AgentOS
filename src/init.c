@@ -19,9 +19,22 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <stdarg.h>
+#include <dirent.h>
+#include <linux/input.h>
+#include "hw.h"
+#include "input.h"
 
 #define SHARE "/opt/agentos/share"
-#define ETICK() ((uint64_t)(clock() / (CLOCKS_PER_SEC / 1000)))
+/* 墙钟毫秒：clock() 只算 CPU 时间，等引擎时几乎不动，measured 会谎报 1ms */
+static uint64_t ETICK(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    static uint64_t base;              /* 用启动时刻做 0 点，日志更像人话 */
+    if (!base) base = now;
+    return now - base;
+}
 
 static void logline(const char *fmt, ...)
 {
@@ -31,6 +44,25 @@ static void logline(const char *fmt, ...)
     printf("\n");
     fflush(stdout);
     va_end(ap);
+}
+
+/* 内核命令行也能带参数：AGO_FRAME=1 AGO_KEYS="nihao SP ENTER"
+ * 这样服务器/虚拟机/无键盘机器都能被脚本化验证，不必依赖物理键盘。 */
+static void env_from_cmdline(void)
+{
+    FILE *f = fopen("/proc/cmdline", "r");
+    if (!f) return;
+    char buf[1024];
+    if (!fgets(buf, sizeof(buf), f)) { fclose(f); return; }
+    fclose(f);
+    char *save = NULL;
+    for (char *tk = strtok_r(buf, " \n", &save); tk; tk = strtok_r(NULL, " \n", &save)) {
+        if (strncmp(tk, "AGO_", 4) != 0) continue;
+        char *eq = strchr(tk, '=');
+        if (!eq) continue;
+        *eq = 0;
+        if (!getenv(tk)) setenv(tk, eq + 1, 1);
+    }
 }
 
 static int try_mount(const char *src, const char *dst)
@@ -81,10 +113,12 @@ static int probe_backends(char *summary, size_t cap)
     if (!first_model(model, sizeof(model))) { snprintf(summary, cap, "no-model"); return 0; }
     eng_proc_t ep; char out[512] = {0};
     /* 真跑 2 个 token 才算后端就绪；pty 缺失时这里拿不到正文，会返回 0 字节 */
-    int n = engine_ask(&ep, model, "hi", 2, 2, out, sizeof(out), 20000);
+    int n = engine_ask(&ep, model, "你好", 8, 4, out, sizeof(out), 600000);
+    int nthr = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (nthr < 1) nthr = 1;
     for (char *p = out; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
-    if (n > 0) { snprintf(summary, cap, "CPU x2 · %s", out); return 1; }
-    snprintf(summary, cap, "engine-fail n=%d exit=%d raw=%d", n, g_eng_status, g_eng_raw);
+    if (n > 0) { snprintf(summary, cap, "CPU x%d · ready", nthr); return 1; }
+    snprintf(summary, cap, "engine-fail n=%d exit=%d raw=%d %.160s", n, g_eng_status, g_eng_raw, out);
     FILE *df = fopen("/tmp/.eng", "r");
     char dl[256]; int dn = 0;
     while (df && fgets(dl, sizeof(dl), df) && dn < 12) {
@@ -96,11 +130,174 @@ static int probe_backends(char *summary, size_t cap)
     return 0;
 }
 
+/* 后端目录里真的有可加载的库才算数（防止路径存在但库没打进去） */
+static int dir_lib_count(const char *d)
+{
+    DIR *dp = opendir(d);
+    if (!dp) return 0;
+    struct dirent *e; int n = 0;
+    while ((e = readdir(dp))) {
+        if (!strncmp(e->d_name, "lib", 3) && strstr(e->d_name, ".so")) n++;
+    }
+    closedir(dp);
+    return n;
+}
+
+/* 把一段 UTF-8（一个候选词或一个字符）拼进输入行 */
+static void push_utf8(ui_state_t *s, const char *u)
+{
+    size_t l = strlen(s->input), add = strlen(u);
+    if (l + add >= sizeof(s->input)) return;
+    memcpy(s->input + l, u, add + 1);
+}
+
+static eng_proc_t g_ep;          /* 引擎进程只拉起一次，之后每轮复用 */
+static int        g_ep_ready = 0;
+
+/* 把输入行交给引擎，回答写进历史区 */
+static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
+{
+    if (!s->input[0]) return;
+    char q[256];
+    snprintf(q, sizeof(q), "%s", s->input);
+    char hdr[300];
+    snprintf(hdr, sizeof(hdr), "你> %s", q);
+    ui_hist_add(s, hdr, C_ACCENT);
+    s->input[0] = 0;
+    s->pinyin[0] = 0;
+    s->ncand = 0;
+    s->busy = 1;
+    ui_set_status(s, "推理中…");
+    if (have_font) ui_render(fb, tx, s);
+
+    char model[320];
+    if (!first_model(model, sizeof(model))) {
+        ui_hist_add(s, "AI> 未找到 GGUF 模型（/models 下放 *.gguf 即可）", C_WARN);
+        s->busy = 0; ui_set_status(s, "缺模型");
+        if (have_font) ui_render(fb, tx, s);
+        return;
+    }
+
+    long wait_ms = 120000;
+    const char *w = getenv("AGO_ENGINE_WAIT");
+    if (w) wait_ms = atol(w);
+    if (!g_ep_ready && engine_start(&g_ep, model, 4, wait_ms) != 0) {
+        ui_hist_add(s, "AI> 引擎启动失败（看 /tmp/.srv.log）", C_WARN);
+        s->busy = 0; ui_set_status(s, "引擎失败");
+        if (have_font) ui_render(fb, tx, s);
+        return;
+    }
+    g_ep_ready = 1;
+
+    enum { ACAP = 4096 };
+    char *A = calloc(1, ACAP);
+    if (!A) { s->busy = 0; return; }
+    long t0 = (long)ETICK();
+    engine_ask(&g_ep, model, q, 96, 4, A, ACAP, wait_ms);
+    long dt = (long)ETICK() - t0;
+    logline("chat done bytes=%zu dt=%ldms", strlen(A), dt);
+
+    /* 历史行有长度上限，长回答按句子切块，别让 UI 截掉后半段 */
+    if (A[0]) {
+        char chunk[220]; size_t cl = 0; int first = 1;
+        for (const char *p = A; *p; p++) {
+            size_t need = 1;
+            if ((unsigned char)*p >= 0xE0) need = 3;
+            else if ((unsigned char)*p >= 0xC0) need = 2;
+            if (cl + need + 8 >= sizeof(chunk) || *p == '\n') {
+                chunk[cl] = 0;
+                char line[240];
+                snprintf(line, sizeof(line), "%s%s", first ? "AI> " : "    ", chunk);
+                if (chunk[0]) ui_hist_add(s, line, C_TEXT);
+                first = 0; cl = 0;
+                if (*p == '\n') continue;
+            }
+            memcpy(chunk + cl, p, need); cl += need; p += need - 1;
+        }
+        chunk[cl] = 0;
+        if (cl) {
+            char line[240];
+            snprintf(line, sizeof(line), "%s%s", first ? "AI> " : "    ", chunk);
+            ui_hist_add(s, line, C_TEXT);
+        }
+    } else {
+        ui_hist_add(s, "AI> (引擎无输出)", C_WARN);
+    }
+    free(A);
+    s->busy = 0;
+    ui_set_status(s, "就绪 · %ld ms", dt);
+    if (have_font) ui_render(fb, tx, s);
+}
+
+static void ime_sync(ui_state_t *s, ime_t *im);
+
+/* 一个按键的完整处理：IME 组合、退格、候选上屏、回车提交。
+ * 键盘事件和脚本回放（AGO_KEYS）都走这里，路径只有一条。 */
+static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *tx,
+                         int have_font, int have_ime)
+{
+    if (code == KEY_ENTER || code == KEY_KPENTER) {
+        logline("ENTER input=\"%s\" pinyin=\"%s\"", s->input, s->pinyin);
+        submit_turn(s, fb, tx, have_font);
+        return;
+    }
+    if (code == KEY_BACKSPACE) {
+        if (s->pinyin[0]) { ime_backspace(im); ime_sync(s, im); }
+        else {
+            size_t l = strlen(s->input);
+            /* UTF-8 往回退一个完整字符，别把中文退成半截 */
+            while (l && ((unsigned char)s->input[l-1] & 0xC0) == 0x80) l--;
+            if (l) s->input[l-1] = 0;
+        }
+        if (have_font) ui_render(fb, tx, s);
+        return;
+    }
+    if (code == KEY_ESC) {
+        s->input[0] = 0; s->pinyin[0] = 0; s->ncand = 0;
+        ime_reset(im);
+        if (have_font) ui_render(fb, tx, s);
+        return;
+    }
+    /* 数字键选候选（1..9），没有候选时当普通字符 */
+    if (code >= KEY_1 && code <= KEY_9 && s->ncand) {
+        const char *r = ime_pick(im, code - KEY_1);
+        if (r) push_utf8(s, r);
+        ime_sync(s, im);
+        if (have_font) ui_render(fb, tx, s);
+        return;
+    }
+    unsigned char ch = input_key_char(code);
+    if (!ch) return;
+    if (ch >= 'a' && ch <= 'z' && have_ime) {
+        ime_feed(im, (char)ch);
+        ime_sync(s, im);
+    } else if (ch == ' ' && s->ncand) {
+        const char *r = ime_top(im);              /* 空格上屏首选 */
+        if (r) push_utf8(s, r);
+        ime_sync(s, im);
+    } else {
+        char one[2] = { (char)ch, 0 };
+        push_utf8(s, one);
+    }
+    if (have_font) ui_render(fb, tx, s);
+}
+
+/* 输入法状态同步到 UI（候选条要跟键盘一致） */
+static void ime_sync(ui_state_t *s, ime_t *im)
+{
+    snprintf(s->pinyin, sizeof(s->pinyin), "%s", im->buf);
+    s->ncand = im->ncand;
+    s->sel = im->sel;
+    for (int i = 0; i < im->ncand && i < 9; i++)
+        snprintf(s->cand[i], sizeof(s->cand[i]), "%s", im->cand[i]);
+}
+
 static void on_term(int sig) { (void)sig; logline("SIGTERM: 落盘并退出"); _exit(0); }
 
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv;
+    env_from_cmdline();
     int is_pid1 = (getpid() == 1);
 
     /* PID1 不读 /etc/profile，环境变量必须在这里设给子进程继承 */
@@ -175,13 +372,19 @@ int main(int argc, char **argv)
 
     text_t tx = { have_font ? &latin : NULL, have_font ? &cjk : NULL, C_TEXT };
     ui_state_t ui; ui_init(&ui);
-    snprintf(ui.model, sizeof(ui.model), "未加载模型");
+    {   /* 状态栏显示模型文件名，不带路径 */
+        char mb[320] = "未加载模型";
+        if (first_model(mb, sizeof(mb))) {
+            const char *b = strrchr(mb, '/'); b = b ? b + 1 : mb;
+            snprintf(ui.model, sizeof(ui.model), "%s", b);
+        } else snprintf(ui.model, sizeof(ui.model), "%s", mb);
+    }
     snprintf(ui.backend, sizeof(ui.backend), "%s", nb ? backends : "-");
     ui_set_status(&ui, "%s", is_pid1 ? "PID1 · agent loop 就绪" : "测试模式");
     ui_hist_add(&ui, "AI> AgentOS 已启动。输入 /model 选择模型，或 /pull 下载。", C_TEXT);
 
     /* 真对话：把一轮问答跑出来并放进对话框，然后导出一帧 PNG 留证 */
-    if (nb && getenv("AGO_FRAME")) {
+    if (nb && getenv("AGO_FRAME") && strcmp(getenv("AGO_FRAME"), "0")) {
         char model[320];
         if (first_model(model, sizeof(model))) {
             char Q[256] = "你好，用一句话介绍你自己";
@@ -208,7 +411,29 @@ int main(int argc, char **argv)
     }
     if (have_font) ui_render(&fb, &tx, &ui);
 
-    /* agent 主循环骨架：事件来自 stdin（串口/evdev），此处以心跳演示 */
+    /* ---- 硬件自适配：不猜，读机器上真实存在的 CPU 特性与显卡节点 ---- */
+    char bdir[256], bwhy[32], cpu[96];
+    hw_pick_backend(bdir, sizeof(bdir), bwhy, sizeof(bwhy));
+    hw_cpu_name(cpu, sizeof(cpu));
+    static const char *gname[] = { "无独显", "NVIDIA", "AMD", "Intel", "DRM/未识别" };
+    int nlib = dir_lib_count(bdir);
+    logline("hw cpu=\"%s\" tier=%d gpu=%s(%d) backend=%s libs=%d (%s)",
+            cpu, hw_cpu_tier(), gname[hw_gpu_kind()], hw_gpu_kind(), bdir, nlib, bwhy);
+    if (nlib >= 2) {                 /* 库不全就别改路径，免得把能跑的环境弄坏 */
+        setenv("GGML_BACKEND_PATH", bdir, 1);
+        /* 后端库可能在别的目录，动态链接器要能找到它 */
+        char lp[512];
+        snprintf(lp, sizeof(lp), "%s:/opt/agentos/bin:/usr/lib/x86_64-linux-gnu", bdir);
+        setenv("LD_LIBRARY_PATH", lp, 1);
+        logline("GGML_BACKEND_PATH=%s", bdir);
+    }
+
+    kbd_t kb;
+    int have_kbd = (input_open_kbd(&kb, getenv("AGO_KBD")) == 0);
+    if (have_kbd) logline("kbd ok [%s] %s", kb.name, kb.path);
+    else          logline("kbd none（无 /dev/input 或无键盘：退化为演示/串口模式）");
+
+    /* agent 审计骨架先跑一轮，确认能力位与哈希链在这台机器上正常 */
     agent_t ag; memset(&ag, 0, sizeof(ag));
     ag.cap_mask = CAP_FS_R | CAP_FS_W | CAP_SPAWN | CAP_HALT;
     audit_init(&ag.audit);
@@ -233,7 +458,54 @@ int main(int argc, char **argv)
     }
     if (hw) logline("fb 已输出到 /dev/fb0");
 
-    logline("idle（真实实现中此处阻塞在事件队列）");
+    /* ---- 无键盘环境（服务器/CI/串口机）的确定性回放：
+     * AGO_KEYS="ni SP hao SP ENTER" 逐个喂进同一条处理链，
+     * 让输入法→提交→引擎→渲染 这条链路在没有物理键盘时也能被验证 ---- */
+    const char *keys = getenv("AGO_KEYS");
+    if (keys && have_font) {
+        char buf[512];
+        snprintf(buf, sizeof(buf), "%s", keys);
+        for (char *c = buf; *c; c++) if (*c == ',') *c = ' ';   /* 内核命令行里用逗号分隔 */
+        char *save = NULL;
+        for (char *tk = strtok_r(buf, " ", &save); tk; tk = strtok_r(NULL, " ", &save)) {
+            int code = 0;
+            if (!strcmp(tk, "ENTER"))      code = KEY_ENTER;
+            else if (!strcmp(tk, "BS"))    code = KEY_BACKSPACE;
+            else if (!strcmp(tk, "ESC"))   code = KEY_ESC;
+            else if (!strcmp(tk, "SP"))    code = KEY_SPACE;
+            else if (tk[0] >= 'a' && tk[0] <= 'z' && !tk[1]) code = KEY_A + (tk[0] - 'a');
+            else if (tk[0] == '0' && !tk[1]) code = KEY_0;
+            else if (tk[0] >= '1' && tk[0] <= '9' && !tk[1]) code = KEY_1 + (tk[0] - '1');
+            if (!code && tk[0] >= 'a' && tk[0] <= 'z') {
+                /* 连续字母（如 nihao）按一次一键拆开喂，模拟真实打字 */
+                for (const char *c = tk; *c; c++) {
+                    key_dispatch(KEY_A + (*c - 'a'), &ui, &ime, &fb, &tx, have_font, have_ime);
+                    usleep(20000);
+                }
+                continue;
+            }
+            if (!code) continue;
+            key_dispatch(code, &ui, &ime, &fb, &tx, have_font, have_ime);
+            usleep(20000);
+        }
+        fb_write_ppm(&fb, "/tmp/agentos-frame.ppm", 1);
+        logline("keys replay done hist=%d", ui.hist.n);
+    }
+
+    /* ---- 真·对话框事件循环：键盘 → 输入法 → 引擎 → 渲染 ---- */
+    if (have_kbd && have_font) {
+        ui_set_status(&ui, "就绪 · 回车发送 %s", bwhy);
+        ui_render(&fb, &tx, &ui);
+        logline("interactive ready（键盘 %s）", kb.name);
+        for (;;) {
+            int code = input_poll_key(&kb);
+            if (!code) { usleep(3000); continue; }
+            key_dispatch(code, &ui, &ime, &fb, &tx, have_font, have_ime);
+        }
+    }
+
+    logline("idle（无键盘输入源，主循环空转等信号）");
+    if (!is_pid1) return 0;          /* 测试模式下跑完演示就退出，别吊着 */
     for (;;) pause();
     return 0;
 }

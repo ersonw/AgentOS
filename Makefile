@@ -5,8 +5,8 @@ CFLAGS  ?= -O2 -Wall -Wextra -std=c99
 CPPFLAGS ?= -D_GNU_SOURCE
 LDFLAGS ?=
 
-SRC := src/fb.c src/font.c src/ui.c src/ime.c src/audit.c src/agent.c
-HDR := src/agentos.h src/ui.h
+SRC := src/fb.c src/font.c src/ui.c src/ime.c src/audit.c src/agent.c src/hw.c src/input.c src/engine.c
+HDR := src/agentos.h src/ui.h src/engine.h src/hw.h src/input.h
 BUILD := build
 
 TTF_LATIN ?= /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf
@@ -57,7 +57,10 @@ demo: $(BUILD)/ui_demo
 abi: $(BUILD)/abi_test
 	./$(BUILD)/abi_test
 
-init: $(BUILD)/agent-init
+init: $(BUILD)/agent-init $(BUILD)/agent-init-static
+
+$(BUILD)/agent-init-static: src/init.c $(SRC) $(HDR) | $(BUILD)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -static -o $@ src/init.c $(SRC) $(LDFLAGS)
 
 test: abi
 	@echo "== init 冒烟（非 PID1 测试模式）=="

@@ -1,0 +1,59 @@
+#!/bin/bash
+# 06-payload.sh — 把引擎、库、字体、后端组装成一份「可搬运的 payload」
+#
+# 产出目录布局（可直接是 /opt/agentos，也可以是镜像里的 /opt/agentos）：
+#   payload/bin/llama-server, llama-cli          # 引擎
+#   payload/bin/lib*.so*                          # 引擎依赖（RPATH=$ORIGIN）
+#   payload/lib/backends/base/                    # 纯 v1 基线 CPU 后端（老 CPU 也能跑）
+#   payload/lib/backends/avx2/  avx512/           # 更新的 ISA 后端（03-engine.sh 产）
+#   payload/lib/backends/cuda|hip|vulkan/         # GPU 后端（有工具链时产）
+#   payload/share/*.fnt, pinyin.tsv, charfreq.tsv # 字体与词表
+#   payload/lib/backends/manifest.json            # 各变体说明
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ROOT=$(pwd)
+SRC=${SRC_ENGINE:-/home/user/agentos/llama.cpp/build-base/bin}
+OUT=${1:-$ROOT/build/payload}
+
+echo "== 组装 payload =="
+mkdir -p "$OUT/bin" "$OUT/lib/backends/base" "$OUT/share"
+
+# 1) 引擎二进制与运行库（静态 libstdc++ 之外的部分）
+for f in llama-server llama-cli; do
+    [ -x "$SRC/$f" ] && cp -f "$SRC/$f" "$OUT/bin/"
+done
+shopt -s nullglob
+for so in "$SRC"/lib*.so*; do cp -f "$so" "$OUT/bin/"; done
+# 有些构建把库放在 ../lib
+for so in "$SRC"/../lib/lib*.so*; do [ -e "$so" ] && cp -f "$so" "$OUT/bin/"; done
+shopt -u nullglob
+
+# 2) 基线后端单独一份：运行时按 CPUID 决定要不要换到更强的变体
+for so in "$OUT/bin"/libggml-cpu*.so* "$OUT/bin"/libggml-base*.so*; do
+    [ -e "$so" ] && cp -f "$so" "$OUT/lib/backends/base/"
+done
+cp -f "$OUT/bin/libggml.so"* "$OUT/lib/backends/base/" 2>/dev/null || true
+
+# 3) 字体与词表
+cp -f "$ROOT"/font/*.fnt "$OUT/share/" 2>/dev/null || true
+cp -f "$ROOT"/font/pinyin.tsv "$OUT/share/" 2>/dev/null || true
+cp -f "$ROOT"/font/charfreq.tsv "$OUT/share/" 2>/dev/null || true
+
+# 4) 清单：让 init 能凭事实判断哪个变体可用，而不是猜
+cat > "$OUT/lib/backends/manifest.json" <<JSON
+{
+  "schema": 1,
+  "variants": [
+    {"name": "base",   "require": "x86-64-v1", "files": "libggml-cpu*.so"},
+    {"name": "avx2",   "require": "avx2",      "files": "libggml-cpu*.so"},
+    {"name": "avx512", "require": "avx512f",   "files": "libggml-cpu*.so"},
+    {"name": "cuda",   "require": "/dev/nvidia0", "files": "libggml-cuda*.so"},
+    {"name": "hip",    "require": "/sys drm vendor 0x1002", "files": "libggml-hip*.so"},
+    {"name": "vulkan", "require": "/dev/dri/renderD128", "files": "libggml-vulkan*.so"}
+  ],
+  "engine": "llama-server /v1/chat/completions"
+}
+JSON
+
+echo "-- payload: $(du -sh "$OUT" | cut -f1)  $(find "$OUT" -type f | wc -l) 个文件"
+ls -1 "$OUT/bin" | head -8
