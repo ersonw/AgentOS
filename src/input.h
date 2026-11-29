@@ -7,6 +7,8 @@ typedef struct {
     int fd;
     char name[64];
     char path[64];
+    int  pend[64];       /* 待处理键码：一次 read 拿到多个事件，不能只留最后一个 */
+    int  npend;
 } kbd_t;
 
 int           input_open_kbd(kbd_t *kb, const char *force_path);  /* 成功返回 0 */

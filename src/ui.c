@@ -16,7 +16,7 @@ static const char *strip_role(const char *txt, const char **role, uint32_t *rc)
 {
     if (strncmp(txt, "你> ", 4) == 0) { *role = "你> "; *rc = C_ACCENT; return txt + 4; }
     if (strncmp(txt, "AI> ", 5) == 0) { *role = "AI> "; *rc = C_TEXT;  return txt + 5; }
-    if (strncmp(txt, "◆ ", 3) == 0)   { *role = "◆ ";   *rc = C_WARN;  return txt + 3; }
+    if (strncmp(txt, "* ", 2) == 0)   { *role = "* ";   *rc = C_WARN;  return txt + 2; }
     *role = NULL; return txt;
 }
 

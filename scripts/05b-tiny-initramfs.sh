@@ -50,6 +50,25 @@ sudo mkdir -p "$TINY/lib64"
 sudo cp -L /lib64/ld-linux-x86-64.so.2 "$TINY/lib64/" 2>/dev/null || \
 sudo cp -L /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$TINY/lib/" 2>/dev/null || true
 
+# 内核模块：只挑键盘/显示链路要用的几个（Debian 里它们是 =m）
+KREL=${KREL:-6.1.0-50-amd64}
+KMOD=${KMOD:-/home/user/agentos/rootfs/lib/modules}
+if [ -d "$KMOD/$KREL" ]; then
+  echo "装内核模块（evdev / usbhid / xhci）"
+  for f in drivers/input/evdev.ko drivers/input/misc/uinput.ko drivers/hid/hid.ko drivers/hid/usbhid/usbhid.ko \
+           drivers/usb/core/usbcore.ko drivers/usb/common/usb-common.ko \
+           drivers/usb/host/xhci-hcd.ko drivers/usb/host/xhci-pci.ko \
+           drivers/usb/host/ehci-hcd.ko drivers/usb/host/ehci-pci.ko; do
+    src="$KMOD/$KREL/kernel/$f"
+    if [ -f "$src" ]; then
+      sudo mkdir -p "$TINY/lib/modules/$KREL/kernel/$(dirname "$f")"
+      sudo cp -L "$src" "$TINY/lib/modules/$KREL/kernel/$f"
+    fi
+  done
+  sudo cp -L "$KMOD/$KREL/modules.dep" "$TINY/lib/modules/$KREL/" 2>/dev/null || true
+  sudo mkdir -p "$TINY/sys"; echo "  模块 $(sudo find "$TINY/lib/modules" -name '*.ko' | wc -l) 个"
+fi
+
 if [ -f "$MODEL" ]; then
   echo "[5/5] 塞模型 $(basename "$MODEL")（$(du -h "$MODEL" | cut -f1)）"
   sudo cp "$MODEL" "$TINY/models/"

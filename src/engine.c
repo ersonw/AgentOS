@@ -27,8 +27,27 @@
 
 int g_eng_status = -999, g_eng_raw = 0;
 
+#include <stdarg.h>
+static void log_eng(const char *fmt, ...)
+{
+    va_list ap; va_start(ap, fmt);
+    fputs("[engine] ", stderr);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+}
+
 static int port(void) { const char *e = getenv("AGO_ENGINE_PORT"); return e ? atoi(e) : 18765; }
-#define ENGINE "/opt/agentos/bin/llama-server"
+#define ENGINE_DEFAULT "/opt/agentos/bin/llama-server"
+
+/* 引擎路径可用 AGO_ENGINE 覆盖：换引擎、换目录、或做故障注入测试都用它，
+ * 不写死路径就不会出现"装在别处就起不来" */
+static const char *engine_path(void)
+{
+    const char *e = getenv("AGO_ENGINE");
+    return (e && *e) ? e : ENGINE_DEFAULT;
+}
+#define ENGINE engine_path()
 
 static int tcp_ready(int ms)
 {
@@ -113,10 +132,23 @@ int engine_start(eng_proc_t *ep, const char *model, int threads, long timeout_ms
     }
     ep->pid = pid; ep->master = -1;
 
-    if (tcp_ready((int)timeout_ms) != 0) {
-        g_eng_status = -2;
+    /* 等端口就绪时同时盯着子进程：它要是 exec 失败早退了，
+     * 没必要把整段超时耗完（慢机器上默认就是 2 分钟） */
+    int ok = -1;
+    for (long spent = 0; spent < timeout_ms; spent += 500) {
+        if (tcp_ready(500) == 0) { ok = 0; break; }
+        int st = 0;
+        pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w == pid) {
+            g_eng_status = WIFEXITED(st) ? WEXITSTATUS(st) : -3;
+            log_eng("子进程提前退出 status=%d（exec 失败或启动即崩）", g_eng_status);
+            break;
+        }
+    }
+    if (ok != 0) {
+        g_eng_status = (g_eng_status == 0) ? -2 : g_eng_status;
         FILE *e = fopen("/tmp/.exec_err", "r");   /* 有就说明 exec 就没成功，不是慢 */
-        if (e) { char b[256]; if (fgets(b, sizeof(b), e)) fprintf(stderr, "[engine] %s", b); fclose(e); }
+        if (e) { char b[256]; if (fgets(b, sizeof(b), e)) log_eng("%s", b); fclose(e); }
         return -1;
     }
     g_eng_status = 0;
@@ -196,7 +228,10 @@ int engine_ask(eng_proc_t *ep, const char *model, const char *prompt,
     long wait_left = timeout_ms;
     int attempt = 0;
 retry:
-    if (++attempt > 60) { snprintf(out, cap, "(引擎一直 503：装载未完成)"); return 0; }
+    /* 上限按时间算，不按次数算：大模型在慢盘上装载可能要好几分钟，
+     * 写死 60 次（60 秒）等于把 AGO_ENGINE_WAIT 架空 */
+    attempt++;
+    if (wait_left <= 0) { snprintf(out, cap, "(引擎装载超时：%ld ms 内一直 503)", timeout_ms); return 0; }
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { snprintf(out, cap, "(socket 失败)"); return 0; }
@@ -233,9 +268,12 @@ retry:
 
     /* llama-server 在模型装载期间对请求回 503，这里等它装完再来 */
     if (strstr(resp, "503") || strstr(resp, "Loading model")) {
-        struct timespec ts = { .tv_sec = 1, .tv_nsec = 0 };
-        nanosleep(&ts, NULL);
-        wait_left -= 1000;
+        int backoff = attempt <= 2 ? 1 : (attempt <= 4 ? 2 : 5);
+        if (backoff * 1000L > wait_left) backoff = wait_left > 1000 ? 1 : 0;
+        struct timespec ts = { .tv_sec = backoff, .tv_nsec = 0 };
+        if (backoff > 0) nanosleep(&ts, NULL);
+        wait_left -= (long)backoff * 1000L;
+        log_eng("503 装载中（第 %d 次，剩 %lds）", attempt, wait_left / 1000);
         if (wait_left > 0) goto retry;
     }
 

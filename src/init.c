@@ -20,7 +20,13 @@
 #include <time.h>
 #include <stdarg.h>
 #include <dirent.h>
+#include <glob.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/ioctl.h>
+#include <linux/uinput.h>
 #include <linux/input.h>
+#include <sys/utsname.h>
 #include "hw.h"
 #include "input.h"
 
@@ -76,6 +82,10 @@ static int try_mount(const char *src, const char *dst)
 /* 后端探测：--list-devices 在新版引擎里不稳定，直接用「跑一次真实推理」当判据，
  * 能出 token 才算后端就绪，CPU/GPU 都适用。 */
 #include <dirent.h>
+#include <glob.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/ioctl.h>
 #include <ctype.h>
 
 static const char *first_model(char *buf, size_t cap)
@@ -143,7 +153,7 @@ static int probe_backends(char *summary, size_t cap)
     int nthr = (int)sysconf(_SC_NPROCESSORS_ONLN);
     if (nthr < 1) nthr = 1;
     for (char *p = out; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
-    if (n > 0) { snprintf(summary, cap, "CPU x%d · ready", nthr); return 1; }
+    if (n > 0) { snprintf(summary, cap, "CPU x%d - ready", nthr); return 1; }
     snprintf(summary, cap, "engine-fail n=%d exit=%d raw=%d %.160s", n, g_eng_status, g_eng_raw, out);
     {   /* 引擎起不来时把服务端日志抖到串口，否则只能瞎猜 */
         FILE *sf = fopen("/tmp/.srv.log", "r");
@@ -164,6 +174,128 @@ static int probe_backends(char *summary, size_t cap)
 }
 
 /* 后端目录里真的有可加载的库才算数（防止路径存在但库没打进去） */
+/* 键盘/显示相关的驱动在 Debian 内核里大半是模块（=m），必须按依赖顺序 insmod：
+ * usb-common → usbcore → xhci_hcd → xhci_pci → hid → usbhid；evdev 单独一个。
+ * PS/2（i8042 + atkbd）和 VESA framebuffer 是内建的，不需要模块。 */
+
+/* 用内核 uinput 造一块虚拟键盘，把键真正"按"下去。
+ * 用途：在虚拟机/无物理键盘的机器上验证 evdev→键码→输入法 整条链路，
+ * 事件是内核投递的，不是程序里直接改 UI 状态。 */
+/* 在新设备出现在 /dev/input 后，按名字找到它的 event 结点 */
+static const char *find_input_by_name(const char *want)
+{
+    static char path[64];
+    glob_t g;
+    if (glob("/dev/input/event*", 0, NULL, &g) != 0) return NULL;
+    for (size_t i = 0; i < g.gl_pathc; i++) {
+        int fd = open(g.gl_pathv[i], O_RDONLY | O_NONBLOCK);
+        if (fd < 0) continue;
+        char name[80] = {0};
+        ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
+        close(fd);
+        if (strstr(name, want)) { snprintf(path, sizeof(path), "%s", g.gl_pathv[i]); globfree(&g); return path; }
+    }
+    globfree(&g);
+    return NULL;
+}
+
+static int vkbd_dev_open(void)
+{
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    if (fd < 0) { logline("vkbd: /dev/uinput 打不开 errno=%d", errno); return -1; }
+    ioctl(fd, UI_SET_EVBIT, EV_KEY);
+    ioctl(fd, UI_SET_EVBIT, EV_SYN);
+    /* 必须把用到的键码都声明上：字母键码不连续（n=49 就不在 1..32 里），
+     * 没声明的事件会被 uinput 直接丢掉 */
+    for (int k = 1; k <= 255; k++) ioctl(fd, UI_SET_KEYBIT, k);
+
+    struct uinput_setup us;
+    memset(&us, 0, sizeof(us));
+    us.id.bustype = BUS_USB;
+    us.id.vendor = 0x1209; us.id.product = 0x0001;
+    snprintf(us.name, sizeof(us.name), "AgentOS Virtual Keyboard");
+    if (ioctl(fd, UI_DEV_SETUP, &us) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
+        logline("vkbd: 创建设备失败 errno=%d", errno); close(fd); return -1;
+    }
+    /* 等结点出现在 /dev/input（devtmpfs 是异步建节点的） */
+    for (int i = 0; i < 40 && !find_input_by_name("AgentOS Virtual Keyboard"); i++) usleep(50000);
+    return fd;
+}
+
+/* 逐个键码按下+抬起，中间带 SYN，和真键盘产生的序列一致 */
+static void vkbd_emit(int fd, const char *spec)
+{
+    char buf[512]; snprintf(buf, sizeof(buf), "%s", spec);
+    char *save = NULL;
+    for (char *tk = strtok_r(buf, " ,", &save); tk; tk = strtok_r(NULL, " ,", &save)) {
+        int codes[32]; int nc = 0;
+        if (!strcmp(tk, "spc")) codes[nc++] = KEY_SPACE;
+        else if (!strcmp(tk, "enter")) codes[nc++] = KEY_ENTER;
+        else if (!strcmp(tk, "bs")) codes[nc++] = KEY_BACKSPACE;
+        else {                                  /* 连续字母按"一次一键"拆开 */
+            for (const char *c = tk; *c && nc < 32; c++) {
+                int k = input_char_key(*c);
+                if (k) codes[nc++] = k;
+            }
+        }
+        for (int ci = 0; ci < nc; ci++) {
+        int code = codes[ci];
+        if (!code) continue;
+        struct input_event ev[4];
+        memset(ev, 0, sizeof(ev));
+        ev[0].type = EV_KEY; ev[0].code = code; ev[0].value = 1;
+        ev[1].type = EV_SYN; ev[1].code = SYN_REPORT; ev[1].value = 0;
+        ev[2].type = EV_KEY; ev[2].code = code; ev[2].value = 0;
+        ev[3].type = EV_SYN; ev[3].code = SYN_REPORT; ev[3].value = 0;
+        write(fd, ev, sizeof(ev));
+        usleep(30000);
+        }
+    }
+    logline("vkbd: 已注入 %s", spec);
+}
+
+static void load_kernel_modules(void)
+{
+    struct utsname u;
+    if (uname(&u) != 0) return;
+    static const struct { const char *file, *name; } mods[] = {
+        { "drivers/usb/common/usb-common.ko",   "usb_common" },
+        { "drivers/usb/core/usbcore.ko",      "usbcore" },
+        { "drivers/usb/host/xhci-hcd.ko",     "xhci_hcd" },
+        { "drivers/usb/host/xhci-pci.ko",     "xhci_pci" },
+        { "drivers/hid/hid.ko",               "hid" },
+        { "drivers/hid/usbhid/usbhid.ko",     "usbhid" },
+        { "drivers/input/evdev.ko",           "evdev" },
+        { "drivers/input/misc/uinput.ko",     "uinput" },
+        { NULL, NULL }
+    };
+    int ok = 0, total = 0;
+    for (int i = 0; mods[i].file; i++) {
+        char path[256];
+        snprintf(path, sizeof(path), "/lib/modules/%s/kernel/%s", u.release, mods[i].file);
+        if (access(path, R_OK) != 0) continue;
+        total++;
+        char sysp[96];
+        snprintf(sysp, sizeof(sysp), "/sys/module/%s", mods[i].name);
+        if (access(sysp, F_OK) == 0) { ok++; continue; }        /* 已是内建或已加载 */
+        char cmd[400];
+        snprintf(cmd, sizeof(cmd), "insmod %s > /tmp/.mod 2>&1", path);
+        system(cmd);
+        if (access(sysp, F_OK) == 0) {
+            ok++;
+            logline("module %s ok", mods[i].name);
+        } else {
+            FILE *mf = fopen("/tmp/.mod", "r");
+            char ml[200] = "?";
+            if (mf) { if (!fgets(ml, sizeof(ml), mf)) ml[0] = 0; fclose(mf); }
+            logline("module %s FAILED: %s", mods[i].name, ml);
+            unlink("/tmp/.mod");
+        }
+    }
+    if (total) logline("modules %d/%d loaded", ok, total);
+    else       logline("modules none in image（PS/2 & VESA 仍可用）");
+}
+
 static int dir_lib_count(const char *d)
 {
     DIR *dp = opendir(d);
@@ -258,7 +390,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     }
     free(A);
     s->busy = 0;
-    ui_set_status(s, "就绪 · %ld ms", dt);
+    ui_set_status(s, "就绪 - %ld ms", dt);
     if (have_font) ui_render(fb, tx, s);
 }
 
@@ -428,7 +560,7 @@ int main(int argc, char **argv)
         } else snprintf(ui.model, sizeof(ui.model), "%s", mb);
     }
     snprintf(ui.backend, sizeof(ui.backend), "%s", nb ? backends : "-");
-    ui_set_status(&ui, "%s", is_pid1 ? "PID1 · agent loop 就绪" : "测试模式");
+    ui_set_status(&ui, "%s", is_pid1 ? "PID1 - agent loop 就绪" : "测试模式");
     ui_hist_add(&ui, "AI> AgentOS 已启动。输入 /model 选择模型，或 /pull 下载。", C_TEXT);
 
     /* 真对话：把一轮问答跑出来并放进对话框，然后导出一帧 PNG 留证 */
@@ -479,8 +611,20 @@ int main(int argc, char **argv)
         logline("GGML_BACKEND_PATH=%s", bdir);
     }
 
+    load_kernel_modules();
+
+    /* 验证用：先造虚拟键盘并按键，事件由内核投递给 evdev */
+    const char *vk = getenv("AGO_VKBD");
+    int vkfd = -1;
+    if (vk && *vk) {
+        vkfd = vkbd_dev_open();
+        const char *node = find_input_by_name("AgentOS Virtual Keyboard");
+        if (vkfd >= 0 && node) { logline("vkbd node=%s", node); setenv("AGO_KBD", node, 1); }
+    }
+
     kbd_t kb;
     int have_kbd = (input_open_kbd(&kb, getenv("AGO_KBD")) == 0);
+    if (vkfd >= 0 && have_kbd) vkbd_emit(vkfd, vk);   /* 设备已打开，事件进队列 */
     if (have_kbd) logline("kbd ok [%s] %s", kb.name, kb.path);
     else          logline("kbd none（无 /dev/input 或无键盘：退化为演示/串口模式）");
 
@@ -504,7 +648,7 @@ int main(int argc, char **argv)
                 (unsigned long long)ag.step, line, v, d, h, d >= 0 ? obs : "denied");
         if (have_font) {
             char h2[256];
-            snprintf(h2, sizeof(h2), "◆ %s  dispatch=%d  audit=%08x", line, d, h);
+            snprintf(h2, sizeof(h2), "* %s  dispatch=%d  audit=%08x", line, d, h);
             ui_hist_add(&ui, h2, C_WARN);
             ui_render(&fb, &tx, &ui);
         }
@@ -520,7 +664,7 @@ int main(int argc, char **argv)
         snprintf(buf, sizeof(buf), "%s", keys);
         for (char *c = buf; *c; c++) if (*c == ',') *c = ' ';   /* 内核命令行里用逗号分隔 */
         char *save = NULL;
-        for (char *tk = strtok_r(buf, " ", &save); tk; tk = strtok_r(NULL, " ", &save)) {
+        for (char *tk = strtok_r(buf, " ,", &save); tk; tk = strtok_r(NULL, " ,", &save)) {
             int code = 0;
             if (!strcmp(tk, "ENTER"))      code = KEY_ENTER;
             else if (!strcmp(tk, "BS"))    code = KEY_BACKSPACE;
@@ -547,12 +691,14 @@ int main(int argc, char **argv)
 
     /* ---- 真·对话框事件循环：键盘 → 输入法 → 引擎 → 渲染 ---- */
     if (have_kbd && have_font) {
-        ui_set_status(&ui, "就绪 · 回车发送 %s", bwhy);
+        ui_set_status(&ui, "就绪 - 回车发送 %s", bwhy);
         ui_render(&fb, &tx, &ui);
         logline("interactive ready（键盘 %s）", kb.name);
         for (;;) {
             int code = input_poll_key(&kb);
             if (!code) { usleep(3000); continue; }
+            if (getenv("AGO_KBD_DEBUG")) logline("key code=%d ascii=%d pinyin=\"%s\"",
+                                                 code, (int)input_key_char(code), ui.pinyin);
             key_dispatch(code, &ui, &ime, &fb, &tx, have_font, have_ime, &ascii_mode);
         }
     }
