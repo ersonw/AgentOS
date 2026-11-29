@@ -316,6 +316,8 @@ static void push_utf8(ui_state_t *s, const char *u)
     memcpy(s->input + l, u, add + 1);
 }
 
+static void eng_log_bridge(const char *m) { logline("[engine] %s", m); }
+
 static eng_proc_t g_ep;          /* 引擎进程只拉起一次，之后每轮复用 */
 static int        g_ep_ready = 0;
 
@@ -343,15 +345,30 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
         return;
     }
 
+    engine_set_logger(eng_log_bridge);   /* 引擎日志并进串口，真机上唯一可见窗口 */
     long wait_ms = 120000;
     const char *w = getenv("AGO_ENGINE_WAIT");
     if (w) wait_ms = atol(w);
     if (!g_ep_ready && engine_start(&g_ep, model, 4, wait_ms) != 0) {
+        /* 失败必须上串口：只写进 /tmp/.srv.log 的话，真机上根本看不到 */
+        logline("engine start FAILED status=%d（详见 /tmp/.srv.log、/tmp/.exec_err）", engine_reap(&g_ep));
+        { FILE *sf = fopen("/tmp/.srv.log", "r");
+          if (sf) { char fl[512]; size_t n = fread(fl, 1, sizeof(fl) - 1, sf); fl[n] = 0;
+                    for (char *q = fl; *q; q++) if (*q == '\n') *q = ' ';
+                    logline("  srv.log: %.400s", fl); fclose(sf); } }
         ui_hist_add(s, "AI> 引擎启动失败（看 /tmp/.srv.log）", C_WARN);
         s->busy = 0; ui_set_status(s, "引擎失败");
         if (have_font) ui_render(fb, tx, s);
         return;
     }
+    { static int logged = 0;
+      if (!logged) {
+        logged = 1;
+        const char *pe = getenv("AGO_ENGINE_PORT");
+        int pn = pe ? atoi(pe) : 18765;
+        logline("engine ready pid=%d port=%d backend=%s", g_ep.pid, pn,
+                getenv("GGML_BACKEND_PATH") ? getenv("GGML_BACKEND_PATH") : "-");
+      } }
     g_ep_ready = 1;
 
     enum { ACAP = 4096 };
@@ -359,8 +376,9 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     if (!A) { s->busy = 0; return; }
     long t0 = (long)ETICK();
     engine_ask(&g_ep, model, q, 96, 4, A, ACAP, wait_ms);
+    logline("ask q=\"%s\" wait=%ldms", q, wait_ms);
     long dt = (long)ETICK() - t0;
-    logline("chat done bytes=%zu dt=%ldms", strlen(A), dt);
+    logline("chat done bytes=%zu dt=%ldms text=%.60s", strlen(A), dt, A);
 
     /* 历史行有长度上限，长回答按句子切块，别让 UI 截掉后半段 */
     if (A[0]) {
@@ -480,6 +498,18 @@ int main(int argc, char **argv)
     env_from_cmdline();
     int is_pid1 = (getpid() == 1);
 
+/* AGO_SHELL=1：把 PID1 换成 /dev/ttyS1 上的 busybox sh。
+     * 真机上唯一能在 guest 内部取证的手段（QEMU 的 sendkey 送不到 evdev，已实测） */
+    if (getenv("AGO_SHELL")) {
+        int c = open("/dev/ttyS1", O_RDWR);
+        if (c >= 0) { dup2(c, 0); dup2(c, 1); dup2(c, 2); close(c); }
+        logline("AGO_SHELL: 切到 /dev/ttyS1 上的 shell");
+        execl("/bin/sh", "sh", "-i", (char *)NULL);
+        logline("exec /bin/sh 失败");
+    }
+
+
+
     /* PID1 不读 /etc/profile，环境变量必须在这里设给子进程继承 */
     setenv("LD_LIBRARY_PATH", "/opt/agentos/bin:/usr/lib/x86_64-linux-gnu", 0);
     setenv("GGML_BACKEND_PATH", "/opt/agentos/bin", 0);
@@ -573,7 +603,9 @@ int main(int argc, char **argv)
             if (have_font) ui_render(&fb, &tx, &ui);
             eng_proc_t ep;
             long t0 = (long)ETICK();
-            engine_ask(&ep, model, Q, 48, 4, A, sizeof(A), 120000);
+            /* 慢机器（TCG/老 CPU）出 48 token 是分钟级，超时上限必须可调 */
+            { long aw = getenv("AGO_ASK_WAIT") ? atol(getenv("AGO_ASK_WAIT")) : 240000;
+              engine_ask(&ep, model, Q, 48, 4, A, sizeof(A), aw); }
             long dt = (long)ETICK() - t0;
             char line[5120];
             snprintf(line, sizeof(line), "AI> %s", A[0] ? A : "(引擎无输出)");

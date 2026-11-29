@@ -13,6 +13,8 @@ int  engine_ask  (eng_proc_t *ep, const char *model, const char *prompt,
                   int n_predict, int threads, char *out, size_t cap, long timeout_ms);
 int  engine_read (eng_proc_t *ep, char *out, size_t cap);
 int  engine_reap (eng_proc_t *ep);
+/* 让引擎日志走调用方的日志通道（真机上 PID1 的 stderr 不可见，日志会凭空消失） */
+void engine_set_logger(void (*fn)(const char *));
 
 extern int g_eng_status, g_eng_raw;
 #endif

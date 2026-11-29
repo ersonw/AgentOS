@@ -12,15 +12,22 @@ MODEL=${MODEL:-$AGO/models/qwen2.5-0.5b-instruct-q4_k_m.gguf}
 TINY=${TINY:-/tmp/ago-tiny}
 OUT=${OUT:-$AGO/agentos-tiny.cpio.gz}
 
-command -v cpio >/dev/null || { echo "缺 cpio（apt-get install cpio）"; exit 1; }
+# 打包器：系统 cpio 优先，没有就用自带的纯 Python newc 实现（这台机器上 cpio 会被回收）
+if command -v cpio >/dev/null; then PACKER=cpio; else PACKER=python; fi
 [ -x "$PAYLOAD/bin/llama-server" ] || { echo "缺 payload：先跑 scripts/06-payload.sh"; exit 1; }
 
 echo "[1/5] 取 busybox（必须静态）"
 BB=$(command -v busybox || true)
+# 存档的静态 busybox：环境重置后 apt 里已经没有 busybox-static 候选，只能靠这份留底
+[ -x /home/user/agentos/busybox-static ] && BB=/home/user/agentos/busybox-static
 if [ -z "$BB" ] || ! file "$BB" | grep -q "statically linked"; then
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq busybox-static >/dev/null
-  BB=/bin/busybox
+  # 最后兜底：从现有镜像里解出来
+  if [ -f "$OUT" ]; then
+    mkdir -p /tmp/.bbx && python3 "$SRC/scripts/cpio.py" un "$OUT" /tmp/.bbx >/dev/null 2>&1 || true
+    [ -x /tmp/.bbx/bin/busybox ] && BB=/tmp/.bbx/bin/busybox
+  fi
 fi
+[ -x "$BB" ] || { echo "找不到静态 busybox（需手工放置 /home/user/agentos/busybox-static）"; exit 1; }
 file "$BB" | grep -q statically || { echo "busybox 不是静态链接"; exit 1; }
 
 echo "[2/5] 搭骨架"
@@ -76,5 +83,11 @@ else
   echo "[5/5] 未找到模型 $MODEL（镜像里将出现『缺模型』提示）"
 fi
 
-( cd "$TINY" && sudo find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -1 ) > "$OUT"
+if [ "$PACKER" = cpio ]; then
+  ( cd "$TINY" && sudo find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -1 ) > "$OUT"
+else
+  echo "  用 scripts/cpio.py 打包（系统 cpio 不可用）"
+  sudo python3 "$SRC/scripts/cpio.py" mk "$TINY" "$OUT" >/dev/null
+fi
+[ "$(stat -c%s "$OUT")" -gt 100000000 ] || { echo "镜像异常小（$(stat -c%s "$OUT") 字节）"; exit 1; }
 ls -lh "$OUT"; sudo du -sh "$TINY"

@@ -28,6 +28,19 @@ for so in "$SRC"/lib*.so*; do cp -f "$so" "$OUT/bin/"; done
 for so in "$SRC"/../lib/lib*.so*; do [ -e "$so" ] && cp -f "$so" "$OUT/bin/"; done
 shopt -u nullglob
 
+# 1b) 抹掉构建机的绝对 RUNPATH：里面写着 /home/user/agentos/llama.cpp/build-base/bin，
+#     换到别的机器上这条路径不存在，一旦 LD_LIBRARY_PATH 漏了就会 ENOENT。
+#     统一改成 $ORIGIN / $ORIGIN/../lib，payload 搬到哪都能自洽解析。
+if command -v patchelf >/dev/null; then
+    for f in "$OUT"/bin/llama-server "$OUT"/bin/llama-cli "$OUT"/bin/*.so*; do
+        [ -e "$f" ] || continue
+        patchelf --set-rpath '$ORIGIN' "$f" 2>/dev/null || true
+    done
+    echo "-- rpath: 已改为 \$ORIGIN（$(readelf -d "$OUT/bin/llama-server" | grep -c RUNPATH) 条）"
+else
+    echo "!! patchelf 缺失，RUNPATH 仍是构建机绝对路径（跨机器会挂）" >&2
+fi
+
 # 2) 基线后端单独一份：运行时按 CPUID 决定要不要换到更强的变体
 for so in "$OUT/bin"/libggml-cpu*.so* "$OUT/bin"/libggml-base*.so*; do
     [ -e "$so" ] && cp -f "$so" "$OUT/lib/backends/base/"

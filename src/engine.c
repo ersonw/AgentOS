@@ -28,12 +28,30 @@
 int g_eng_status = -999, g_eng_raw = 0;
 
 #include <stdarg.h>
+static void (*g_log)(const char *) = 0;
+void engine_set_logger(void (*fn)(const char *)) { g_log = fn; }
+
+static FILE *log_fp(void)
+{
+    /* PID1 的 stderr 在部分机器上不是串口，日志会凭空消失；
+     * AGO_ENGINE_LOG=console 时显式写 /dev/console */
+    static FILE *fp;
+    if (fp) return fp;
+    const char *lg = getenv("AGO_ENGINE_LOG");
+    if (lg && !strcmp(lg, "console")) fp = fopen("/dev/console", "w");
+    if (!fp) fp = stderr;
+    return fp;
+}
+
 static void log_eng(const char *fmt, ...)
 {
     va_list ap; va_start(ap, fmt);
-    fputs("[engine] ", stderr);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
+    if (g_log) { char lb[1024]; vsnprintf(lb, sizeof(lb), fmt, ap); g_log(lb); va_end(ap); return; }
+    FILE *o = log_fp();
+    fputs("[engine] ", o);
+    vfprintf(o, fmt, ap);
+    fputc('\n', o);
+    fflush(o);
     va_end(ap);
 }
 
@@ -119,11 +137,17 @@ int engine_start(eng_proc_t *ep, const char *model, int threads, long timeout_ms
             ENGINE, "-m", (char *)model,
             "--host", "127.0.0.1", "--port", pb,
             "-t", tb, "-c", cb, "-np", "1",
-            "--no-warmup", "--no-webui", "--log-disable",
+            "--no-warmup", "--no-webui",
+            /* 默认 --log-disable 让引擎完全静默；取证时必须能看到它在装什么 */
+            (getenv("AGO_ENGINE_LOG") && !strcmp(getenv("AGO_ENGINE_LOG"), "console")) ? "-v" : "--log-disable",
             NULL
         };
         {   /* 引擎自己的日志留档，起来失败时能回看 */
-            int lf = open("/tmp/.srv.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            /* AGO_ENGINE_LOG=console：把引擎自己的 stdout 直接接到 /dev/console，
+             * 真机上没有别的办法看到它在干什么（串口就是唯一窗口） */
+            const char *lg = getenv("AGO_ENGINE_LOG");
+            const char *lp = (lg && !strcmp(lg, "console")) ? "/dev/console" : "/tmp/.srv.log";
+            int lf = open(lp, O_WRONLY | O_CREAT | O_APPEND, 0644);
             if (lf >= 0) { dup2(lf, 1); dup2(lf, 2); close(lf); }
         }
         execv(ENGINE, argv);
@@ -135,8 +159,13 @@ int engine_start(eng_proc_t *ep, const char *model, int threads, long timeout_ms
     /* 等端口就绪时同时盯着子进程：它要是 exec 失败早退了，
      * 没必要把整段超时耗完（慢机器上默认就是 2 分钟） */
     int ok = -1;
+    long next_note = 5000;
     for (long spent = 0; spent < timeout_ms; spent += 500) {
         if (tcp_ready(500) == 0) { ok = 0; break; }
+        if (spent >= next_note) {          /* 每 5 秒留一行：真机上这是唯一"它还活着"的证据 */
+            next_note += 5000;
+            log_eng("等引擎端口 %ld s（pid=%d 仍存活）", spent / 1000, pid);
+        }
         int st = 0;
         pid_t w = waitpid(pid, &st, WNOHANG);
         if (w == pid) {
@@ -225,6 +254,7 @@ int engine_ask(eng_proc_t *ep, const char *model, const char *prompt,
              "{\"role\":\"user\",\"content\":\"%s\"}]}", n_predict, prompt);
     int blen = (int)strlen(body);
 
+    struct timespec t_req; clock_gettime(CLOCK_MONOTONIC, &t_req);
     long wait_left = timeout_ms;
     int attempt = 0;
 retry:
@@ -279,12 +309,22 @@ retry:
 
     int r = json_content(resp, out, cap);
     if (r <= 0) {
-        snprintf(out, cap, "(引擎未返回内容) HTTP: %.200s", resp[0] ? resp : "空");
+        /* 说清楚是"等了多久、收到了多少字节"，而不是含糊的"未返回内容"：
+         * TCG 无加速时 0.5B 出词就是分钟级，含糊报错会被当成功能性 bug */
+        struct timespec t_now; clock_gettime(CLOCK_MONOTONIC, &t_now);
+        long ms = (long)(t_now.tv_sec - t_req.tv_sec) * 1000L + (t_now.tv_nsec - t_req.tv_nsec) / 1000000L;
+        log_eng("等满 %ld ms 仍无 finish_reason（收到 %d 字节）", ms, used);
+        snprintf(out, cap, "(超时 %ld ms，收到 %d 字节未成句) HTTP: %.120s", ms, used, resp[0] ? resp : "空");
         return 0;
     }
     char *s = out; while (*s == ' ' || *s == '\n') s++;
     size_t l = strlen(s); while (l && (s[l-1] == ' ' || s[l-1] == '\n')) s[--l] = 0;
     if (s != out) memmove(out, s, l + 1);
+    {   /* 每轮都留一条可核对的延迟数字，而不是只靠"看起来很快" */
+        struct timespec t_now; clock_gettime(CLOCK_MONOTONIC, &t_now);
+        long ms = (long)(t_now.tv_sec - t_req.tv_sec) * 1000L + (t_now.tv_nsec - t_req.tv_nsec) / 1000000L;
+        log_eng("答复 %d 字符 / 请求往返 %ld ms", (int)l, ms);
+    }
     return (int)l;
 }
 
