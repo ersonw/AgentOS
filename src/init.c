@@ -107,18 +107,51 @@ static void sanitize(char *s)   /* 去掉
     *w = 0;
 }
 
+/* GPU 后端"看得见但用不了"（驱动版本/架构不匹配）时，退回 CPU 基线再来一次。
+ * 宁可慢，也不能开不了机 —— 这是"所有物理机都能跑"的兜底。 */
+static int backend_fallback_cpu(eng_proc_t *ep)
+{
+    const char *bp = getenv("GGML_BACKEND_PATH");
+    if (!bp || !strstr(bp, "/backends/") || strstr(bp, "/base")) return 0;
+    char base[256];
+    snprintf(base, sizeof(base), "%.*s/base", (int)(strstr(bp, "/backends/") - bp + 9), bp);
+    if (access(base, R_OK) != 0) return 0;
+    logline("GPU 后端不可用（%s）→ 回退 CPU 基线 %s", bp, base);
+    setenv("GGML_BACKEND_PATH", base, 1);
+    engine_reap(ep);
+    memset(ep, 0, sizeof(*ep));
+    ep->master = -1;
+    return 1;
+}
+
 static int probe_backends(char *summary, size_t cap)
 {
     char model[320];
     if (!first_model(model, sizeof(model))) { snprintf(summary, cap, "no-model"); return 0; }
     eng_proc_t ep; char out[512] = {0};
-    /* 真跑 2 个 token 才算后端就绪；pty 缺失时这里拿不到正文，会返回 0 字节 */
-    int n = engine_ask(&ep, model, "你好", 8, 4, out, sizeof(out), 600000);
+    /* 健康检查只跑 1 个 token：这不是性能测试，是要证明后端真的能出词。
+     * 8 个 token 在 TCG 虚拟机里要等好几分钟，没必要。 */
+    if (getenv("AGO_SKIP_PROBE")) { snprintf(summary, cap, "probe-skipped"); return 1; }
+    logline("probe engine (1 token)…");
+    int n = engine_ask(&ep, model, "hi", 1, 4, out, sizeof(out), 600000);
+    logline("probe done n=%d", n);
+    if (n <= 0 && backend_fallback_cpu(&ep)) {
+        logline("retry with CPU baseline…");
+        n = engine_ask(&ep, model, "hi", 1, 4, out, sizeof(out), 600000);
+        logline("probe retry n=%d", n);
+    }
     int nthr = (int)sysconf(_SC_NPROCESSORS_ONLN);
     if (nthr < 1) nthr = 1;
     for (char *p = out; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
     if (n > 0) { snprintf(summary, cap, "CPU x%d · ready", nthr); return 1; }
     snprintf(summary, cap, "engine-fail n=%d exit=%d raw=%d %.160s", n, g_eng_status, g_eng_raw, out);
+    {   /* 引擎起不来时把服务端日志抖到串口，否则只能瞎猜 */
+        FILE *sf = fopen("/tmp/.srv.log", "r");
+        char sl[200]; int sn = 0;
+        while (sf && fgets(sl, sizeof(sl), sf)) { logline("  srv| %s", sl); if (++sn > 12) break; }
+        if (sf) fclose(sf);
+        logline("  srv| (end, %d 行)", sn);
+    }
     FILE *df = fopen("/tmp/.eng", "r");
     char dl[256]; int dn = 0;
     while (df && fgets(dl, sizeof(dl), df) && dn < 12) {
@@ -234,7 +267,7 @@ static void ime_sync(ui_state_t *s, ime_t *im);
 /* 一个按键的完整处理：IME 组合、退格、候选上屏、回车提交。
  * 键盘事件和脚本回放（AGO_KEYS）都走这里，路径只有一条。 */
 static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *tx,
-                         int have_font, int have_ime)
+                         int have_font, int have_ime, int *ascii_mode)
 {
     if (code == KEY_ENTER || code == KEY_KPENTER) {
         logline("ENTER input=\"%s\" pinyin=\"%s\"", s->input, s->pinyin);
@@ -252,9 +285,12 @@ static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *t
         if (have_font) ui_render(fb, tx, s);
         return;
     }
-    if (code == KEY_ESC) {
-        s->input[0] = 0; s->pinyin[0] = 0; s->ncand = 0;
+    if (code == KEY_ESC) {                       /* ESC = 中/英 模式切换 */
+        *ascii_mode = !*ascii_mode;
+        s->pinyin[0] = 0; s->ncand = 0;
         ime_reset(im);
+        ui_set_status(s, *ascii_mode ? "英文模式（ESC 切回中文）" : "中文模式");
+        logline("input mode -> %s", *ascii_mode ? "ASCII" : "IME");
         if (have_font) ui_render(fb, tx, s);
         return;
     }
@@ -268,13 +304,25 @@ static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *t
     }
     unsigned char ch = input_key_char(code);
     if (!ch) return;
-    if (ch >= 'a' && ch <= 'z' && have_ime) {
+    if (ch >= 'a' && ch <= 'z' && have_ime && !*ascii_mode) {
         ime_feed(im, (char)ch);
         ime_sync(s, im);
-    } else if (ch == ' ' && s->ncand) {
-        const char *r = ime_top(im);              /* 空格上屏首选 */
-        if (r) push_utf8(s, r);
-        ime_sync(s, im);
+    } else if (ch == ' ') {
+        if (s->ncand) {                           /* 有候选：空格上屏首选 */
+            const char *r = ime_top(im);
+            if (r) push_utf8(s, r);
+            ime_sync(s, im);
+        } else if (s->pinyin[0]) {
+            /* 没有候选：把原始字母当英文上屏（标准输入法行为），
+             * 否则这个对话框里根本打不出英文 */
+            push_utf8(s, s->pinyin);
+            s->pinyin[0] = 0;
+            ime_reset(im);
+            ime_sync(s, im);
+            push_utf8(s, " ");
+        } else {
+            push_utf8(s, " ");
+        }
     } else {
         char one[2] = { (char)ch, 0 };
         push_utf8(s, one);
@@ -419,7 +467,10 @@ int main(int argc, char **argv)
     int nlib = dir_lib_count(bdir);
     logline("hw cpu=\"%s\" tier=%d gpu=%s(%d) backend=%s libs=%d (%s)",
             cpu, hw_cpu_tier(), gname[hw_gpu_kind()], hw_gpu_kind(), bdir, nlib, bwhy);
-    if (nlib >= 2) {                 /* 库不全就别改路径，免得把能跑的环境弄坏 */
+    /* 显式指定优先：调试/取证时可以用 AGO_BACKEND 或 GGML_BACKEND_PATH 覆盖探测结果 */
+    if (getenv("GGML_BACKEND_PATH") && strcmp(getenv("GGML_BACKEND_PATH"), "/opt/agentos/bin")) {
+        logline("后端由环境变量指定：%s（跳过探测结果 %s）", getenv("GGML_BACKEND_PATH"), bdir);
+    } else if (nlib >= 2) {          /* 库不全就别改路径，免得把能跑的环境弄坏 */
         setenv("GGML_BACKEND_PATH", bdir, 1);
         /* 后端库可能在别的目录，动态链接器要能找到它 */
         char lp[512];
@@ -432,6 +483,8 @@ int main(int argc, char **argv)
     int have_kbd = (input_open_kbd(&kb, getenv("AGO_KBD")) == 0);
     if (have_kbd) logline("kbd ok [%s] %s", kb.name, kb.path);
     else          logline("kbd none（无 /dev/input 或无键盘：退化为演示/串口模式）");
+
+    int ascii_mode = 0;              /* 0=中文（拼音）1=英文直打 */
 
     /* agent 审计骨架先跑一轮，确认能力位与哈希链在这台机器上正常 */
     agent_t ag; memset(&ag, 0, sizeof(ag));
@@ -479,13 +532,13 @@ int main(int argc, char **argv)
             if (!code && tk[0] >= 'a' && tk[0] <= 'z') {
                 /* 连续字母（如 nihao）按一次一键拆开喂，模拟真实打字 */
                 for (const char *c = tk; *c; c++) {
-                    key_dispatch(KEY_A + (*c - 'a'), &ui, &ime, &fb, &tx, have_font, have_ime);
+                    key_dispatch(input_char_key(*c), &ui, &ime, &fb, &tx, have_font, have_ime, &ascii_mode);
                     usleep(20000);
                 }
                 continue;
             }
             if (!code) continue;
-            key_dispatch(code, &ui, &ime, &fb, &tx, have_font, have_ime);
+            key_dispatch(code, &ui, &ime, &fb, &tx, have_font, have_ime, &ascii_mode);
             usleep(20000);
         }
         fb_write_ppm(&fb, "/tmp/agentos-frame.ppm", 1);
@@ -500,7 +553,7 @@ int main(int argc, char **argv)
         for (;;) {
             int code = input_poll_key(&kb);
             if (!code) { usleep(3000); continue; }
-            key_dispatch(code, &ui, &ime, &fb, &tx, have_font, have_ime);
+            key_dispatch(code, &ui, &ime, &fb, &tx, have_font, have_ime, &ascii_mode);
         }
     }
 

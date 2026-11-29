@@ -3,13 +3,14 @@
 #
 # 目标不是编一份能跑，而是编一组能在任何机器上跑的库：
 #   base    纯 SSE2 基线，老 CPU / TCG 虚拟机兜底
+#   avx512  Sapphire Rapids / Zen4 以后的机器，最宽的那份
 #   avx2    x86-64-v3，绝大多数 2013 年后的机器
 #   vulkan  跨厂商 GPU（N 卡、A 卡、Intel 核显都走这一条）
 #   cuda    N 卡专线（需要 nvcc）
 #   hip     A 卡专线（需要 hipcc / ROCm）
 #
 # 用法：
-#   bash scripts/03-engine.sh base|avx2|vulkan|cuda|hip [src_dir]
+#   bash scripts/03-engine.sh base|avx2|avx512|vulkan|cuda|hip [src_dir]
 # 产物统一落到 $OUTDIR（默认 rootfs/opt/agentos/lib/backends/<variant>）。
 set -euo pipefail
 
@@ -22,11 +23,13 @@ case "$VAR" in
   base)   FLAGS=(-DGGML_NATIVE=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_AVX512=OFF
                  -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_SSE42=OFF) ;;
   avx2)   FLAGS=(-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON) ;;
+  avx512) FLAGS=(-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_AVX512=ON
+                 -DGGML_FMA=ON -DGGML_F16C=ON) ;;
   vulkan) FLAGS=(-DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON) ;;
   cuda)   FLAGS=(-DGGML_CUDA=ON -DGGML_NATIVE=OFF) ;;
   hip)    FLAGS=(-DGGML_HIP=ON -DGGML_NATIVE=OFF
                  -DCMAKE_C_COMPILER=hipcc -DCMAKE_CXX_COMPILER=hipcc) ;;
-  *) echo "未知变体: $VAR（可选 base/avx2/vulkan/cuda/hip）"; exit 1 ;;
+  *) echo "未知变体: $VAR（可选 base/avx2/avx512/vulkan/cuda/hip）"; exit 1 ;;
 esac
 
 # 工具链自检：缺什么就明确报出来，绝不悄悄编出一份残废的

@@ -12,5 +12,6 @@ typedef struct {
 int           input_open_kbd(kbd_t *kb, const char *force_path);  /* 成功返回 0 */
 int           input_poll_key(kbd_t *kb);                          /* 返回 KEY_* 或 0 */
 unsigned char input_key_char(int code);                           /* 键码 -> ASCII 或 0 */
+int           input_char_key(char c);                             /* ASCII -> 键码 或 0 */
 
 #endif

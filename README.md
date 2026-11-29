@@ -15,7 +15,8 @@
 src/       agent-init(PID1) / framebuffer / 位图字体 / 对话框 / 拼音 IME / 审计 / 动作 ABI
 tools/     mkfont.py（TTF→AGF1 位图字体） mkpinyin.py（pinyin-data→输入法表）
 tests/     ui_demo（无头渲染一帧） abi_test（越权拦截 + 哈希链重放）
-scripts/   01-rootfs / 02-payload / 03-image / 04-run-qemu
+scripts/   01-rootfs / 02-payload / 03-engine(后端矩阵) / 03-image / 04-run-qemu
+           05b-tiny-initramfs（加电即跑）/ 06-payload（可搬运 payload）
 font/      生成产物（不入库）
 ```
 
@@ -32,11 +33,44 @@ make init        # PID1
 ## 装机
 
 ```bash
+scripts/06-payload.sh  # build/payload = 安装后的 /opt/agentos（bin + lib/backends + share）
+scripts/05b-tiny-initramfs.sh   # busybox + payload + 模型 → 503MB initramfs，加电即进对话框
+scripts/03-engine.sh base|avx2|avx512|cuda|hip|vulkan   # 按 ISA / 显卡出后端变体
 scripts/01-rootfs.sh   # debootstrap bookworm minbase + 发行版内核
-scripts/02-payload.sh  # /opt/agentos/{bin,share}
 scripts/03-image.sh    # ext4 镜像（M1）；M6 换五分区 GPT
 scripts/04-run-qemu.sh # QEMU 启动 + 串口日志 + VGA 截图
 ```
+
+宿主调试（无需重启、无需镜像）：
+
+```bash
+sudo ln -sfn "$PWD/build/payload" /opt/agentos
+sudo ln -sfn /home/user/agentos/models /models
+AGO_KEYS="nihao,SP,ENTER" ./build/agent-init-static   # 键序回放：输入法→引擎→对话框
+AGO_FRAME=1 ./build/agent-init-static                 # 导出 /tmp/agentos-frame.ppm
+```
+
+## 硬件自适配
+
+同一份 payload 装到任何 x86-64 机器上，靠**读真实节点**选后端，不写死配置：
+
+| 机器实际情况 | 探测依据 | 用哪份后端 |
+|---|---|---|
+| 支持 avx512f | `__builtin_cpu_supports("avx512f")` | `lib/backends/avx512` |
+| 支持 avx2 | 同上 | `lib/backends/avx2` |
+| 老 CPU / TCG 虚拟机 | 以上都不成立 | `lib/backends/base`（SSE2 基线） |
+| N 卡 + 闭源驱动 | `/dev/nvidia0` 存在 | `cuda` |
+| A 卡 | `/sys/class/drm/card*/device/vendor == 0x1002` | `hip`，退 `vulkan` |
+| 任意有 DRM 渲染节点 | `/dev/dri/renderD128` | `vulkan`（Mesa 三厂商通吃） |
+| 没有显卡 | 以上皆无 | CPU 变体（不误判、不切换） |
+
+保守原则：候选目录里**必须真有两个以上 `lib*.so`** 才 `setenv`，否则保持原路径——把能跑的环境改坏，比用不上 GPU 更糟。
+
+输入走内核已提供的 evdev（USB 键盘即插即用，无需自写 USB 驱动）：
+只认同时具备 `KEY_A / KEY_ENTER / KEY_SPACE` 的 `/dev/input/event*`，键码 → 拼音 → 候选 → 回车提交引擎。
+无键盘机器用 `AGO_KEYS="nihao,SP,ENTER"` 回放同一条处理链（也可写进内核命令行，`/proc/cmdline` 会被解析）。
+
+详见 `07-物理机兼容矩阵.md`（逐项状态与未验证边界）。
 
 ## 验收基线（实测，2026-11-29）
 

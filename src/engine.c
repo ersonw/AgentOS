@@ -22,6 +22,7 @@
 #include <signal.h>
 #include <errno.h>
 #include <sys/wait.h>
+#include <dirent.h>
 #include <time.h>
 
 int g_eng_status = -999, g_eng_raw = 0;
@@ -47,9 +48,46 @@ static int tcp_ready(int ms)
     return -1;
 }
 
+/* 上一次运行没收干净的引擎会占着端口，让新进程"复用"到旧模型/旧后端上。
+ * 这里按 /proc 扫出命令行含该端口号的 llama-server，只杀不是我们自己 fork 的那种。 */
+static void kill_stale_engine(void)
+{
+    char pat[32];
+    snprintf(pat, sizeof(pat), "--port %d", port());
+    DIR *dp = opendir("/proc");
+    if (!dp) return;
+    struct dirent *e;
+    while ((e = readdir(dp))) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%s/cmdline", e->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        char cmd[512] = {0};
+        size_t r = fread(cmd, 1, sizeof(cmd) - 1, f);
+        fclose(f);
+        (void)r;
+        for (size_t i = 0; i < sizeof(cmd) - 1; i++) if (cmd[i] == 0 && i && cmd[i-1]) cmd[i] = ' ';
+        if (!strstr(cmd, "llama-server") || !strstr(cmd, pat)) continue;
+        pid_t pid = (pid_t)atoi(e->d_name);
+        if (pid == getpid()) continue;
+        fprintf(stderr, "[engine] 杀掉残留引擎 pid=%d\n", (int)pid);
+        kill(pid, SIGTERM);
+    }
+    closedir(dp);
+    for (int i = 0; i < 50 * 10; i++) {           /* 最多等 5s 让端口释放 */
+        if (tcp_ready(100) != 0) break;
+        usleep(100000);
+    }
+}
+
 int engine_start(eng_proc_t *ep, const char *model, int threads, long timeout_ms)
 {
-    if (tcp_ready(100) == 0) return 0;          /* 已经有一份在跑，直接复用 */
+    if (tcp_ready(100) == 0) {                  /* 同一次会话里在跑：复用 */
+        return 0;
+    }
+    kill_stale_engine();
+    if (tcp_ready(100) == 0) return 0;
 
     pid_t pid = fork();
     if (pid < 0) return -1;

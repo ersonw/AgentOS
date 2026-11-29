@@ -72,9 +72,16 @@ int input_poll_key(kbd_t *kb)
 /* 键码 -> ASCII；不认识的返回 0 */
 unsigned char input_key_char(int code)
 {
-    if (code >= KEY_A && code <= KEY_Z) return (unsigned char)('a' + (code - KEY_A));
+    /* q/w/e/r/t/y/u/i/o/p 的键码在 16..25，a..l 在 30..38，z..m 在 44..50，
+     * 所以不能用区间判断，只能反查同一张表 */
+    extern int input_char_key(char c);            /* 正查在下面定义 */
+    static const int letters[26] = {
+        30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,
+        49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44
+    };
+    for (int i = 0; i < 26; i++) if (letters[i] == code) return (unsigned char)('a' + i);
     if (code >= KEY_1 && code <= KEY_9) return (unsigned char)('1' + (code - KEY_1));
-    if (code == KEY_0)  return '0';
+    if (code == KEY_0)   return '0';
     if (code == KEY_SPACE) return ' ';
     if (code == KEY_MINUS) return '-';
     if (code == KEY_EQUAL) return '=';
@@ -89,5 +96,22 @@ unsigned char input_key_char(int code)
     if (code == KEY_GRAVE) return '`';
     if (code >= KEY_KP1 && code <= KEY_KP9) return (unsigned char)('1' + (code - KEY_KP1));
     if (code == KEY_KP0) return '0';
+    return 0;
+}
+
+/* 'a'..'z' 的键码不是连续的（evdev 里 A=30、B=48、C=46…），必须查表，不能做加法 */
+static const int kc_letter[26] = {
+    30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,
+    49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44
+};
+
+int input_char_key(char c)
+{
+    if (c >= 'a' && c <= 'z') return kc_letter[c - 'a'];
+    if (c >= 'A' && c <= 'Z') return kc_letter[c - 'A'];
+    if (c == ' ') return KEY_SPACE;
+    if (c >= '1' && c <= '9') return KEY_1 + (c - '1');
+    if (c == '0') return KEY_0;
+    
     return 0;
 }
