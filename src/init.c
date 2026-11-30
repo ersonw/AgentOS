@@ -1113,7 +1113,13 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
             const char *a = q + 4;
             while (*a == ' ') a++;
             static char buf[8192];
-            if (!strncmp(a, "open", 4)) {
+            if (!strncmp(a, "eval", 4)) {
+                const char *e2 = a + 4;
+                while (*e2 == ' ') e2++;
+                int rc = e2[0] ? cdp_eval(e2, buf, sizeof(buf)) : -1;
+                ui_hist_add(s, rc == 0 ? buf : (e2[0] ? buf : "AI> 用法：/cdp eval <JS 表达式>"),
+                            rc == 0 ? C_TEXT : C_WARN);
+            } else if (!strncmp(a, "open", 4)) {
                 const char *u = a + 4;
                 while (*u == ' ') u++;
                 int rc = u[0] ? cdp_open(u, buf, sizeof(buf)) : -1;
@@ -1599,6 +1605,7 @@ int main(int argc, char **argv)
     mcp_init();
     logline("mem: 已有 %d 条记忆", mem_init());
     { const char *cp = getenv("AGO_CDP_PORT"); if (cp) cdp_set_port(atoi(cp)); }
+    { const char *ch = getenv("AGO_CDP_HOST"); if (ch) cdp_set_host(ch); }
     ui_set_status(&ui, "%s", is_pid1 ? "PID1 - agent loop 就绪" : "测试模式");
     ui_hist_add(&ui, "AI> AgentOS 已启动。输入 /model 选择模型，或 /pull 下载。", C_TEXT);
 

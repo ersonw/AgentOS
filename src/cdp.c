@@ -15,22 +15,25 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <poll.h>
+#include "ws.h"
 
 static int g_port = 9222;
+static const char *g_host = "127.0.0.1";   /* AGO_CDP_HOST：允许连别的机器上的浏览器（QEMU 里宿主机就是 10.0.2.2） */
 
 int cdp_set_port(int port) { if (port > 0 && port < 65536) g_port = port; return 0; }
+int cdp_set_host(const char *h) { if (h && *h) g_host = h; return 0; }
 
 /* 最小 HTTP 客户端：支持 GET / PUT，读回 body */
 static int req(const char *method, const char *path, char *body, size_t cap)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
-    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)g_port),
-                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)g_port) };
+    if (inet_pton(AF_INET, g_host, &a.sin_addr) != 1) a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) { close(fd); return -1; }
     char rq[800];
-    snprintf(rq, sizeof(rq), "%s %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-             method, path);
+    snprintf(rq, sizeof(rq), "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+             method, path, g_host);
     if (write(fd, rq, strlen(rq)) != (ssize_t)strlen(rq)) { close(fd); return -1; }
     /* 读全部响应，跳过头 */
     char raw[16384]; int used = 0;
@@ -88,4 +91,122 @@ int cdp_close(const char *id)
     int code = req("GET", path, body, sizeof(body));
     logline("cdp: 关闭 %s http=%d", id, code);
     return code == 200 ? 0 : -1;
+}
+
+/* ---------------- WebSocket 路径（截图/DOM/输入注入的地基） ----------------
+ * CDP 的 HTTP 端点只能开/关标签，真正干活的方法（Runtime.evaluate、Page.captureScreenshot、
+ * Input.dispatchKeyEvent）都在每个标签页自己的 WebSocket 上。
+ * 这里把"从 /json/list 里拿 webSocketDebuggerUrl → 连上去 → 发一条 → 收一条"整理成一个函数，
+ * /cdp eval 就是它的第一个用户（后续截图/输入复用同一套连接逻辑）。 */
+
+/* 从 "ws://host:port/devtools/page/XXX" 里拆出 host/port/path */
+static int parse_ws_url(const char *u, char *host, size_t hcap, int *port, char *path, size_t pcap)
+{
+    const char *p = strstr(u, "ws://");
+    if (!p) return -1;
+    p += 5;
+    const char *slash = strchr(p, '/');
+    if (!slash) return -1;
+    const char *colon = memchr(p, ':', (size_t)(slash - p));
+    size_t hl = colon ? (size_t)(colon - p) : (size_t)(slash - p);
+    if (hl == 0 || hl + 1 > hcap) return -1;
+    memcpy(host, p, hl); host[hl] = 0;
+    *port = colon ? atoi(colon + 1) : 80;
+    snprintf(path, pcap, "%s", slash);
+    return 0;
+}
+
+int cdp_page_ws(char *host, size_t hcap, int *port, char *path, size_t pcap)
+{
+    static char body[16384];
+    if (req("GET", "/json/list", body, sizeof(body)) != 200) return -1;
+    const char *w = strstr(body, "\"webSocketDebuggerUrl\"");
+    if (!w) { logline("cdp: /json/list 里没有 webSocketDebuggerUrl（浏览器没开标签？）"); return -1; }
+    /* w 指向 key 的引号；依次跳过 "key" 的收尾引号、冒号、空白，最后是值的左引号。
+       第三十轮踩过：这里少跳一步，取出来的就是空串，日志只有"解析 ws url 失败：: "。 */
+    w += strlen("\"webSocketDebuggerUrl\"");   /* 越过整个 "webSocketDebuggerUrl" */
+    while (*w == ' ' || *w == ':') w++;
+    if (*w != '"') { logline("cdp: ws url 格式不认识：%.40s", w); return -1; }
+    w++;
+    const char *e = strchr(w, '"');
+    if (!e) return -1;
+    char url[512];
+    snprintf(url, sizeof(url), "%.*s", (int)(e - w), w);
+    if (parse_ws_url(url, host, hcap, port, path, pcap) != 0) {
+        logline("cdp: 解析 ws url 失败：%s", url);
+        return -1;
+    }
+    logline("cdp: 标签页 ws=%s:%d%s", host, *port, path);
+    return 0;
+}
+
+/* 判断一行 JSON 的顶层 id 是不是 want。
+ * 不能写 strstr(line,"\"id\":1")：对端（python json.dumps）会输出 "id": 1 带空格，
+ * 第三十轮就因此把正牌回复当成事件帧丢掉、最后报超时。 */
+static int json_id_is(const char *js, int want)
+{
+    const char *p = js;
+    while ((p = strstr(p, "\"id\"")) != NULL) {
+        p += 4;
+        while (*p == ' ' || *p == ':') p++;
+        if (*p < '0' || *p > '9') continue;
+        int v = 0;
+        while (*p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0');
+        if (v == want) return 1;
+    }
+    return 0;
+}
+
+/* JSON 字符串转义（只处理会把 JSON 弄坏的那几个字符） */
+static void jesc2(const char *in, char *out, size_t cap)
+{
+    size_t o = 0;
+    for (const char *p = in; *p && o + 8 < cap; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') { out[o++] = '\\'; out[o++] = (char)c; }
+        else if (c == '\n') { out[o++] = '\\'; out[o++] = 'n'; }
+        else if (c == '\r' || c == '\t') { out[o++] = ' '; }
+        else if (c < 0x20) continue;
+        else out[o++] = (char)c;
+    }
+    out[o] = 0;
+}
+
+int cdp_eval(const char *expr, char *out, size_t cap)
+{
+    char host[64] = "", path[512] = "";
+    int port = 0;
+    if (cdp_page_ws(host, sizeof(host), &port, path, sizeof(path)) != 0) {
+        snprintf(out, cap, "AI> 拿不到标签页 WebSocket（/json/list 失败）");
+        return -1;
+    }
+    char err[200] = "";
+    int fd = ws_connect(host, port, path, err, sizeof(err));
+    if (fd < 0) { logline("cdp: ws 连不上 %s", err); snprintf(out, cap, "AI> WebSocket 连不上（%s）", err); return -1; }
+    char expr_esc[1200], msg[1600];
+    jesc2(expr, expr_esc, sizeof(expr_esc));
+    snprintf(msg, sizeof(msg),
+             "{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"%s\",\"returnByValue\":true,\"awaitPromise\":true}}",
+             expr_esc);
+    int rc = -1;
+    if (ws_send_text(fd, msg) == 0) {
+        char line[8192];
+        long spent = 0;
+        while (spent < 30000) {
+            int n = ws_recv_text(fd, line, sizeof(line), 2000);
+            spent += 2000;
+            if (n > 0) {
+                if (json_id_is(line, 1)) {
+                    snprintf(out, cap, "%s", line);
+                    logline("cdp: Runtime.evaluate → %d 字节", n);
+                    rc = 0;
+                    break;
+                }
+                logline("cdp: 忽略事件帧 %.80s", line);
+            } else if (n == -2) { logline("cdp: 对端 close 帧"); break; }
+        }
+        if (rc != 0) snprintf(out, cap, "AI> 30s 内没等到 id=1 的回复");
+    } else snprintf(out, cap, "AI> 发送失败");
+    ws_close(fd);
+    return rc;
 }
