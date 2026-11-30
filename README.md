@@ -89,3 +89,29 @@ AGO_FRAME=1 ./build/agent-init-static                 # 导出 /tmp/agentos-fram
 - 不做自己的模型协议（上游已支持 `-hf` / `-mu` / `-dr`(OCI)）
 
 许可证：代码 MIT；字体随各自许可证（DejaVu / Arphic Public License）。
+
+
+## 发布流程（GitHub Actions）
+
+推一个 tag / 建一个 Release 就会自动构建三种产物：
+
+| 产物 | 说明 |
+|---|---|
+| `AgentOS-<ver>-x86_64-install.iso` | 装机介质，BIOS + UEFI 双启动 |
+| `AgentOS-<ver>-x86_64-raw.img.gz` | 用 ISO 在 QEMU 里无人值守装好的 8G 整盘（dd 到盘直接可开） |
+| `AgentOS-<ver>-x86_64.qcow2` | 同上，qcow2（-c 压缩，约 515MB），云主机直接挂 |
+
+仓库自带 `vendor/kernel/`（vmlinuz + 51 个 .ko + modules.dep + 静态 busybox，约 19MB），
+所以 CI 不需要 Debian rootfs 也能复现同一套 initrd；`scripts/ci-inputs.sh` 负责把它摆成
+脚本期望的 `/home/user/agentos` 布局。引擎按 `LLAMA_TAG` 从 llama.cpp 源码构建
+（`GGML_NATIVE=OFF`，可移植基线），模型从 HuggingFace 下载。
+
+本地等价操作：
+```bash
+bash scripts/ci-inputs.sh
+make init
+bash scripts/05c-root-initrd.sh && bash scripts/06-payload.sh
+bash scripts/09-rootfs-squashfs.sh && bash scripts/08-install-assets.sh
+INITRD=build/install/initramfs-root.cpio.gz OUT=build/agentos-install2.iso DEFAULT=3 bash scripts/07-iso.sh
+bash scripts/ci-install-image.sh      # -> build/release/{agentos-raw.img, agentos.qcow2}
+```

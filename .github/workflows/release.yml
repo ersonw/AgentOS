@@ -1,0 +1,102 @@
+name: Release build (ISO + raw + qcow2)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "版本 tag（例如 v1.0.0）"
+        required: true
+        default: v1.0.0
+
+permissions:
+  contents: write
+
+env:
+  KREL: 6.1.0-50-amd64
+  LLAMA_TAG: b12845
+  MODEL_URL: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
+  AGO: /home/user/agentos
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 系统依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential cmake git curl unzip xz-utils \
+            qemu-system-x86 qemu-utils \
+            squashfs-tools xorriso mtools dosfstools e2fsprogs \
+            grub-pc-bin grub-efi-amd64-bin ovmf cpio patchelf file
+
+      - name: 布置 /home/user/agentos（脚本要求的开发机布局）
+        run: |
+          sudo mkdir -p /home/user/agentos/models /home/user/agentos/llama.cpp/build-base/bin
+          sudo chown -R "$USER" /home/user/agentos
+          bash scripts/ci-inputs.sh
+
+      - name: 下载模型（Qwen2.5-0.5B q4_k_m）
+        run: |
+          curl -L --fail --retry 3 -o /home/user/agentos/models/qwen2.5-0.5b-instruct-q4_k_m.gguf "$MODEL_URL"
+          ls -lh /home/user/agentos/models/
+
+      - name: 构建 llama.cpp（可移植基线，无原生 ISA）
+        run: |
+          git clone --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp /tmp/llama.cpp
+          cmake -S /tmp/llama.cpp -B /tmp/llama-build \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+            -DGGML_NATIVE=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+          cmake --build /tmp/llama-build -j "$(nproc)" --target llama-server llama-cli
+          cp -fL /tmp/llama-build/bin/llama-server /tmp/llama-build/bin/llama-cli \
+                 /home/user/agentos/llama.cpp/build-base/bin/
+          cp -fL /tmp/llama-build/bin/*.so* /home/user/agentos/llama.cpp/build-base/bin/
+          ls /home/user/agentos/llama.cpp/build-base/bin | head
+
+      - name: 编译 PID1 与用户态
+        run: make init
+
+      - name: 组装引导件 / payload / 根 / 安装资产 / ISO
+        run: |
+          bash scripts/05c-root-initrd.sh
+          bash scripts/06-payload.sh
+          bash scripts/09-rootfs-squashfs.sh
+          bash scripts/08-install-assets.sh
+          INITRD=build/install/initramfs-root.cpio.gz OUT=build/agentos-install2.iso DEFAULT=3 bash scripts/07-iso.sh
+
+      - name: 装机并产出 raw.img / qcow2
+        run: bash scripts/ci-install-image.sh
+
+      - name: 命名与摘要
+        id: pack
+        run: |
+          VER="${{ github.event.release.tag_name || inputs.tag }}"
+          cd build/release
+          mv agentos-raw.img "AgentOS-${VER}-x86_64-raw.img"
+          mv agentos.qcow2  "AgentOS-${VER}-x86_64.qcow2"
+          cp ../agentos-install2.iso "AgentOS-${VER}-x86_64-install.iso"
+          gzip -9 -c "AgentOS-${VER}-x86_64-raw.img" > "AgentOS-${VER}-x86_64-raw.img.gz"
+          rm -f "AgentOS-${VER}-x86_64-raw.img"
+          sha256sum AgentOS-* > SHA256SUMS.txt
+          ls -lh
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agentos-images
+          path: build/release/AgentOS-*
+          retention-days: 14
+
+      - name: 上传到 Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" \
+            build/release/AgentOS-* build/release/SHA256SUMS.txt --clobber
