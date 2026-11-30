@@ -22,6 +22,11 @@ E2SBIN=""
 for c in /usr/sbin/mke2fs /usr/sbin/resize2fs; do [ -x "$c" ] && E2SBIN="$E2SBIN $c"; done
 if [ -z "$E2SBIN" ]; then echo "!! 缺 mke2fs/resize2fs（apt install e2fsprogs），数据分区将无法创建/扩容"; fi
 mkdir -p "$OUT/bin" "$OUT/lib/backends/base" "$OUT/share"
+# MCP 假服务端（scripts/mcp-mock.sh）跟着 payload 走：没有真 MCP 服务的机器上，
+# /mcp add mock /opt/agentos/bin/mcp-mock 就能本地验协议链路（研发/诊断用，纯 sh，几十行）。
+if [ -f "$(dirname "$0")/mcp-mock.sh" ]; then
+    install -m 755 "$(dirname "$0")/mcp-mock.sh" "$OUT/bin/mcp-mock"
+fi
 
 # payload/bin 就是安装后的 /opt/agentos/bin，必须放最新 PID1，
 # 否则 05b 先拷 payload 再装 init 的旧顺序会把新鲜二进制盖掉
