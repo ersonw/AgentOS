@@ -417,6 +417,10 @@ static int probe_backends(char *summary, size_t cap)
     if (nthr < 1) nthr = 1;
     for (char *p = out; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
     if (n > 0) { snprintf(summary, cap, "CPU x%d - ready", nthr); return 1; }
+    /* 超时不是"引擎坏了"：只是 CPU 慢/在纯模拟里模型还没装完。此时绝不能标 engine-fail
+     * 把后端判死（第四十三轮 arm64 实测：UEFI+GRUB 冷启动，引擎要 41.5s 才出词，
+     * 5s 上限下被误判 engine-fail）。报"后台装载中"，首个提问继续等 AGO_ASK_WAIT。 */
+    if (timed_out) { snprintf(summary, cap, "CPU x%d - loading（后台装载中，首个提问继续等）", nthr); return 1; }
     snprintf(summary, cap, "engine-fail n=%d exit=%d raw=%d %.160s", n, g_eng_status, g_eng_raw, out);
     {   /* 引擎起不来时把服务端日志抖到串口，否则只能瞎猜 */
         FILE *sf = fopen("/tmp/.srv.log", "r");
