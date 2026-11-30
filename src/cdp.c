@@ -202,6 +202,12 @@ static void jesc2(const char *in, char *out, size_t cap)
  * 同一个 WS —— 分两次连接会被浏览器当成两个会话，按钮状态就断了。 */
 /* 会话原语：开一次 WS、发一条、等它自己的 id 回复。
  * cdp_ws_seq（固定序列）和 cdp_batch（带等待/轮询的脚本）都建在这两个函数上。 */
+static int cdp_send_wait(int fd, const char *msg, int id, char *out, size_t cap);
+
+/* 记住最近一次 size: 设定的视口。CDP 的 Emulation 覆盖是"会话级"的（实测：新连接又回到 800x521），
+ * 所以每次新建连接时把记住的视口重新下发一遍，界面上就表现为"设一次，后面的截图都按这个尺寸"。 */
+static int g_dev_w, g_dev_h;
+
 static int cdp_open_ws(char *err, size_t errcap)
 {
     char host[64] = "", path[512] = "";
@@ -211,7 +217,12 @@ static int cdp_open_ws(char *err, size_t errcap)
         return -1;
     }
     int fd = ws_connect(host, port, path, err, errcap);
-    if (fd < 0) { logline("cdp: ws 连不上 %s", err); }
+    if (fd < 0) { logline("cdp: ws 连不上 %s", err); return -1; }
+    if (g_dev_w > 0 && g_dev_h > 0) {
+        char m[320], r[320];
+        snprintf(m, sizeof(m), "{\"id\": 0, \"method\": \"Emulation.setDeviceMetricsOverride\", \"params\": {\"width\": %d, \"height\": %d, \"deviceScaleFactor\": 1, \"mobile\": false}}", g_dev_w, g_dev_h);
+        if (cdp_send_wait(fd, m, 0, r, sizeof(r)) != 0) logline("cdp: 视口回放失败 %.80s", r);
+    }
     return fd;
 }
 
@@ -447,8 +458,10 @@ static int shot_cb(void *ud, const char *d, size_t n, int new_frame)
 /* 在已连好的 fd 上发一条截图请求并把结果流式写到 path。返回 0/-1，err 写错误原因。 */
 static int shot_stream_fd(int fd, const char *msg, const char *path, long *bytes, int *w, int *h, char *err, size_t errcap)
 {
-    FILE *f = fopen(path, "wb");
-    if (!f) { snprintf(err, errcap, "写 %s 失败", path); return -1; }
+    char tmp[340];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { snprintf(err, errcap, "写 %s 失败", tmp); return -1; }
     struct shot_st st;
     memset(&st, 0, sizeof(st));
     st.f = f;
@@ -474,6 +487,7 @@ static int shot_stream_fd(int fd, const char *msg, const char *path, long *bytes
         unlink(path);
         return -1;
     }
+    if (rename(tmp, path) != 0) { snprintf(err, errcap, "改名 %s 失败", path); unlink(tmp); return -1; }
     *bytes = st.bytes;
     png_size(st.ihdr, st.ih_n, w, h);
     return 0;
@@ -503,7 +517,7 @@ int cdp_shot(char *out, size_t cap)
  * 也能把 shot 拿到的截图直接落盘 —— 这些都是"先发后等"的模式做不到的。
  * 注意 AGO_CMD 会把 ',' 和 '|' 换成空格，所以 click:200,120 与 click:200 120 等价。 */
 struct cdp_op {
-    char kind;          /* t=type k=key c=click e=eval n=nav w=wait s=shot u=until z=size l=load */
+    char kind;          /* t=type k=key c=click e=eval n=nav w=wait s=shot u=until z=size l=load q=sel */
     int x, y, ms;
     char arg[420];
 };
@@ -555,8 +569,9 @@ int cdp_batch(const char *script, char *out, size_t cap)
             o->kind = 'z'; nop++;
         }
         else if (!strcmp(a, "load")) { o->kind = 'l'; nop++; }
+        else if (!strncmp(a, "sel:", 4)) { o->kind = 'q'; snprintf(o->arg, sizeof(o->arg), "%s", a + 4); nop++; }
         else if (!strcmp(a, "shot")) { o->kind = 's'; nop++; }
-        else { snprintf(out, cap, "AI> 不认识的动作：%.30s（支持 type:/key:/click:/eval:/nav:/wait:/until:/load:/size:/shot）", a); return -1; }
+        else { snprintf(out, cap, "AI> 不认识的动作：%.30s（支持 type:/key:/click:/eval:/nav:/wait:/until:/sel:/load:/size:/shot）", a); return -1; }
     }
     if (!nop) { snprintf(out, cap, "AI> 用法：/cdp do click:100 200;type:hi;nav:http://a/;wait:500;eval:document.title;shot"); return -1; }
 
@@ -588,8 +603,29 @@ int cdp_batch(const char *script, char *out, size_t cap)
             /* 改视口：device metrics override，用来触发比真机屏更大的截图 */
             snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Emulation.setDeviceMetricsOverride\", \"params\": {\"width\": %d, \"height\": %d, \"deviceScaleFactor\": 1, \"mobile\": false}}", id + 1, o->x, o->y);
             if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
+            g_dev_w = o->x; g_dev_h = o->y;     /* 记住，后续新连接自动回放 */
             id++; sent++;
             snprintf(report + strlen(report), sizeof(report) - strlen(report), "  视口改为 %dx%d\n", o->x, o->y);
+            continue;
+        }
+        if (o->kind == 'q') {
+            /* sel:<css>：等一个元素出现（等价 until:!!document.querySelector(...)），省得手写 JS */
+            int rounds = 0, ok = 0;
+            char css[420], esc[460], expr[520];
+            jesc2(o->arg, css, sizeof(css));
+            snprintf(expr, sizeof(expr), "document.querySelector('%s')?1:0", css);
+            jesc2(expr, esc, sizeof(esc));
+            for (; rounds < 20; rounds++) {
+                if (rounds) usleep(150000);
+                snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Runtime.evaluate\", \"params\": {\"expression\": \"%s\", \"returnByValue\": true}}", id + 1, esc);
+                if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
+                id++; sent++;
+                char v[64] = "";
+                json_value_of(last, "value", v, sizeof(v));
+                if (!strcmp(v, "1") || strstr(last, "\"value\":1")) { ok = 1; break; }
+            }
+            snprintf(report + strlen(report), sizeof(report) - strlen(report),
+                     "  sel(%.32s) %s（%d 轮）\n", o->arg, ok ? "出现了" : "3s 内没出现", rounds + 1);
             continue;
         }
         if (o->kind == 'u') {
