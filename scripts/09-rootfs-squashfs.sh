@@ -29,6 +29,11 @@ sudo cp -a "$PAYLOAD/lib/." "$ROOT/opt/agentos/lib/" 2>/dev/null || true
 # e2fsprogs（mke2fs/resize2fs）：数据分区首次格式化与云主机扩容都要用
 [ -d "$PAYLOAD/sbin" ] && sudo cp -a "$PAYLOAD/sbin" "$ROOT/opt/agentos/" || echo "!! payload 里没有 sbin"
 
+VER=$(cd "$SRC" && git describe --tags --always --dirty 2>/dev/null || echo unknown)
+VER=${AGENTOS_VERSION:-$VER}
+printf '%s %s %s\n' "$VER" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(uname -m)" | sudo tee "$ROOT/opt/agentos/VERSION" >/dev/null
+echo "  版本标记：$(cat "$ROOT/opt/agentos/VERSION")"
+
 echo "[2/4] PID1 与 busybox"
 sudo install -m 755 "$SRC/build/agent-init-static" "$ROOT/opt/agentos/bin/agent-init"
 # /init 必须是普通文件，不能是符号链接：switch_root 前的 access("/newroot/init") 会把
@@ -37,9 +42,21 @@ sudo install -m 755 "$SRC/build/agent-init-static" "$ROOT/init"
 BB=/home/user/agentos/busybox-static
 [ -x "$BB" ] && file "$BB" | grep -q statically || { echo "缺静态 busybox"; exit 1; }
 sudo cp "$BB" "$ROOT/bin/busybox"; sudo chmod 755 "$ROOT/bin/busybox"
-for a in sh ls cat mount umount mkdir ps dmesg sleep echo reboot poweroff; do
+# busybox 里有的常用 applet 全建软链：AI 想"用命令干活"（cat 读文件、sed 改行、
+# grep 找串、tar 解包、wget 拉东西）就不用记路径。没有的（ssh/ftp）跳过不报错，
+# 需要时用 /gh 从 Release 装对应的静态二进制到 bin/。
+for a in sh ls cat mount umount mkdir ps dmesg sleep echo reboot poweroff \
+         sed awk grep egrep fgrep cut tr head tail wc sort uniq tee nl od \
+         base64 md5sum sha256sum tar gzip gunzip zcat unzip xz zstd \
+         cp mv rm ln touch chmod chown chgrp df du free uptime date \
+         find xargs env printf seq yes hexdump strings diff cmp \
+         wget nc ping hostname ifconfig ip udhcpc route netstat nslookup \
+         ash expr test touch stat du passwd su clear; do
   sudo ln -sf /bin/busybox "$ROOT/bin/$a"
 done
+
+# curl 在 squashfs 里是 /opt/agentos/bin/curl（静态版），给 /bin 一个软链，命令行里少记路径
+[ -x "$ROOT/opt/agentos/bin/curl" ] && sudo ln -sf /opt/agentos/bin/curl "$ROOT/bin/curl"
 
 # /etc/resolv.conf 必须是"存在的普通文件"：DNS 走 bind-mount 覆盖它，只读 squashfs 里不能凭空创建
 sudo touch "$ROOT/etc/resolv.conf"

@@ -13,7 +13,13 @@
 #   BOOTX64.EFI GRUB EFI（同一套 config）
 set -euo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd)
-KERNEL=${KERNEL:-/home/user/agentos/rootfs/boot/vmlinuz-6.1.0-50-amd64}
+ARCH=${ARCH:-x86_64}
+case "$ARCH" in
+  x86_64)  KREL_DEF=6.1.0-50-amd64; EFI_NAME=BOOTX64.EFI;  EFI_FMT=x86_64-efi; ;;
+  aarch64) KREL_DEF=6.1.0-50-arm64; EFI_NAME=BOOTAA64.EFI; EFI_FMT=arm64-efi; ;;
+  *) echo "不支持的 ARCH=$ARCH"; exit 1;;
+esac
+KERNEL=${KERNEL:-/home/user/agentos/rootfs/boot/vmlinuz-$KREL_DEF}
 INITRD=${INITRD:-$SRC/build/install/initramfs-root.cpio.gz}   # 磁盘形态只放引导件（05c），不再塞模型
 OUTDIR=${OUTDIR:-$SRC/build/install}
 P1_MB=${P1_MB:-64}           # 只放引导件：内核 8MB + initrd 十几 MB + GRUB 模块；系统本体在 p2（09）
@@ -66,13 +72,16 @@ normal
 EOF
 MODS_B="biosdisk part_msdos fat search search_fs_file normal configfile linux all_video serial echo test"
 MODS_E="part_gpt part_msdos fat search search_fs_file normal configfile linux all_video serial echo test efi_gop efi_uga"
-grub-mkimage -O i386-pc -p /grub -c "$WORK/embed.cfg" -o "$OUTDIR/core.img" $MODS_B
-grub-mkimage -O x86_64-efi -p /grub -c "$WORK/embed.cfg" -o "$WORK/p1/EFI/BOOT/BOOTX64.EFI" $MODS_E
-cp /usr/lib/grub/i386-pc/boot.img "$OUTDIR/boot.img"
-stat -c '  boot.img %s B / core.img %s B' "$OUTDIR/boot.img"
-ls -l "$OUTDIR/core.img" | awk '{print "  core.img", $5, "B"}'
-# core.img 必须塞得进 MBR 之后、第一个分区之前的空档（LBA 1..2047 = 1MB）
-[ "$(stat -c%s "$OUTDIR/core.img")" -le $((2047*512)) ] || { echo "core.img 超过 MBR 空档"; exit 1; }
+# arm64 没有 legacy BIOS 这一段：只出 BOOTAA64.EFI（GPT/ESP 启动），
+# 这也意味着 arm64 目前只能"从 ISO 启动"，装机写盘（需要 GPT+ESP 逻辑）另行实现。
+if [ "$ARCH" = x86_64 ]; then
+  grub-mkimage -O i386-pc -p /grub -c "$WORK/embed.cfg" -o "$OUTDIR/core.img" $MODS_B
+  cp /usr/lib/grub/i386-pc/boot.img "$OUTDIR/boot.img"
+  ls -l "$OUTDIR/core.img" | awk '{print "  core.img", $5, "B"}'
+  # core.img 必须塞得进 MBR 之后、第一个分区之前的空档（LBA 1..2047 = 1MB）
+  [ "$(stat -c%s "$OUTDIR/core.img")" -le $((2047*512)) ] || { echo "core.img 超过 MBR 空档"; exit 1; }
+fi
+grub-mkimage -O "$EFI_FMT" -p /grub -c "$WORK/embed.cfg" -o "$WORK/p1/EFI/BOOT/$EFI_NAME" $MODS_E
 
 echo "[3/4] 把文件塞进 FAT"
 export MTOOLS_SKIP_CHECK=1
@@ -80,16 +89,16 @@ for d in ::/boot ::/boot/agentos ::/grub ::/EFI ::/EFI/BOOT; do mmd -i "$OUTDIR/
 mcopy -i "$OUTDIR/p1.img" "$WORK/p1/boot/agentos/vmlinuz" ::/boot/agentos/vmlinuz
 mcopy -i "$OUTDIR/p1.img" "$WORK/p1/boot/agentos/initramfs.cpio.gz" ::/boot/agentos/initramfs.cpio.gz
 mcopy -i "$OUTDIR/p1.img" "$WORK/p1/grub/grub.cfg" ::/grub/grub.cfg
-mcopy -i "$OUTDIR/p1.img" "$WORK/p1/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+mcopy -i "$OUTDIR/p1.img" "$WORK/p1/EFI/BOOT/$EFI_NAME" "::/EFI/BOOT/$EFI_NAME"
 
 # GRUB 模块目录一并铺进分区：EFI 下 `linux` 会自动去 $prefix/x86_64-efi/linuxefi.mod
 # 拉模块（UEFI 实测就报过 "file /grub/x86_64-efi/linuxefi.mod not found"），
 # BIOS 侧同理需要 /grub/i386-pc/*.mod。grub-install 本来就是这么装的。
 mkdir -p "$WORK/p1/grub"
-cp -r /usr/lib/grub/x86_64-efi "$WORK/p1/grub/"
-cp -r /usr/lib/grub/i386-pc "$WORK/p1/grub/"
-mcopy -s -i "$OUTDIR/p1.img" "$WORK/p1/grub/x86_64-efi" ::/grub/
-mcopy -s -i "$OUTDIR/p1.img" "$WORK/p1/grub/i386-pc" ::/grub/
+cp -r "/usr/lib/grub/$EFI_FMT" "$WORK/p1/grub/"
+[ "$ARCH" = x86_64 ] && cp -r /usr/lib/grub/i386-pc "$WORK/p1/grub/"
+mcopy -s -i "$OUTDIR/p1.img" "$WORK/p1/grub/$EFI_FMT" ::/grub/
+[ "$ARCH" = x86_64 ] && mcopy -s -i "$OUTDIR/p1.img" "$WORK/p1/grub/i386-pc" ::/grub/ || true
 
 echo "[4/4] 自检（mdir 列分区里的文件）"
 mdir -i "$OUTDIR/p1.img" ::/boot/agentos 2>/dev/null | sed -n '2,5p'

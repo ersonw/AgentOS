@@ -1,0 +1,148 @@
+/* mem.c — 记忆与上下文压缩
+ *
+ * 为什么要压缩：对话框只有 64 行可视历史（UI_MAXLINE），全留着既撑爆窗口，
+ * 也会把每轮都塞给模型的"上下文"无限膨胀。做法和真人聊天一样：
+ * 早期内容压成一句摘要存进长期记忆（落盘，跨重启），窗口里只留最近的若干行。
+ *
+ * 压缩策略（两级，先便宜后贵）：
+ *   1) 本地摘要：取被压区间的用户提问/关键词 + 首尾，拼一句 300 字节以内的中文摘要；
+ *   2) 有引擎时（后续）可换成模型摘要——现在不假装已经有，摘要里会标明是"原文要点"。
+ * 记忆文件是 append-only（$AGO_STATE/memory.log），坏一行不影响其它行。
+ */
+#include "agentos.h"
+#include "mem.h"
+#include "ui.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <time.h>
+
+static const char *state_dir(void)
+{
+    const char *e = getenv("AGO_STATE");
+    if (e && *e) return e;
+    if (access("/var/agent", W_OK) == 0) return "/var/agent";
+    return "/tmp/agent";
+}
+
+static const char *memfile(void)
+{
+    static char p[300];
+    snprintf(p, sizeof(p), "%s/memory.log", state_dir());
+    return p;
+}
+
+int mem_init(void)
+{
+    char d[300]; snprintf(d, sizeof(d), "%s", state_dir());
+    for (char *s = d + 1; *s; s++) if (*s == '/') { *s = 0; mkdir(d, 0755); *s = '/'; }
+    mkdir(d, 0755);
+    FILE *f = fopen(memfile(), "a");
+    if (f) fclose(f);
+    return mem_count();
+}
+
+int mem_count(void)
+{
+    FILE *f = fopen(memfile(), "r");
+    if (!f) return 0;
+    char l[600]; int n = 0;
+    while (fgets(l, sizeof(l), f)) if (l[0]) n++;
+    fclose(f);
+    return n;
+}
+
+int mem_add(const char *summary)
+{
+    if (!summary || !*summary) return -1;
+    mem_init();
+    FILE *f = fopen(memfile(), "a");
+    if (!f) { logline("mem: 写入失败 %s", memfile()); return -1; }
+    fprintf(f, "%ld\t%s\n", (long)time(NULL), summary);
+    fclose(f);
+    logline("mem: 记录 %.120s", summary);
+    return 0;
+}
+
+int mem_list(char *out, size_t cap, int limit)
+{
+    FILE *f = fopen(memfile(), "r");
+    if (!f) { snprintf(out, cap, "AI> 还没有记忆（对话超过 26 行会自动压缩存一条）"); return 0; }
+    static char lines[200][600]; int n = 0;
+    char l[600];
+    while (fgets(l, sizeof(l), f) && n < 200) {
+        l[strcspn(l, "\r\n")] = 0;
+        if (l[0]) snprintf(lines[n++], 600, "%s", l);
+    }
+    fclose(f);
+    if (!n) { snprintf(out, cap, "AI> 记忆为空"); return 0; }
+    size_t used = snprintf(out, cap, "AI> 记忆 %d 条：\n", n);
+    int from = n > limit ? n - limit : 0;
+    for (int i = from; i < n && used + 300 < cap; i++) {
+        char ts[32] = "";
+        long t = 0; char body[600] = "";
+        if (sscanf(lines[i], "%ld\t%599[^\n]", &t, body) != 2) continue;
+        struct tm *tm = localtime(&t);
+        if (tm) strftime(ts, sizeof(ts), "%m-%d %H:%M", tm);
+        used += snprintf(out + used, cap - used, "AI> %s %s\n", ts, body);
+    }
+    return n;
+}
+
+int mem_search(const char *kw, char *out, size_t cap)
+{
+    if (!kw || !*kw) { snprintf(out, cap, "AI> 用法：/recall 关键词"); return 0; }
+    FILE *f = fopen(memfile(), "r");
+    if (!f) { snprintf(out, cap, "AI> 没有记忆文件"); return 0; }
+    size_t used = 0; int hit = 0;
+    char l[600];
+    used += snprintf(out + used, cap - used, "AI> 含 \"%s\" 的记忆：\n", kw);
+    while (fgets(l, sizeof(l), f) && used + 300 < cap) {
+        if (!strcasestr(l, kw)) continue;
+        l[strcspn(l, "\r\n")] = 0;
+        used += snprintf(out + used, cap - used, "AI> %s\n", l);
+        hit++;
+    }
+    fclose(f);
+    if (!hit) snprintf(out + used, cap - used, "AI> 没有匹配（/memory 看全部）");
+    logline("mem: 检索 \"%s\" 命中 %d", kw, hit);
+    return hit;
+}
+
+/* 压缩：把最早的 (n - keep) 行合成一条记忆。
+ * 参数用裸指针是为了不把 ui_state_t 的依赖漏进这一层；调用方传 &s->hist.text / color 跨度。 */
+int ctx_compress(unsigned char *hist_base, int maxline, int textsz, int *n, int keep)
+{
+    if (!n || *n <= keep + 4) return 0;
+    int cut = *n - keep;
+    char sum[420] = "";
+    size_t used = 0;
+    int users = 0, ais = 0;
+    for (int i = 0; i < cut && used + 60 < sizeof(sum); i++) {
+        const char *t = (const char *)hist_base + (size_t)i * (size_t)textsz;
+        if (!*t) continue;
+        if (strncmp(t, "你>", 3) == 0) users++;
+        else if (strncmp(t, "AI>", 3) == 0) ais++;
+        /* 只摘"用户问了什么"，AI 的长回复不进摘要，否则摘要会跟原文一样长 */
+        if (strncmp(t, "你>", 3) && strncmp(t, "AI>", 3)) continue;
+        if (strncmp(t, "AI>", 3) == 0) continue;
+        used += snprintf(sum + used, sizeof(sum) - used, "%s%.48s; ", users > 1 ? " / " : "", t + 4);
+    }
+    (void)maxline;
+    if (!sum[0]) snprintf(sum, sizeof(sum), "（%d 轮对话，无有效用户提问）", cut / 2);
+    char rec[600];
+    snprintf(rec, sizeof(rec), "[压缩 %d 行 | 用户%d AI%d] %s", cut, users, ais, sum);
+    mem_add(rec);
+
+    /* 窗口内左移：删掉最早 cut 行 */
+    for (int i = cut; i < *n; i++) {
+        char *dst = (char *)hist_base + (size_t)(i - cut) * (size_t)textsz;
+        char *src = (char *)hist_base + (size_t)i * (size_t)textsz;
+        memcpy(dst, src, (size_t)textsz);
+    }
+    *n -= cut;
+    logline("ctx: 压缩 %d 行 → 记忆（剩 %d 行）", cut, *n);
+    return cut;
+}

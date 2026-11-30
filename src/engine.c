@@ -184,6 +184,28 @@ int engine_start(eng_proc_t *ep, const char *model, int threads, long timeout_ms
     return 0;
 }
 
+/* 换模型/换后端时必须真停进程：engine_start 的"端口在跑就复用"会让
+ * 用户以为换了模型，其实还在吃旧权重。这里先 SIGTERM 自己 fork 的那个 pid，
+ * 再按 /proc 兜底清残留，最后等端口真正空出来。 */
+int engine_stop(eng_proc_t *ep)
+{
+    if (ep && ep->pid > 1) {
+        log_eng("停引擎 pid=%d", (int)ep->pid);
+        kill(ep->pid, SIGTERM);
+        for (int i = 0; i < 50; i++) {
+            int st = 0;
+            if (waitpid(ep->pid, &st, WNOHANG) == ep->pid) break;
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 100 * 1000000L };
+            nanosleep(&ts, NULL);
+        }
+        kill(ep->pid, SIGKILL);
+        int st = 0; waitpid(ep->pid, &st, WNOHANG);   /* 收尸，避免僵尸 */
+        ep->pid = 0; ep->master = -1;
+    }
+    kill_stale_engine();
+    return tcp_ready(2000);
+}
+
 /* ---- 极简 HTTP/1.1 客户端（只处理 Content-Length 响应） ---- */
 
 static int http_buf(char *out, size_t cap, int used, const char *s, size_t n)
@@ -239,6 +261,15 @@ static int json_content(const char *src, char *out, size_t cap)
 int engine_ask(eng_proc_t *ep, const char *model, const char *prompt,
                int n_predict, int threads, char *out, size_t cap, long timeout_ms)
 {
+    /* 用户选了远端平台（/provider use 某平台）时不碰本地引擎：
+     * 这是"本机算不动就上云"的开关，切换点只有一个，不做魔改式并存。 */
+    if (remote_current()) {
+        int n = remote_ask(prompt, n_predict, out, cap, timeout_ms);
+        if (n > 0) return n;
+        logline("remote: %s 没出正文，回退本地引擎", remote_current());
+        out[0] = 0;
+    }
+
     const char *w = getenv("AGO_ENGINE_WAIT");
     long boot_wait = w ? atol(w) : 120000;   /* 首模型装载时间；TCG 无加速时会很长 */
     if (engine_start(ep, model ? model : "", threads, boot_wait) != 0) {

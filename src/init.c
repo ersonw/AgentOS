@@ -278,6 +278,34 @@ static void switch_to_real_root(char **argv)
 #include <sys/ioctl.h>
 #include <ctype.h>
 
+/* 当前在用的模型路径（引擎进程实际装载的那个）——/model 切换后要改它，
+ * 否则下一轮 engine_ask 还会把旧路径当参数传进去（engine_start 复用端口时看不出差别） */
+static char g_model_cur[420];
+
+static int name_cmp(const void *a, const void *b)
+{ return strcmp((const char *)a, (const char *)b); }
+
+/* 收集所有可切换模型，顺序稳定（按完整路径排序），/model 的编号才对得上 */
+static int collect_models(char (*out)[420], int cap)
+{
+    static const char *dirs[] = { "/models", "/opt/agentos/models", "/var/agent/models", "/tmp/models" };
+    int n = 0;
+    for (size_t i = 0; i < sizeof(dirs)/sizeof(dirs[0]); i++) {
+        DIR *d = opendir(dirs[i]);
+        if (!d) continue;
+        struct dirent *e;
+        while ((e = readdir(d)) && n < cap) {
+            size_t l = strlen(e->d_name);
+            if (!(l > 5 && !strcmp(e->d_name + l - 5, ".gguf"))) continue;
+            snprintf(out[n], 420, "%s/%s", dirs[i], e->d_name);
+            n++;
+        }
+        closedir(d);
+    }
+    qsort(out, n, 420, name_cmp);
+    return n;
+}
+
 static const char *first_model(char *buf, size_t cap)
 {
     /* 真实机器上模型可能在：initramfs 内 /models、安装后的 /opt/agentos/models、
@@ -297,7 +325,22 @@ static const char *first_model(char *buf, size_t cap)
             }
         }
         closedir(d);
-        if (buf[0]) { logline("模型 = %s", buf); return buf; }
+        if (buf[0]) {
+            /* 已经通过 /model 切换过、且那个文件还在，就别让"第一条找到的模型"
+             * 把当前模型改回去（/bench、对话都会走这里，否则状态栏和日志会骗人）。 */
+            if (g_model_cur[0]) {
+                struct stat st;
+                if (stat(g_model_cur, &st) == 0 && st.st_size > 0) {
+                    snprintf(buf, cap, "%s", g_model_cur);
+                    return buf;
+                }
+                logline("当前模型 %s 已不可用，重新探测", g_model_cur);
+                g_model_cur[0] = 0;
+            }
+            logline("模型 = %s", buf);
+            snprintf(g_model_cur, sizeof(g_model_cur), "%s", buf);
+            return buf;
+        }
         logline("model dir %s 里没有 .gguf", dirs[i]);
     }
     return NULL;
@@ -735,6 +778,73 @@ static void cmd_pull(ui_state_t *s, const char *url, const char *dir)
     logline("pull OK url=%s → %s %ld bytes %.1fs", url, dst, (long)st.st_size, dt / 1000.0);
 }
 
+/* /model <n>：真停旧引擎、真装新模型，成功与否只看端口是否起来 + 日志时间。
+ * 慢机器上换 7B 级模型可能要几分钟（TCG 更久），所以给状态栏和串口都留进度。 */
+static void cmd_model_select(ui_state_t *s, fb_t *fb, text_t *tx, int have_font, const char *arg)
+{
+    static char (*paths)[420] = NULL;
+    if (!paths) paths = malloc(64 * 420);
+    int n = paths ? collect_models(paths, 64) : 0;
+    if (!n) { ui_hist_add(s, "AI> 没有可切换的模型", C_WARN); return; }
+    int idx = atoi(arg);
+    if (idx < 1 || idx > n) {
+        char line[120];
+        snprintf(line, sizeof(line), "AI> 编号应在 1~%d（/model 看列表）", n);
+        ui_hist_add(s, line, C_WARN);
+        return;
+    }
+    const char *path = paths[idx - 1];
+    char line[360];
+    if (g_model_cur[0] && !strcmp(path, g_model_cur)) {
+        ui_hist_add(s, "AI> 这个模型已经在用了", C_TEXT);
+        return;
+    }
+    const char *b = strrchr(path, '/'); b = b ? b + 1 : path;
+    snprintf(line, sizeof(line), "AI> 切换模型 → %s（%.0f MB）…", b, file_mb(path));
+    ui_hist_add(s, line, C_TEXT);
+    ui_set_status(s, "装载模型 %s", b);
+    if (have_font) ui_render(fb, tx, s);
+    logline("model switch 请求：%s（旧=%s）", path, g_model_cur[0] ? g_model_cur : "-");
+
+    long t0 = (long)ETICK();
+    engine_stop(&g_ep);
+    long t_stop = (long)ETICK() - t0;
+    const char *w = getenv("AGO_ENGINE_WAIT");
+    long boot_wait = w ? atol(w) : 180000;
+    int rc = engine_start(&g_ep, path, 4, boot_wait);
+    long dt = (long)ETICK() - t0;
+    if (rc != 0) {
+        snprintf(line, sizeof(line), "AI> 切换失败（status=%d，%.1f s），旧模型已停", g_eng_status, dt / 1000.0);
+        ui_hist_add(s, line, C_WARN);
+        logline("model switch FAILED rc=%d status=%d stop=%ldms total=%ldms",
+                rc, g_eng_status, t_stop, dt);
+        g_model_cur[0] = 0;
+        ui_set_status(s, "就绪");
+        return;
+    }
+    snprintf(g_model_cur, sizeof(g_model_cur), "%s", path);
+    snprintf(s->model, sizeof(s->model), "%s", b);
+    snprintf(line, sizeof(line), "AI> 已切到 %s（停旧 %ld ms，装载 %.1f s）", b, t_stop, (dt - t_stop) / 1000.0);
+    ui_hist_add(s, line, C_TEXT);
+    logline("model switch OK → %s pid=%d stop=%ldms load=%ldms", path, (int)g_ep.pid, t_stop, dt - t_stop);
+    ui_set_status(s, "就绪");
+    if (have_font) ui_render(fb, tx, s);
+}
+
+/* 时长：纯数字=秒；后缀 s/m/h/d 分别按秒/分/时/天（/timer 30s、/every 1h） */
+static long parse_dur(const char *a)
+{
+    char *end = NULL;
+    double v = strtod(a, &end);
+    if (end == a || v <= 0) return -1;
+    long mult = 1;
+    if (*end == 's' || *end == 'S') mult = 1;
+    else if (*end == 'm' || *end == 'M') mult = 60;
+    else if (*end == 'h' || *end == 'H') mult = 3600;
+    else if (*end == 'd' || *end == 'D') mult = 86400;
+    return (long)(v * mult);
+}
+
 static void cmd_devices(ui_state_t *s)
 {
     int n = 0;
@@ -754,12 +864,56 @@ static void cmd_devices(ui_state_t *s)
     if (!n) ui_hist_add(s, "AI> 没有 /dev/input/event*（键盘鼠标都没接上）", C_WARN);
 }
 
+static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font);
+
+/* 定时任务到点就真的跑一轮：当成一条用户输入走同一条 dispatch，
+ * 这样 /timer /every 触发的东西和用户敲进去的完全一样，不存在两套语义。 */
+static int sched_tick(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
+{
+    char prompt[400]; long secs = 0;
+    int fired = 0;
+    while (sched_due(time(NULL), prompt, sizeof(prompt), &secs)) {
+        char hh[460];
+        snprintf(hh, sizeof(hh), "你> %s", prompt);
+        ui_hist_add(s, hh, C_ACCENT);
+        logline("sched: 触发任务（%lds）%s", secs, prompt);
+        snprintf(s->input, sizeof(s->input), "%s", prompt);
+        submit_turn(s, fb, tx, have_font);
+        if (have_font) ui_render(fb, tx, s);
+        fired++;
+        if (fired > 4) break;          /* 补跑上限，别把界面卡死 */
+    }
+    return fired;
+}
+
 /* 把输入行交给引擎，回答写进历史区 */
 static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
 {
     if (!s->input[0]) return;
+    /* 每轮开始前先看一眼窗口：超过 24 行就把最早的压成一条记忆（跨重启还在） */
+    if (s->hist.n > 24)
+        ctx_compress((unsigned char *)&s->hist.text[0][0], UI_MAXLINE, 256, &s->hist.n, 20);
     char q[256];
     snprintf(q, sizeof(q), "%s", s->input);
+    /* 脚本化自测用：一个输入行里用 ";;" 分隔多条命令，按顺序各走一遍同一 dispatch。
+     * 真机上 UI 一次只提交一行，这个分支不会触发（AGO_CMD 才会塞进来）。 */
+    if (strstr(q, ";;") && !s->busy) {
+        char seq[512];
+        snprintf(seq, sizeof(seq), "%s", q);
+        char *cur = seq, *next;
+        while (cur && *cur) {
+            next = strstr(cur, ";;");
+            if (next) { *next = 0; next += 2; }
+            while (*cur == ' ') cur++;
+            if (cur[0]) {
+                snprintf(s->input, sizeof(s->input), "%s", cur);
+                submit_turn(s, fb, tx, have_font);
+            }
+            cur = next;
+        }
+        s->input[0] = 0;
+        return;
+    }
     /* 斜杠命令：不走模型，直接执行（见上面 cmd_*） */
     if (q[0] == '/') {
         snprintf(s->input, sizeof(s->input), "%s", q);
@@ -772,9 +926,271 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
             s->hist.n = 0;
             ui_hist_add(s, "AI> 已清空对话", C_TEXT);
         } else if (!strncmp(q, "/model", 6)) {
-            int n = cmd_list_models_dir(s, "/models", "模型");
-            n += cmd_list_models_dir(s, "/var/agent/models", "已下载");
-            if (!n) ui_hist_add(s, "AI> 没找到 *.gguf（/models 或 /var/agent/models）", C_WARN);
+            const char *arg = q + 6;
+            while (*arg == ' ') arg++;
+            if (*arg) cmd_model_select(s, fb, tx, have_font, arg);
+            else {
+                static char (*paths)[420] = NULL;
+                if (!paths) paths = malloc(64 * 420);
+                int n = paths ? collect_models(paths, 64) : 0;
+                if (!n) ui_hist_add(s, "AI> 没找到 *.gguf（/models 或 /var/agent/models）", C_WARN);
+                for (int i = 0; i < n; i++) {
+                    char line[300];
+                    const char *b = strrchr(paths[i], '/'); b = b ? b + 1 : paths[i];
+                    snprintf(line, sizeof(line), "AI> %d) %s (%.0f MB)%s", i + 1, b,
+                             file_mb(paths[i]),
+                             strcmp(paths[i], g_model_cur) ? "" : "  <- 当前");
+                    ui_hist_add(s, line, C_TEXT);
+                }
+                if (n) ui_hist_add(s, "AI> 切换：/model <编号>", C_TEXT);
+            }
+        } else if (!strncmp(q, "/git", 4)) {
+            const char *a = q + 4;
+            while (*a == ' ') a++;
+            char path[520] = "", line[600];
+            if (!a[0]) ui_hist_add(s, "AI> 用法：/git owner/repo 或 /git https://github.com/owner/repo", C_WARN);
+            else if (apps_git(a, path, sizeof(path)) == 0) {
+                snprintf(line, sizeof(line), "AI> 源码已拉到 %s（/apps 可看清单）", path);
+                ui_hist_add(s, line, C_TEXT);
+            } else ui_hist_add(s, "AI> 拉取失败，看串口里 apps: 开头的行", C_WARN);
+        } else if (!strncmp(q, "/gh", 3)) {
+            const char *a = q + 3;
+            while (*a == ' ') a++;
+            if (!a[0]) { ui_hist_add(s, "AI> 用法：/gh owner/repo [资产名片段]", C_WARN); }
+            else {
+                char spec[256], hint[128] = "", path[520] = "", line[600];
+                snprintf(spec, sizeof(spec), "%s", a);
+                char *sp = strchr(spec, ' ');
+                if (sp) { *sp = 0; snprintf(hint, sizeof(hint), "%s", sp + 1); }
+                if (apps_gh(spec, hint[0] ? hint : NULL, path, sizeof(path)) == 0) {
+                    snprintf(line, sizeof(line), "AI> 已安装 %s → %s", spec, path);
+                    ui_hist_add(s, line, C_TEXT);
+                } else ui_hist_add(s, "AI> 下载/安装失败，看串口里 apps: 开头的行", C_WARN);
+            }
+        } else if (!strncmp(q, "/sh", 3)) {
+            const char *a = q + 3;
+            while (*a == ' ') a++;
+            if (!*a) ui_hist_add(s, "AI> 用法：/sh <shell 命令>（cat/sed/echo/grep/curl/wget... 都在）", C_WARN);
+            else {
+                char full[600]; snprintf(full, sizeof(full), "%s 2>&1", a);
+                FILE *fp = popen(full, "re");
+                static char out[6000];
+                size_t got = 0;
+                if (fp) {
+                    got = fread(out, 1, sizeof(out) - 1, fp);
+                    out[got] = 0;
+                    pclose(fp);
+                }
+                logline("sh: 执行 %.120s → %zu 字节", a, got);
+                if (!got) ui_hist_add(s, "AI> （无输出）", C_DIM);
+                else {
+                    int shown = 0;
+                    char *ln = out;
+                    while (ln && *ln && shown < 10) {
+                        char *nl = strchr(ln, '\n');
+                        if (nl) *nl = 0;
+                        char line[300]; snprintf(line, sizeof(line), "AI> %.240s", ln);
+                        ui_hist_add(s, line, C_TEXT);
+                        shown++;
+                        ln = nl ? nl + 1 : NULL;
+                    }
+                    if (shown == 10) ui_hist_add(s, "AI> …（输出过长，只显示前 10 行）", C_DIM);
+                }
+            }
+        } else if (!strncmp(q, "/memory", 7)) {
+            static char out[8000];
+            mem_list(out, sizeof(out), 12);
+            char *ln = out;
+            while (ln && *ln) {
+                char *nl = strchr(ln, '\n');
+                if (nl) *nl = 0;
+                ui_hist_add(s, ln, C_TEXT);
+                ln = nl ? nl + 1 : NULL;
+            }
+        } else if (!strncmp(q, "/recall", 7)) {
+            const char *a = q + 7;
+            while (*a == ' ') a++;
+            static char out[8000];
+            mem_search(a, out, sizeof(out));
+            char *ln = out;
+            while (ln && *ln) {
+                char *nl = strchr(ln, '\n');
+                if (nl) *nl = 0;
+                ui_hist_add(s, ln, C_TEXT);
+                ln = nl ? nl + 1 : NULL;
+            }
+        } else if (!strncmp(q, "/mcp", 4)) {
+            const char *a = q + 4;
+            while (*a == ' ') a++;
+            static char buf[4096];
+            if (!strncmp(a, "add", 3)) {
+                char nm[64], cmdline[400] = "";
+                sscanf(a + 3, " %63s %399[^\n]", nm, cmdline);
+                if (nm[0] && cmdline[0]) {
+                    int rc = mcp_add(nm, cmdline);
+                    ui_hist_add(s, rc == 0 ? "AI> 已添加 MCP 服务端" : "AI> 添加失败（配置写不了）",
+                                rc == 0 ? C_TEXT : C_WARN);
+                } else ui_hist_add(s, "AI> 用法：/mcp add 名字 <服务端命令>", C_WARN);
+            } else if (!strncmp(a, "tools", 5)) {
+                char nm[64] = "", tools[2048] = "";
+                sscanf(a + 5, " %63s", nm);
+                int n = mcp_tools(nm, tools, sizeof(tools));
+                char line[2600];
+                if (n < 0) snprintf(line, sizeof(line), "AI> 连不上 %s（看串口 mcp: 日志）", nm);
+                else snprintf(line, sizeof(line), "AI> %s 提供 %d 个工具：%s", nm, n, tools);
+                ui_hist_add(s, line, n < 0 ? C_WARN : C_TEXT);
+            } else if (!strncmp(a, "call", 4)) {
+                char nm[64] = "", tool[96] = "", args[400] = "{}";
+                sscanf(a + 4, " %63s %95s %399[^\n]", nm, tool, args);
+                static char res[4096];
+                int rc = mcp_call(nm, tool, args, res, sizeof(res));
+                ui_hist_add(s, rc == 0 ? res : "AI> 调用失败（看串口 mcp: 日志）", rc == 0 ? C_TEXT : C_WARN);
+            } else {
+                mcp_list(buf, sizeof(buf));
+                char *ln = buf;
+                while (ln && *ln) {
+                    char *nl = strchr(ln, '\n');
+                    if (nl) *nl = 0;
+                    ui_hist_add(s, ln, C_TEXT);
+                    ln = nl ? nl + 1 : NULL;
+                }
+            }
+        } else if (!strncmp(q, "/cdp", 4)) {
+            const char *a = q + 4;
+            while (*a == ' ') a++;
+            static char buf[8192];
+            if (!strncmp(a, "open", 4)) {
+                const char *u = a + 4;
+                while (*u == ' ') u++;
+                int rc = u[0] ? cdp_open(u, buf, sizeof(buf)) : -1;
+                ui_hist_add(s, rc == 0 ? buf : "AI> 打不开（先起 chromium --remote-debugging-port=9222）",
+                            rc == 0 ? C_TEXT : C_WARN);
+            } else if (!strncmp(a, "close", 5)) {
+                char id[128] = "";
+                sscanf(a + 5, " %127s", id);
+                int rc = cdp_close(id);
+                ui_hist_add(s, rc == 0 ? "AI> 已关闭该标签" : "AI> 关闭失败", rc == 0 ? C_TEXT : C_WARN);
+            } else if (!strncmp(a, "port", 4)) {
+                int p = atoi(a + 4);
+                cdp_set_port(p);
+                char l[100];
+                snprintf(l, sizeof(l), "AI> CDP 端口 = %d", p > 0 ? p : 9222);
+                ui_hist_add(s, l, C_TEXT);
+            } else {
+                int alive = cdp_alive();
+                int rc = alive ? cdp_targets(buf, sizeof(buf)) : -1;
+                if (rc != 0) ui_hist_add(s, "AI> 没有可连的浏览器（Chromium 需带 --remote-debugging-port=9222）", C_WARN);
+                else ui_hist_add(s, buf[0] ? buf : "AI> 浏览器在线，但没有打开的标签", C_TEXT);
+            }
+        } else if (!strncmp(q, "/timer", 6) || !strncmp(q, "/every", 6)) {
+            int every = !strncmp(q, "/every", 6);
+            const char *a = q + (every ? 6 : 6);
+            while (*a == ' ') a++;
+            char dur[32] = "", prompt[400] = "";
+            sscanf(a, "%31s %399[^\n]", dur, prompt);
+            long secs = parse_dur(dur);
+            if (secs < 0) {
+                ui_hist_add(s, "AI> 用法：/timer 30s [提示] 或 /every 1h 提示", C_WARN);
+            } else {
+                if (!prompt[0]) snprintf(prompt, sizeof(prompt), "定时唤醒：汇报一次当前状态");
+                int rc = every ? sched_add_every(secs, prompt) : sched_add_once(secs, prompt);
+                char line[400];
+                snprintf(line, sizeof(line), rc == 0 ? "AI> 已设定 %s %ld 秒后首次触发：%.60s" : "AI> 设定失败",
+                         every ? "周期任务每" : "倒计时", secs, prompt);
+                ui_hist_add(s, line, rc == 0 ? C_TEXT : C_WARN);
+            }
+        } else if (!strncmp(q, "/sched", 6)) {
+            const char *a = q + 6;
+            while (*a == ' ') a++;
+            static char buf[2048];
+            if (!strncmp(a, "del", 3)) {
+                int idx = atoi(a + 3);
+                int rc = sched_del(idx);
+                ui_hist_add(s, rc == 0 ? "AI> 已删除该任务" : "AI> 编号不存在", rc == 0 ? C_TEXT : C_WARN);
+            } else {
+                sched_list(buf, sizeof(buf));
+                char *ln = buf;
+                while (ln && *ln) {
+                    char *nl = strchr(ln, '\n');
+                    if (nl) *nl = 0;
+                    ui_hist_add(s, ln, C_TEXT);
+                    ln = nl ? nl + 1 : NULL;
+                }
+            }
+        } else if (!strncmp(q, "/version", 8)) {
+            char v[160], line[400];
+            ago_version(v, sizeof(v));
+            struct utsname un; uname(&un);
+            snprintf(line, sizeof(line), "AI> AgentOS %s  %s  kernel %s", v, un.machine, un.release);
+            ui_hist_add(s, line, C_TEXT); logline("version: %s", line);
+            snprintf(line, sizeof(line), "AI> 模型 %s  后端 %s  远端平台 %d 个（当前 %s）",
+                     s->model, s->backend, remote_count(), remote_current() ? remote_current() : "本地");
+            ui_hist_add(s, line, C_TEXT); logline("version: %s", line);
+        } else if (!strncmp(q, "/update", 7)) {
+            const char *a = q + 7;
+            while (*a == ' ') a++;
+            static char buf[2048];
+            if (!strncmp(a, "apply", 5)) {
+                int rc = update_apply(buf, sizeof(buf));
+                ui_hist_add(s, buf, rc == 0 ? C_TEXT : C_WARN);
+            } else {
+                int rc = update_check(buf, sizeof(buf));
+                ui_hist_add(s, buf, rc < 0 ? C_WARN : C_TEXT);
+            }
+        } else if (!strncmp(q, "/provider", 9)) {
+            const char *a = q + 9;
+            while (*a == ' ') a++;
+            static char buf[4096];
+            if (!*a || !strncmp(a, "list", 4)) {
+                remote_list(buf, sizeof(buf));
+                char *ln = buf;
+                while (ln && *ln) {
+                    char *nl = strchr(ln, '\n');
+                    if (nl) *nl = 0;
+                    ui_hist_add(s, ln, C_TEXT);
+                    ln = nl ? nl + 1 : NULL;
+                }
+            } else if (!strncmp(a, "add", 3)) {
+                char nm[64], kind[16], base[256], model[128], key[512] = "";
+                int n = sscanf(a + 3, " %63s %15s %255s %127s %511s", nm, kind, base, model, key);
+                if (n < 4) ui_hist_add(s, "AI> 用法：/provider add 名字 openai|anthropic base_url 模型 [key]", C_WARN);
+                else if (remote_add(nm, kind, base, model, n >= 5 ? key : NULL) == 0) {
+                    char line[300];
+                    snprintf(line, sizeof(line), "AI> 已添加 %s（/provider use %s 启用）", nm, nm);
+                    ui_hist_add(s, line, C_TEXT);
+                } else ui_hist_add(s, "AI> 添加失败（写配置出错）", C_WARN);
+            } else if (!strncmp(a, "use", 3)) {
+                char nm[64] = "";
+                sscanf(a + 3, " %63s", nm);
+                if (remote_use(nm) == 0) {
+                    char line[200];
+                    snprintf(line, sizeof(line), "AI> 后端已切到 %s", remote_current() ? remote_current() : "本地引擎");
+                    ui_hist_add(s, line, C_TEXT);
+                } else ui_hist_add(s, "AI> 没有这个平台（/provider 看列表）", C_WARN);
+            } else if (!strncmp(a, "test", 4)) {
+                char A[2048] = {0};
+                if (!remote_current()) ui_hist_add(s, "AI> 当前是本地引擎（先 /provider use <名字>）", C_WARN);
+                else {
+                    long t0 = (long)ETICK();
+                    int n = remote_ask("用一句话介绍一下你自己", 32, A, sizeof(A), 90000);
+                    long dt = (long)ETICK() - t0;
+                    char line[1200];
+                    snprintf(line, sizeof(line), "AI> %s（%d 字节，%.1f s）", n ? A : "(无输出)", n, dt / 1000.0);
+                    ui_hist_add(s, line, n ? C_TEXT : C_WARN);
+                }
+            } else ui_hist_add(s, "AI> 用法：/provider [add|use|test] …", C_WARN);
+        } else if (!strncmp(q, "/apps", 5)) {
+            static char buf[4096];
+            int n = apps_list(buf, sizeof(buf));
+            if (n) {
+                char *ln = buf;
+                while (ln && *ln) {
+                    char *nl = strchr(ln, '\n');
+                    if (nl) *nl = 0;
+                    ui_hist_add(s, ln, C_TEXT);
+                    ln = nl ? nl + 1 : NULL;
+                }
+            } else ui_hist_add(s, "AI> 还没装任何应用（/git 拉源码，/gh 装 release）", C_WARN);
         } else if (!strncmp(q, "/devices", 8)) {
             cmd_devices(s);
         } else if (!strncmp(q, "/pull", 5)) {
@@ -794,7 +1210,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 logline("bench dt=%ldms", dt);
             }
         } else {
-            ui_hist_add(s, "AI> 可用命令：/model  /pull <url>  /devices  /bench  /clear", C_WARN);
+            ui_hist_add(s, "AI> 可用命令：/model [/n]  /pull <url>  /git <repo>  /gh <repo> [资产]  /apps  /provider  /version  /update [/apply]  /timer  /every  /sched  /mcp  /cdp  /sh  /memory  /recall  /devices  /bench  /clear", C_WARN);
         }
         s->busy = 0;
         ui_set_status(s, "就绪");
@@ -1086,6 +1502,12 @@ int main(int argc, char **argv)
         } else snprintf(ui.model, sizeof(ui.model), "%s", mb);
     }
     snprintf(ui.backend, sizeof(ui.backend), "%s", nb ? backends : "-");
+    apps_ensure();   /* 应用目录 + PATH（/var/agent 可写时落盘，否则 /tmp） */
+    { int np = remote_init(); logline("remote: 配置里 %d 个平台，当前=%s", np, remote_current() ? remote_current() : "本地"); }
+    sched_init();
+    mcp_init();
+    logline("mem: 已有 %d 条记忆", mem_init());
+    { const char *cp = getenv("AGO_CDP_PORT"); if (cp) cdp_set_port(atoi(cp)); }
     ui_set_status(&ui, "%s", is_pid1 ? "PID1 - agent loop 就绪" : "测试模式");
     ui_hist_add(&ui, "AI> AgentOS 已启动。输入 /model 选择模型，或 /pull 下载。", C_TEXT);
 
@@ -1470,6 +1892,11 @@ int main(int argc, char **argv)
                 if (c) { code = c; src = i; break; }   /* 多键盘：谁先给就算谁的，按键序不乱 */
             }
             if (!code) {
+                if ((tick % 330) == 0 && sched_next_in(time(NULL)) >= 0) {
+                    if (nmouse > 0) cursor_hide();
+                    sched_tick(&ui, &fb, &tx, have_font);
+                    if (nmouse > 0) cursor_show();
+                }
                 if ((tick++ % 660) == 0) {         /* ~2 s（单轮约 3 ms） */
                     int added;
                     while ((added = input_rescan_keyboards(kbs, &nkbd, KBD_MAX)) > 0) {
@@ -1490,8 +1917,11 @@ int main(int argc, char **argv)
         }
     }
 
-    logline("idle（无键盘输入源，主循环空转等信号）");
+    logline("idle（无键盘输入源：进入定时轮询，任务到点照常执行）");
     if (!is_pid1) return 0;          /* 测试模式下跑完演示就退出，别吊着 */
-    for (;;) pause();
+    for (;;) {
+        if (sched_next_in(time(NULL)) >= 0) sched_tick(&ui, &fb, &tx, have_font);
+        sleep(1);
+    }
     return 0;
 }

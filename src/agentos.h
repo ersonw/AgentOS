@@ -5,6 +5,18 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <time.h>
+
+#ifndef AGENTOS_VERSION
+#define AGENTOS_VERSION "1.0.0"
+#endif
+#include "apps.h"
+#include "remote.h"
+#include "update.h"
+#include "sched.h"
+#include "mcp.h"
+#include "cdp.h"
+#include "mem.h"
 
 /* ---------- 日志 ---------- */
 uint64_t ETICK(void);                       /* 墙钟毫秒，启动时刻为 0 */

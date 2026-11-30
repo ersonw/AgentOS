@@ -20,6 +20,18 @@ KREL=${KREL:-6.1.0-50-amd64}
 KMOD=${KMOD:-/home/user/agentos/rootfs/lib/modules}
 
 [ -x "$SRC/build/agent-init-static" ] || { echo "缺 build/agent-init-static（先 make init）"; exit 1; }
+# 架构守卫：交叉编译产物留在同一路径，混进 initrd 后内核 exec 直接 ENOEXEC 掉进 busybox shell
+# （本轮实测：aarch64 init 塞进 x86 initrd → 启动停在 "/ #"）。这里按 file 的 machine 字段核对。
+EXPECT_ARCH=${EXPECT_ARCH:-$(uname -m)}
+case "$EXPECT_ARCH" in
+  x86_64) PAT="x86-64";;
+  aarch64|arm64) PAT="aarch64";;
+  *) PAT="$EXPECT_ARCH";;
+esac
+file "$SRC/build/agent-init-static" | grep -q "$PAT" || {
+  echo "init 架构不符：期望 $EXPECT_ARCH，实际 $(file -b "$SRC/build/agent-init-static" | cut -d, -f2)"
+  echo "  重新编译：make init CC=gcc（x86_64）或 make init CC=aarch64-linux-gnu-gcc"
+  exit 1; }
 
 echo "[1/4] busybox（静态）"
 BB=/home/user/agentos/busybox-static
@@ -37,57 +49,15 @@ sudo install -m 755 "$SRC/build/agent-init-static" "$TINY/init"
 cmp -s "$SRC/build/agent-init-static" "$TINY/init" || { echo "init 与 build 产物不一致"; exit 1; }
 
 echo "[3/4] 内核模块（依赖按 modules.dep 闭合）"
-MODLIST=$(python3 - "$KMOD/$KREL/modules.dep" <<'PYEOF'
+MODLIST=$(SRC_DIR="$SRC" python3 - "$KMOD/$KREL/modules.dep" <<'PYEOF'
 import sys
-want = """drivers/input/evdev
-drivers/input/misc/uinput
-drivers/hid/hid
-drivers/hid/hid-generic
-drivers/hid/usbhid/usbhid
-drivers/usb/host/xhci-hcd
-drivers/usb/host/xhci-pci
-drivers/usb/host/ehci-hcd
-drivers/usb/host/ehci-pci
-drivers/ata/libata
-drivers/ata/libahci
-drivers/ata/ahci
-drivers/ata/ata_piix
-drivers/ata/ata_generic
-drivers/scsi/sd_mod
-drivers/usb/storage/usb-storage
-drivers/usb/storage/uas
-drivers/virtio/virtio_pci
-drivers/virtio/virtio_pci_modern_dev
-drivers/virtio/virtio_pci_legacy_dev
-drivers/block/virtio_blk
-drivers/nvme/host/nvme-core
-drivers/nvme/host/nvme
-drivers/scsi/sr_mod
-drivers/cdrom/cdrom
-fs/isofs/isofs
-fs/fat/fat
-fs/fat/vfat
-fs/nls/nls_utf8
-fs/nls/nls_cp437
-fs/squashfs/squashfs
-lib/libcrc32c
-crypto/crc32c_generic
-crypto/crc32_generic
-arch/x86/crypto/crc32c-intel
-fs/mbcache
-fs/jbd2/jbd2
-fs/ext4/ext4
-drivers/block/loop
-drivers/net/ethernet/intel/e1000/e1000
-drivers/net/ethernet/intel/e1000e/e1000e
-drivers/net/ethernet/intel/igb/igb
-drivers/net/ethernet/intel/ixgbe/ixgbe
-drivers/net/ethernet/realtek/r8169
-drivers/net/ethernet/realtek/8139too
-drivers/net/virtio_net
-drivers/net/ethernet/amazon/ena/ena
-drivers/net/hyperv/hv_netvsc
-drivers/net/usb/usbnet""".split()
+import os
+WL = os.environ.get("KMOD_WANT", os.path.join(os.environ.get("SRC_DIR", "."), "scripts", "kmod-want.txt"))
+_wl = open(WL).read() if os.path.exists(WL) else ""
+want = _wl.split()
+if not want:
+    sys.stderr.write("缺 scripts/kmod-want.txt（模块清单）\n"); sys.exit(1)
+
 deps = {}
 for line in open(sys.argv[1]):
     left, _, right = line.partition(':')

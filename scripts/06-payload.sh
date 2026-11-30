@@ -60,12 +60,20 @@ cp -f "$OUT/bin/libggml.so"* "$OUT/lib/backends/base/" 2>/dev/null || true
 # 2b) TLS 下载工具：https 上的 GGUF（HF 等）只能靠有 TLS 栈的客户端拉。
 #     镜像自带的 busybox 1.30.1 wget 实测在 guest 里必 SIGSEGV（账本 E65），
 #     这里 vendor 一份静态 musl curl（自带 OpenSSL），并附带 Mozilla CA 包。
-if [ -x "$ROOT/vendor/bin/curl-amd64" ]; then
-    install -m 755 "$ROOT/vendor/bin/curl-amd64" "$OUT/bin/curl"
+# 架构决定用哪份静态 curl（x86_64 进仓库；aarch64 在 CI 里按需下载，不入库）
+CURL_SRC=${CURL_SRC:-}
+if [ -z "$CURL_SRC" ]; then
+    case "$(uname -m)" in
+      x86_64) CURL_SRC="$ROOT/vendor/bin/curl-amd64";;
+      aarch64|arm64) CURL_SRC="$ROOT/vendor/bin/curl-aarch64";;
+    esac
+fi
+if [ -x "$CURL_SRC" ]; then
+    install -m 755 "$CURL_SRC" "$OUT/bin/curl"
     install -m 644 "$ROOT/vendor/ca-certificates.crt" "$OUT/share/ca-certificates.crt"
     echo "-- curl: $("$OUT/bin/curl" -V 2>/dev/null | head -1)"
 else
-    echo "!! 缺 vendor/bin/curl-amd64，https 下载不可用" >&2
+    echo "!! 缺 $CURL_SRC，https 下载不可用" >&2
 fi
 
 # 3) 字体与词表

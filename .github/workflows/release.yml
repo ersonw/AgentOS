@@ -60,9 +60,13 @@ jobs:
           ls /home/user/agentos/llama.cpp/build-base/bin | head
 
       - name: 编译 PID1 与用户态
+        env:
+          AGENTOS_VERSION: ${{ github.event.release.tag_name || inputs.tag }}
         run: make init
 
       - name: 组装引导件 / payload / 根 / 安装资产 / ISO
+        env:
+          AGENTOS_VERSION: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
           bash scripts/05c-root-initrd.sh
           bash scripts/06-payload.sh
@@ -81,6 +85,8 @@ jobs:
           # raw 已经是 ci-install-image.sh 里 zstd -19 压好的包，直接改名，不再二次压缩
           mv agentos-raw.img.zst "AgentOS-${VER}-x86_64-raw.img.zst"
           mv agentos.qcow2      "AgentOS-${VER}-x86_64.qcow2"
+          # 系统内 /update 的升级源：根分区 squashfs 原样发布，guest 下载后直接写根分区
+          cp ../install/p2.img  "AgentOS-${VER}-x86_64-root.squashfs"
           cp ../agentos-install2.iso "AgentOS-${VER}-x86_64-install.iso"
           # ISO 同时给一份 zstd 包：587MB → 512MB，慢线路下省 13%，
           # 解压 zstd -d 后与原 ISO 字节一致（sha256 可对）
@@ -104,3 +110,91 @@ jobs:
         run: |
           gh release upload "${{ github.event.release.tag_name }}" \
             build/release/AgentOS-* build/release/SHA256SUMS.txt --clobber
+
+  build-aarch64:
+    # arm64 用 GitHub 官方 arm64 runner 原生编译：交叉编译 GRUB/内核太脆，
+    # 而镜像内容与安装器逻辑是架构无关的，只有引导件不同（BOOTAA64.EFI，无 legacy BIOS）。
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 系统依赖（arm64）
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential cmake git curl unzip xz-utils zstd \
+            squashfs-tools xorriso mtools dosfstools e2fsprogs \
+            grub-efi-arm64-bin cpio patchelf file kmod
+
+      - name: 取 arm64 内核 + 模块 + 静态 busybox
+        run: |
+          bash scripts/vendor-kernel-arm64.sh
+          AGO_ROOT=/home/user/agentos KREL=6.1.0-50-arm64 VENDOR="$PWD/vendor/kernel-arm64" \
+            bash scripts/ci-inputs.sh
+          mkdir -p /home/user/agentos/models /home/user/agentos/llama.cpp/build-base/bin
+
+      - name: 取 arm64 静态 curl（release 资产不进仓库）
+        run: |
+          curl -fL --retry 3 -o vendor/bin/curl-aarch64 \
+            https://github.com/moparisthebest/static-curl/releases/latest/download/curl-aarch64
+          chmod +x vendor/bin/curl-aarch64
+          file vendor/bin/curl-aarch64
+
+      - name: 下载模型
+        run: |
+          curl -L --fail --retry 3 -o /home/user/agentos/models/qwen2.5-0.5b-instruct-q4_k_m.gguf "$MODEL_URL"
+          ls -lh /home/user/agentos/models/
+
+      - name: 构建 llama.cpp（原生 arm64，NF=OFF 出多种 CPU 变体）
+        run: |
+          git clone --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp /tmp/llama.cpp
+          cmake -S /tmp/llama.cpp -B /tmp/llama-build \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+            -DGGML_NATIVE=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+          cmake --build /tmp/llama-build -j "$(nproc)" --target llama-server llama-cli
+          cp -fL /tmp/llama-build/bin/llama-server /tmp/llama-build/bin/llama-cli \
+                 /home/user/agentos/llama.cpp/build-base/bin/
+          cp -fL /tmp/llama-build/bin/*.so* /home/user/agentos/llama.cpp/build-base/bin/
+
+      - name: 编译 PID1 + 打包
+        env:
+          AGENTOS_VERSION: ${{ github.event.release.tag_name || inputs.tag }}
+          KREL: 6.1.0-50-arm64
+        run: |
+          make init
+          file build/agent-init-static
+          KMOD=/home/user/agentos/rootfs/lib/modules \
+            EXPECT_ARCH=aarch64 bash scripts/05c-root-initrd.sh
+          bash scripts/06-payload.sh
+          bash scripts/09-rootfs-squashfs.sh
+          ARCH=aarch64 bash scripts/08-install-assets.sh
+          ARCH=aarch64 INITRD=build/install/initramfs-root.cpio.gz \
+            OUT=build/agentos-arm64.iso DEFAULT=3 bash scripts/07-iso.sh
+
+      - name: 命名与摘要（arm64）
+        run: |
+          VER="${{ github.event.release.tag_name || inputs.tag }}"
+          mkdir -p build/release-arm
+          cd build/release-arm
+          cp ../agentos-arm64.iso "AgentOS-${VER}-aarch64-install.iso"
+          zstd -19 --long=27 -T0 -q -f "AgentOS-${VER}-aarch64-install.iso" \
+               -o "AgentOS-${VER}-aarch64-install.iso.zst"
+          cp ../install/p2.img "AgentOS-${VER}-aarch64-root.squashfs"
+          sha256sum AgentOS-* > SHA256SUMS-aarch64.txt
+          ls -lh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agentos-images-aarch64
+          path: build/release-arm/AgentOS-*
+          retention-days: 14
+
+      - name: 上传到 Release（arm64）
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" \
+            build/release-arm/AgentOS-* build/release-arm/SHA256SUMS-aarch64.txt --clobber

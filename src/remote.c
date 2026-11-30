@@ -1,0 +1,280 @@
+/* remote.c — 远端模型平台（HTTP 流式）
+ *
+ * 为什么要这个（账本"线上平台"需求）：本机性能不足时，用户可以把对话改走云端模型。
+ * 只依赖镜像里已有的静态 curl（https）+ 一份用户自己填的 providers.tsv，不把 key 写进代码。
+ *
+ * 两种协议：
+ *   openai   POST {base}/chat/completions  Authorization: Bearer …  stream=true，SSE "data:" 增量
+ *   anthropic POST {base}/messages  x-api-key + anthropic-version，SSE content_block_delta
+ * 判据：curl rc、收到的正文长度、[DONE]/message_stop；任何一步失败都把原话写日志。
+ */
+#include "agentos.h"
+#include "remote.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+#define CURL "/opt/agentos/bin/curl"
+
+typedef struct {
+    char name[64], kind[16], base[256], model[128], keyfile[256];
+} prov_t;
+
+static prov_t g_p[16];
+static int g_np;
+static int g_cur = -1;          /* -1 = 本地 */
+
+/* secrets 根可写性实测决定：只读 squashfs 根下 /var/agent 写不进去（日志里 errno），退 /tmp */
+static const char *secrets_root(void)
+{
+    const char *e = getenv("AGO_SECRETS");
+    if (e && *e) return e;
+    if (access("/var/agent", W_OK) == 0) return "/var/agent/secrets";
+    return "/tmp/secrets";
+}
+
+static const char *conf_path(void)
+{
+    const char *e = getenv("AGO_PROVIDERS");
+    if (e && *e) return e;
+    static char b[256];
+    snprintf(b, sizeof(b), "%s/providers.tsv", secrets_root());
+    return b;
+}
+
+static void mkd(const char *p)
+{
+    char t[512];
+    snprintf(t, sizeof(t), "%s", p);
+    for (char *s = t + 1; *s; s++) if (*s == '/') { *s = 0; mkdir(t, 0755); *s = '/'; }
+    mkdir(t, 0755);
+}
+
+/* 只建父目录：别把文件名本身建成目录（踩过：profiders.tsv 变成目录后 fopen 一直失败） */
+static void mkd_parent(const char *p)
+{
+    char t[512];
+    snprintf(t, sizeof(t), "%s", p);
+    char *s = strrchr(t, '/');
+    if (s) { *s = 0; mkd(t); }
+}
+
+static int load(void)
+{
+    g_np = 0; g_cur = -1;
+    FILE *f = fopen(conf_path(), "r");
+    if (!f) return 0;
+    char line[900];
+    while (fgets(line, sizeof(line), f) && g_np < 16) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!line[0] || line[0] == '#') continue;
+        prov_t *p = &g_p[g_np];
+        char *s = line;
+        char *fld[5] = {0};
+        for (int i = 0; i < 5 && s; i++) {
+            fld[i] = s;
+            char *t = strchr(s, '\t');
+            if (t) *t++ = 0;
+            s = t;
+        }
+        if (!fld[0] || !fld[1] || !fld[2] || !fld[3]) continue;
+        snprintf(p->name, sizeof(p->name), "%s", fld[0]);
+        snprintf(p->kind, sizeof(p->kind), "%s", fld[1]);
+        snprintf(p->base, sizeof(p->base), "%s", fld[2]);
+        snprintf(p->model, sizeof(p->model), "%s", fld[3]);
+        snprintf(p->keyfile, sizeof(p->keyfile), "%s", fld[4] ? fld[4] : "");
+        g_np++;
+    }
+    fclose(f);
+    const char *env_cur = getenv("AGO_PROVIDER");
+    if (env_cur && *env_cur) remote_use(env_cur);
+    return g_np;
+}
+
+int remote_init(void) { return load(); }
+int remote_count(void) { return g_np; }
+const char *remote_current(void) { return g_cur >= 0 ? g_p[g_cur].name : NULL; }
+
+int remote_use(const char *name)
+{
+    if (!name || !*name || !strcmp(name, "local")) { g_cur = -1; logline("remote: 切回本地引擎"); return 0; }
+    for (int i = 0; i < g_np; i++) if (!strcmp(g_p[i].name, name)) {
+        g_cur = i;
+        logline("remote: 当前后端 = %s（%s %s）", g_p[i].name, g_p[i].kind, g_p[i].model);
+        return 0;
+    }
+    logline("remote: 没有这个平台：%s", name);
+    return -1;
+}
+
+int remote_list(char *out, size_t cap)
+{
+    if (!g_np) { snprintf(out, cap, "AI> 还没配置远端平台（/provider add <名字> <类型> <base_url> <模型> <key>）"); return 0; }
+    size_t used = snprintf(out, cap, "AI> 远端平台 %d 个，当前：%s\n", g_np, g_cur >= 0 ? g_p[g_cur].name : "本地引擎");
+    for (int i = 0; i < g_np && used + 300 < cap; i++) {
+        struct stat st;
+        int keyok = g_p[i].keyfile[0] && stat(g_p[i].keyfile, &st) == 0;
+        used += snprintf(out + used, cap - used, "AI> %s) %s [%s] %s model=%s key=%s%s\n",
+                         i + 1, g_p[i].name, g_p[i].kind, g_p[i].base, g_p[i].model,
+                         keyok ? "ok" : "缺", i == g_cur ? "  <- 当前" : "");
+    }
+    return g_np;
+}
+
+int remote_add(const char *name, const char *kind, const char *base, const char *model, const char *key)
+{
+    if (!name || !kind || !base || !model) return -1;
+    mkd_parent(conf_path());
+    if (key && *key) {
+        char kf[320];
+        snprintf(kf, sizeof(kf), "%s/keys/%s.key", secrets_root(), name);
+        mkd(secrets_root());
+        { char kd[340]; snprintf(kd, sizeof(kd), "%s/keys", secrets_root()); mkd(kd); }
+        FILE *f = fopen(kf, "w");
+        if (!f) { logline("remote: 写 key 失败 %s", kf); return -1; }
+        fputs(key, f); fclose(f);
+        chmod(kf, 0600);
+        FILE *cf = fopen(conf_path(), "a");
+        if (!cf) { logline("remote: 打不开配置 %s", conf_path()); return -1; }
+        fprintf(cf, "%s\t%s\t%s\t%s\t%s\n", name, kind, base, model, kf);
+        fclose(cf);
+    } else {
+        FILE *cf = fopen(conf_path(), "a");
+        if (!cf) { logline("remote: 打不开配置 %s", conf_path()); return -1; }
+        fprintf(cf, "%s\t%s\t%s\t%s\t\n", name, kind, base, model);
+        fclose(cf);
+    }
+    load();
+    logline("remote: 已添加平台 %s（%s %s）", name, kind, model);
+    return 0;
+}
+
+/* ---------------- 一轮流式请求 ---------------- */
+
+static void jesc(const char *in, char *out, size_t cap)
+{
+    size_t o = 0;
+    for (const char *p = in; *p && o + 8 < cap; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') { out[o++] = '\\'; out[o++] = (char)c; }
+        else if (c == '\n') { out[o++] = '\\'; out[o++] = 'n'; }
+        else if (c == '\r') continue;
+        else if (c == '\t') { out[o++] = '\\'; out[o++] = 't'; }
+        else if (c < 0x20) continue;
+        else out[o++] = (char)c;
+    }
+    out[o] = 0;
+}
+
+/* SSE 增量：找 "content":"…" 或 Anthropic 的 "text":"…"，把片段接起来 */
+static int sse_collect(const char *s, char *out, size_t cap, int *hits)
+{
+    size_t o = strlen(out);
+    const char *p = s;
+    int n = 0;
+    while ((p = strstr(p, "\"content\":\"")) || (p = strstr(p, "\"text\":\""))) {
+        p = strchr(p, ':');
+        p = strchr(p, '"') + 1;
+        while (*p && *p != '"' && o + 4 < cap) {
+            if (*p == '\\') {
+                p++;
+                switch (*p) {
+                case 'n': out[o++] = '\n'; break;
+                case 't': out[o++] = ' '; break;
+                case 'u': {
+                    unsigned v = 0;
+                    for (int i = 1; i <= 4 && p[i]; i++) {
+                        v <<= 4; char c = p[i];
+                        v += (c >= '0' && c <= '9') ? (unsigned)(c - '0') : (unsigned)((c | 32) - 'a' + 10);
+                    }
+                    if (v < 0x80) out[o++] = (char)v;
+                    else if (v < 0x800) { out[o++] = (char)(0xC0 | (v >> 6)); out[o++] = (char)(0x80 | (v & 0x3F)); }
+                    else { out[o++] = (char)(0xE0 | (v >> 12)); out[o++] = (char)(0x80 | ((v >> 6) & 0x3F)); out[o++] = (char)(0x80 | (v & 0x3F)); }
+                    p += 4; break;
+                }
+                default: out[o++] = *p; break;
+                }
+                p++;
+                continue;
+            }
+            out[o++] = *p++;
+        }
+        n++;
+        if (p == s) break;
+    }
+    out[o] = 0;
+    if (hits) *hits = n;
+    return (int)o;
+}
+
+static int get_key(const prov_t *p, char *out, size_t cap)
+{
+    out[0] = 0;
+    if (!p->keyfile[0]) return -1;
+    FILE *f = fopen(p->keyfile, "r");
+    if (!f) return -1;
+    if (!fgets(out, cap, f)) out[0] = 0;
+    fclose(f);
+    out[strcspn(out, "\r\n")] = 0;
+    return out[0] ? 0 : -1;
+}
+
+int remote_ask(const char *prompt, int n_predict, char *out, size_t cap, long timeout_ms)
+{
+    if (g_cur < 0) return 0;
+    prov_t *p = &g_p[g_cur];
+    out[0] = 0;
+    if (access(CURL, X_OK) != 0) { logline("remote: 没有 curl"); return 0; }
+    char key[512];
+    if (get_key(p, key, sizeof(key)) != 0) { logline("remote: %s 缺 key 文件", p->name); return 0; }
+
+    char ep[512], body[4096], pe[3000], cmd[2000], hdr[900], resp[262144];
+    int anth = !strcmp(p->kind, "anthropic");
+    snprintf(ep, sizeof(ep), "%s%s", p->base, anth ? "/messages" : "/chat/completions");
+    jesc(prompt, pe, sizeof(pe));
+    if (anth) {
+        snprintf(body, sizeof(body),
+                 "{\"model\":\"%s\",\"max_tokens\":%d,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}]}",
+                 p->model, n_predict, pe);
+        snprintf(hdr, sizeof(hdr), "-H 'x-api-key: %s' -H 'anthropic-version: 2023-06-01' -H 'content-type: application/json'", key);
+    } else {
+        snprintf(body, sizeof(body),
+                 "{\"model\":\"%s\",\"max_tokens\":%d,\"stream\":true,\"messages\":["
+                 "{\"role\":\"system\",\"content\":\"你是 AgentOS 的内置助手，回答必须简短、口语化，不要 markdown。\"},"
+                 "{\"role\":\"user\",\"content\":\"%s\"}]}", p->model, n_predict, pe);
+        snprintf(hdr, sizeof(hdr), "-H 'authorization: Bearer %s' -H 'content-type: application/json'", key);
+    }
+    long secs = timeout_ms / 1000;
+    if (secs < 10) secs = 10;
+    snprintf(cmd, sizeof(cmd), "%s -sS -N --connect-timeout 15 --max-time %ld %s --data-binary '%s' '%s' 2>/tmp/.rem.err",
+             CURL, secs, hdr, body, ep);
+    FILE *pf = popen(cmd, "r");
+    if (!pf) { logline("remote: popen 失败"); return 0; }
+    size_t used = 0;
+    char line[2048];
+    int hits_total = 0;
+    while (fgets(line, sizeof(line), pf) && used < sizeof(resp) - 2048) {
+        if (strncmp(line, "data:", 5) == 0 || strstr(line, "\"delta\"") || strstr(line, "content_block_delta")) {
+            int hits = 0; size_t before = strlen(resp);
+            sse_collect(line, resp, sizeof(resp), &hits);
+            used = strlen(resp);
+            hits_total += hits;
+            (void)before;
+        } else if (strstr(line, "\"error\"")) {
+            snprintf(resp, sizeof(resp), "%s", line);      /* 错误原话留证 */
+        }
+        if (strstr(line, "[DONE]") || strstr(line, "message_stop")) break;
+    }
+    int rc = pclose(pf);
+    char em[200] = "";
+    FILE *ef = fopen("/tmp/.rem.err", "r");
+    if (ef) { if (!fgets(em, sizeof(em), ef)) em[0] = 0; fclose(ef); }
+    em[strcspn(em, "\r\n")] = 0;
+    logline("remote: %s/%s rc=%d chunks=%d bytes=%zu%s%s", p->name, p->model, rc, hits_total, strlen(resp),
+            em[0] ? " err=" : "", em);
+    if (!resp[0]) return 0;
+    snprintf(out, cap, "%s", resp);
+    return (int)strlen(resp);
+}

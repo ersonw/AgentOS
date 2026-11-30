@@ -1,0 +1,68 @@
+kernel/block/t10-pi.ko: kernel/lib/crc64-rocksoft.ko kernel/lib/crc-t10dif.ko kernel/lib/crc64.ko kernel/crypto/crct10dif_common.ko
+kernel/crypto/crc32_generic.ko: 
+kernel/crypto/crc32c_generic.ko: 
+kernel/crypto/crct10dif_common.ko: 
+kernel/drivers/ata/ahci.ko: kernel/drivers/ata/libahci.ko kernel/drivers/ata/libata.ko kernel/drivers/scsi/scsi_mod.ko kernel/drivers/scsi/scsi_common.ko
+kernel/drivers/ata/ata_generic.ko: kernel/drivers/ata/libata.ko kernel/drivers/scsi/scsi_mod.ko kernel/drivers/scsi/scsi_common.ko
+kernel/drivers/ata/ata_piix.ko: kernel/drivers/ata/libata.ko kernel/drivers/scsi/scsi_mod.ko kernel/drivers/scsi/scsi_common.ko
+kernel/drivers/ata/libahci.ko: kernel/drivers/ata/libata.ko kernel/drivers/scsi/scsi_mod.ko kernel/drivers/scsi/scsi_common.ko
+kernel/drivers/ata/libata.ko: kernel/drivers/scsi/scsi_mod.ko kernel/drivers/scsi/scsi_common.ko
+kernel/drivers/block/loop.ko: 
+kernel/drivers/block/virtio_blk.ko: 
+kernel/drivers/cdrom/cdrom.ko: 
+kernel/drivers/hid/hid-generic.ko: kernel/drivers/hid/hid.ko
+kernel/drivers/hid/hid.ko: 
+kernel/drivers/hid/usbhid/usbhid.ko: kernel/drivers/hid/hid.ko kernel/drivers/usb/core/usbcore.ko kernel/drivers/usb/common/usb-common.ko
+kernel/drivers/hv/hv_vmbus.ko: 
+kernel/drivers/i2c/algos/i2c-algo-bit.ko: 
+kernel/drivers/input/misc/uinput.ko: 
+kernel/drivers/net/ethernet/amazon/ena/ena.ko: 
+kernel/drivers/net/ethernet/intel/e1000/e1000.ko: 
+kernel/drivers/net/ethernet/intel/e1000e/e1000e.ko: 
+kernel/drivers/net/ethernet/intel/igb/igb.ko: kernel/drivers/i2c/algos/i2c-algo-bit.ko
+kernel/drivers/net/ethernet/intel/ixgbe/ixgbe.ko: kernel/net/xfrm/xfrm_algo.ko kernel/drivers/net/phy/mdio_devres.ko kernel/drivers/net/mdio/of_mdio.ko kernel/drivers/net/phy/fixed_phy.ko kernel/drivers/net/mdio/fwnode_mdio.ko kernel/drivers/net/phy/libphy.ko kernel/drivers/net/mdio.ko
+kernel/drivers/net/ethernet/realtek/8139too.ko: kernel/drivers/net/mii.ko
+kernel/drivers/net/ethernet/realtek/r8169.ko: kernel/drivers/net/phy/mdio_devres.ko kernel/drivers/net/mdio/of_mdio.ko kernel/drivers/net/phy/fixed_phy.ko kernel/drivers/net/mdio/fwnode_mdio.ko kernel/drivers/net/phy/libphy.ko
+kernel/drivers/net/hyperv/hv_netvsc.ko: kernel/drivers/hv/hv_vmbus.ko
+kernel/drivers/net/mdio.ko: 
+kernel/drivers/net/mdio/fwnode_mdio.ko: kernel/drivers/net/phy/libphy.ko
+kernel/drivers/net/mdio/of_mdio.ko: kernel/drivers/net/phy/fixed_phy.ko kernel/drivers/net/mdio/fwnode_mdio.ko kernel/drivers/net/phy/libphy.ko
+kernel/drivers/net/mii.ko: 
+kernel/drivers/net/net_failover.ko: kernel/net/core/failover.ko
+kernel/drivers/net/phy/fixed_phy.ko: kernel/drivers/net/phy/libphy.ko
+kernel/drivers/net/phy/libphy.ko: 
+kernel/drivers/net/phy/mdio_devres.ko: kernel/drivers/net/mdio/of_mdio.ko kernel/drivers/net/phy/fixed_phy.ko kernel/drivers/net/mdio/fwnode_mdio.ko kernel/drivers/net/phy/libphy.ko
+kernel/drivers/net/virtio_net.ko: kernel/drivers/net/net_failover.ko kernel/net/core/failover.ko
+kernel/drivers/nvme/host/nvme-core.ko: kernel/block/t10-pi.ko kernel/lib/crc64-rocksoft.ko kernel/lib/crc-t10dif.ko kernel/lib/crc64.ko kernel/crypto/crct10dif_common.ko
+kernel/drivers/nvme/host/nvme.ko: kernel/drivers/nvme/host/nvme-core.ko kernel/block/t10-pi.ko kernel/lib/crc64-rocksoft.ko kernel/lib/crc-t10dif.ko kernel/lib/crc64.ko kernel/crypto/crct10dif_common.ko
+kernel/drivers/scsi/scsi_common.ko: 
+kernel/drivers/scsi/scsi_mod.ko: kernel/drivers/scsi/scsi_common.ko
+kernel/drivers/scsi/sd_mod.ko: kernel/block/t10-pi.ko kernel/lib/crc64-rocksoft.ko kernel/drivers/scsi/scsi_mod.ko kernel/drivers/scsi/scsi_common.ko kernel/lib/crc-t10dif.ko kernel/lib/crc64.ko kernel/crypto/crct10dif_common.ko
+kernel/drivers/scsi/sr_mod.ko: kernel/drivers/scsi/scsi_mod.ko kernel/drivers/scsi/scsi_common.ko kernel/drivers/cdrom/cdrom.ko
+kernel/drivers/usb/common/usb-common.ko: 
+kernel/drivers/usb/core/usbcore.ko: kernel/drivers/usb/common/usb-common.ko
+kernel/drivers/usb/host/ehci-hcd.ko: kernel/drivers/usb/core/usbcore.ko kernel/drivers/usb/common/usb-common.ko
+kernel/drivers/usb/host/ehci-pci.ko: kernel/drivers/usb/host/ehci-hcd.ko kernel/drivers/usb/core/usbcore.ko kernel/drivers/usb/common/usb-common.ko
+kernel/drivers/usb/host/xhci-hcd.ko: kernel/drivers/usb/core/usbcore.ko kernel/drivers/usb/common/usb-common.ko
+kernel/drivers/usb/host/xhci-pci.ko: kernel/drivers/usb/host/xhci-hcd.ko kernel/drivers/usb/core/usbcore.ko kernel/drivers/usb/common/usb-common.ko
+kernel/drivers/usb/storage/uas.ko: kernel/drivers/usb/storage/usb-storage.ko kernel/drivers/scsi/scsi_mod.ko kernel/drivers/scsi/scsi_common.ko kernel/drivers/usb/core/usbcore.ko kernel/drivers/usb/common/usb-common.ko
+kernel/drivers/usb/storage/usb-storage.ko: kernel/drivers/scsi/scsi_mod.ko kernel/drivers/scsi/scsi_common.ko kernel/drivers/usb/core/usbcore.ko kernel/drivers/usb/common/usb-common.ko
+kernel/drivers/virtio/virtio_pci.ko: kernel/drivers/virtio/virtio_pci_legacy_dev.ko kernel/drivers/virtio/virtio_pci_modern_dev.ko
+kernel/drivers/virtio/virtio_pci_legacy_dev.ko: 
+kernel/drivers/virtio/virtio_pci_modern_dev.ko: 
+kernel/fs/ext4/ext4.ko: kernel/lib/crc16.ko kernel/fs/mbcache.ko kernel/fs/jbd2/jbd2.ko
+kernel/fs/fat/fat.ko: 
+kernel/fs/fat/vfat.ko: kernel/fs/fat/fat.ko
+kernel/fs/isofs/isofs.ko: kernel/drivers/cdrom/cdrom.ko
+kernel/fs/jbd2/jbd2.ko: 
+kernel/fs/mbcache.ko: 
+kernel/fs/nls/nls_cp437.ko: 
+kernel/fs/nls/nls_utf8.ko: 
+kernel/fs/squashfs/squashfs.ko: 
+kernel/lib/crc-t10dif.ko: kernel/crypto/crct10dif_common.ko
+kernel/lib/crc16.ko: 
+kernel/lib/crc64-rocksoft.ko: kernel/lib/crc64.ko
+kernel/lib/crc64.ko: 
+kernel/lib/libcrc32c.ko: 
+kernel/net/core/failover.ko: 
+kernel/net/xfrm/xfrm_algo.ko: 

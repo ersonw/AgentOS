@@ -7,7 +7,13 @@
 # 也能直接被 QEMU 的 SeaBIOS 和 OVMF 分别加载——这是"能在所有物理机上跑"的前置条件。
 set -euo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd)
-KERNEL=${KERNEL:-/home/user/agentos/rootfs/boot/vmlinuz-6.1.0-50-amd64}
+ARCH=${ARCH:-x86_64}
+case "$ARCH" in
+  x86_64)  KREL_DEF=6.1.0-50-amd64 ;;
+  aarch64) KREL_DEF=6.1.0-50-arm64 ;;
+  *) echo "不支持的 ARCH=$ARCH"; exit 1;;
+esac
+KERNEL=${KERNEL:-/home/user/agentos/rootfs/boot/vmlinuz-$KREL_DEF}
 INITRD=${INITRD:-/home/user/agentos/agentos-tiny.cpio.gz}
 OUT=${OUT:-$SRC/build/agentos-live.iso}
 WORK=/tmp/ago-iso

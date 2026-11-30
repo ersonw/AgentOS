@@ -12,14 +12,15 @@ SRC=$(cd "$(dirname "$0")/.." && pwd)
 AGO=${AGO_ROOT:-/home/user/agentos}
 KREL=${KREL:-6.1.0-50-amd64}
 
-[ -d "$SRC/vendor/kernel/lib/modules/$KREL" ] || { echo "缺 vendor/kernel（先跑 scripts/vendor-kernel.sh）"; exit 1; }
+VENDOR=${VENDOR:-$SRC/vendor/kernel}
+[ -d "$VENDOR/lib/modules/$KREL" ] || { echo "缺 $VENDOR（先跑 scripts/vendor-kernel.sh 或 vendor-kernel-arm64.sh）"; exit 1; }
 
 mkdir -p "$AGO/rootfs/boot" "$AGO/rootfs/lib/modules" "$AGO/models"
-chmod -R a+rX "$SRC/vendor"
+chmod -R a+rX "$SRC/vendor" 2>/dev/null || true
 SUDO=""; [ "$(id -u)" -eq 0 ] || SUDO="sudo"
-$SUDO cp -f "$SRC/vendor/kernel/vmlinuz-$KREL" "$AGO/rootfs/boot/"
+$SUDO cp -f "$VENDOR/vmlinuz-$KREL" "$AGO/rootfs/boot/"
 $SUDO chmod a+r "$AGO/rootfs/boot/vmlinuz-$KREL"
 $SUDO rm -rf "$AGO/rootfs/lib/modules/$KREL"
-$SUDO cp -a "$SRC/vendor/kernel/lib/modules/$KREL" "$AGO/rootfs/lib/modules/"
-$SUDO install -m 755 "$SRC/vendor/kernel/busybox" "$AGO/busybox-static"
+$SUDO cp -a "$VENDOR/lib/modules/$KREL" "$AGO/rootfs/lib/modules/"
+$SUDO install -m 755 "$VENDOR/busybox" "$AGO/busybox-static"
 echo "ci-inputs: 内核 + $(find "$AGO/rootfs/lib/modules/$KREL" -name '*.ko' | wc -l) 个模块 + busybox 就位（$AGO）"

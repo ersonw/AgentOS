@@ -38,11 +38,31 @@ static int gpu_vendor(unsigned *vid)
 
 int hw_cpu_tier(void)
 {
-    /* 用编译器内建（gcc/clang 都支持），不依赖 /proc 的字段顺序 */
+    /* 用编译器内建（gcc/clang 都支持），不依赖 /proc 的字段顺序。
+     * aarch64 上没有 __builtin_cpu_*（那是 x86 专有），交叉编译直接 ld 报 undefined；
+     * arm64 的 ggml 变体按 NEON/SVE 走，这里只分 base/高层两级，避免瞎选变体。 */
+#if defined(__aarch64__)
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (f) {
+        char line[256];
+        int sve = 0, asimd = 0;
+        while (fgets(line, sizeof(line), f)) {
+            if (strstr(line, "sve")) sve = 1;
+            if (strstr(line, "asimd")) asimd = 1;
+        }
+        fclose(f);
+        if (sve) return HW_CPU_AVX512;     /* 复用高层枚举位：表示"有更高位宽向量" */
+        if (asimd) return HW_CPU_AVX2;     /* NEON 属于所有 arm64 的基线，但 ggml 有 neon 变体 */
+    }
+    return HW_CPU_BASE;
+#elif defined(__x86_64__) || defined(__i386__)
     __builtin_cpu_init();
     if (__builtin_cpu_supports("avx512f")) return HW_CPU_AVX512;
     if (__builtin_cpu_supports("avx2"))    return HW_CPU_AVX2;
     return HW_CPU_BASE;
+#else
+    return HW_CPU_BASE;
+#endif
 }
 
 int hw_gpu_kind(void)
