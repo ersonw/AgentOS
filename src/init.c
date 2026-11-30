@@ -106,6 +106,166 @@ static int try_mount(const char *src, const char *dst)
     return -1;
 }
 
+/* ---- switch_root：把真根（p2 squashfs）挂上并切进去 ----
+ * 为什么非做不可：只要 initramfs 里有 /init，内核就只跑 /init、不调 prepare_namespace()，
+ * 也就是 root=/dev/vda2 这个参数内核自己不会用。所以"装到磁盘的系统"必须由 /init
+ * 自己挂 squashfs、搬 /dev /proc /sys、chroot，再 exec 磁盘上的 /init。
+ * 任何一步失败都只记日志并留在 initramfs 继续跑 —— 不静默、不把机器变砖。 */
+static int cmdline_word(const char *key, char *out, size_t cap)
+{
+    FILE *f = fopen("/proc/cmdline", "r");
+    if (!f) return -1;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    buf[n] = 0;
+    fclose(f);
+    size_t kl = strlen(key);
+    int rc = -1;
+    char *save = NULL;
+    for (char *tk = strtok_r(buf, " \n", &save); tk; tk = strtok_r(NULL, " \n", &save)) {
+        if (strncmp(tk, key, kl) == 0 && tk[kl] == '=') {
+            snprintf(out, cap, "%s", tk + kl + 1);
+            rc = 0;
+            break;
+        }
+    }
+    return rc;
+}
+
+/* 找真根分区：不认设备名。磁盘在不同机器上会是 vda/sda/nvme0n1/hda，
+ * 把 root=/dev/vda2 写进菜单就是"这台机器能开、换台机器不能开"。
+ * 判据只看分区内容：首 4 字节是 squashfs 魔数 "hsqs"，且里面有可执行的 /init。
+ * 顺序：cmdline 的 root=（若真存在且是 squashfs）→ /proc/partitions 里逐个探。 */
+static int part_is_root(const char *dev, char *why, size_t whycap)
+{
+    int f = open(dev, O_RDONLY);
+    if (f < 0) { snprintf(why, whycap, "打不开"); return 0; }
+    unsigned char m[4] = { 0 };
+    ssize_t r = pread(f, m, 4, 0);
+    close(f);
+    if (r != 4) { snprintf(why, whycap, "读不到首扇区"); return 0; }
+    if (memcmp(m, "hsqs", 4) != 0) { snprintf(why, whycap, "不是 squashfs（%02x%02x%02x%02x）", m[0], m[1], m[2], m[3]); return 0; }
+    snprintf(why, whycap, "squashfs 魔数 ok");
+    return 1;
+}
+
+static int find_root_dev(char *out, size_t cap)
+{
+    /* 1) cmdline 明确给了 root= */
+    char dev[128] = "", why[64] = "";
+    if (cmdline_word("root", dev, sizeof(dev)) == 0 && strncmp(dev, "/dev/", 5) == 0) {
+        if (part_is_root(dev, why, sizeof(why))) { snprintf(out, cap, "%s", dev); return 0; }
+        logline("switch_root: cmdline root=%s 不可用（%s），改为扫描分区", dev, why);
+    }
+    /* 2) 扫 /sys/block：装机分支已经用它列过块设备（同一内核、同一 sysfs，已验证可用）。
+     * 每个整盘既试自己（U 盘 dd 了 squashfs 镜像的情况），也试它的分区（/sys/block/<盘>/<分区>）。 */
+    DIR *bd = opendir("/sys/block");
+    if (!bd) { logline("switch_root: /sys/block 打不开"); return -1; }
+    struct dirent *be;
+    int ndisk = 0, npart = 0, hit = 0, seen = 0;
+    while ((be = readdir(bd))) {
+        seen++;
+        if (be->d_name[0] == '.') continue;
+        if (!strncmp(be->d_name, "sr", 2) || !strncmp(be->d_name, "loop", 4) ||
+            !strncmp(be->d_name, "ram", 3)) continue;
+        ndisk++;
+        char dev[160];
+        snprintf(dev, sizeof(dev), "/dev/%s", be->d_name);
+        if (part_is_root(dev, why, sizeof(why))) {
+            hit++;
+            logline("switch_root: 根分区 = %s（整盘，%s）", dev, why);
+            snprintf(out, cap, "%s", dev);
+            closedir(bd);
+            return 0;
+        }
+        char pdir[240];
+        snprintf(pdir, sizeof(pdir), "/sys/block/%s", be->d_name);
+        DIR *pd = opendir(pdir);
+        { /* 取证：这台盘的子项到底有什么（分区项必须有 partition 文件） */
+            struct dirent *pe0; DIR *pd0 = opendir(pdir); char names[200] = "";
+            while (pd0 && (pe0 = readdir(pd0))) {
+                if (pe0->d_name[0] == '.') continue;
+                size_t cur = strlen(names);
+                snprintf(names + cur, sizeof(names) - cur, "%s ", pe0->d_name);
+            }
+            if (pd0) closedir(pd0);
+            logline("switch_root: /sys/block/%s 子项 [%s]", be->d_name, names);
+        }
+        struct dirent *pe;
+        while (pd && (pe = readdir(pd))) {
+            /* 只跳过 "."、".."；sda 的子项 sda1/sda2 名字以 sda 开头是正常的，
+             * 早先这里按"前缀相同就跳过"写错过一版，表现是分区永远 0 个。 */
+            if (pe->d_name[0] == '.' || !strcmp(pe->d_name, be->d_name)) continue;
+            char pp[260];
+            snprintf(pp, sizeof(pp), "%s/%s/partition", pdir, pe->d_name);
+            if (access(pp, F_OK) != 0) continue;      /* 不是分区项 */
+            npart++;
+            snprintf(dev, sizeof(dev), "/dev/%s", pe->d_name);
+            if (part_is_root(dev, why, sizeof(why))) {
+                hit++;
+                logline("switch_root: 根分区 = %s（%s）", dev, why);
+                snprintf(out, cap, "%s", dev);
+                if (pd) closedir(pd);
+                closedir(bd);
+                return 0;
+            }
+        }
+        if (pd) closedir(pd);
+    }
+    closedir(bd);
+    logline("switch_root: /sys/block 共 %d 条目录项，扫了 %d 个整盘 / %d 个分区，squashfs 命中 %d 个",
+            seen, ndisk, npart, hit);
+    return -1;
+}
+
+static void switch_to_real_root(char **argv)
+{
+    if (getenv("AGO_SWITCHED_ROOT")) return;          /* 已经切过：别再套娃 */
+    char dev[128] = "";
+    if (find_root_dev(dev, sizeof(dev)) != 0) return;  /* 没有磁盘系统：live 盘正常继续 */
+    if (mkdir("/newroot", 0755) != 0 && errno != EEXIST) {
+        logline("switch_root: mkdir /newroot 失败 errno=%d", errno);
+        return;
+    }
+    if (mount(dev, "/newroot", "squashfs", MS_RDONLY, NULL) != 0) {
+        logline("switch_root: %s 挂 squashfs 失败 errno=%d (%s)，留在 initramfs",
+                dev, errno, strerror(errno));
+        return;
+    }
+    /* 先确认新根里真有可执行的 /init，再把 /dev /proc /sys 搬过去 —— 搬早了失败就难回退 */
+    if (access("/newroot/init", X_OK) != 0 &&
+        access("/newroot/opt/agentos/bin/agent-init", X_OK) != 0) {
+        logline("switch_root: %s 里没有可执行的 /init，留在 initramfs", dev);
+        umount("/newroot");
+        return;
+    }
+    logline("switch_root: %s squashfs 已挂到 /newroot", dev);
+    static const char *moves[] = { "/dev", "/proc", "/sys", NULL };
+    for (int i = 0; moves[i]; i++) {
+        char dst[64];
+        snprintf(dst, sizeof(dst), "/newroot%s", moves[i]);
+        mkdir(dst, 0755);
+        if (mount(moves[i], dst, NULL, MS_MOVE, NULL) != 0) {
+            logline("switch_root: MS_MOVE %s 失败 errno=%d（继续）", moves[i], errno);
+            umount("/newroot");
+            return;
+        }
+    }
+    if (chroot("/newroot") != 0) {
+        logline("switch_root: chroot 失败 errno=%d，留在 initramfs", errno);
+        return;
+    }
+    if (chdir("/") != 0) logline("switch_root: chdir / 失败 errno=%d", errno);
+    /* squashfs 是只读的，运行期要写的地方（引擎临时文件、审计落盘）用 tmpfs 顶上 */
+    mount("tmpfs", "/tmp", "tmpfs", 0, "size=256M");
+    mkdir("/dev/shm", 0755);
+    mount("tmpfs", "/dev/shm", "tmpfs", 0, "size=64M");
+    setenv("AGO_SWITCHED_ROOT", "1", 1);
+    logline("switch_root: 完成，exec 磁盘上的 /init");
+    execv("/init", argv);
+    logline("switch_root: exec /init 失败 errno=%d (%s)", errno, strerror(errno));
+}
+
 /* 后端探测：--list-devices 在新版引擎里不稳定，直接用「跑一次真实推理」当判据，
  * 能出 token 才算后端就绪，CPU/GPU 都适用。 */
 #include <dirent.h>
@@ -382,6 +542,11 @@ static void load_kernel_modules(void)
         "drivers/usb/host/ehci-hcd.ko", "drivers/usb/host/ehci-pci.ko",
         /* 存储：装机器要看见 SATA/NVMe 盘与 virtio 盘 */
         "drivers/ata/libata.ko", "drivers/ata/libahci.ko", "drivers/ata/ahci.ko",
+        /* PATA/IDE 控制器：真机和 QEMU if=ide 上 root 盘就挂在这上面，
+         * 少这一个模块的表现是"squashfs 根找不到"——/sys/block 里连 sda 都没有 */
+        "drivers/ata/ata_piix.ko", "drivers/ata/ata_generic.ko",
+        /* U 盘装的系统/U 盘介质：scsi 磁盘 + USB 存储桥 */
+        "drivers/scsi/sd_mod.ko", "drivers/usb/storage/usb-storage.ko", "drivers/usb/storage/uas.ko",
         "drivers/virtio/virtio_pci.ko", "drivers/block/virtio_blk.ko",
         "drivers/nvme/host/nvme-core.ko", "drivers/nvme/host/nvme.ko",
         /* 安装介质：光驱 + iso9660 */
@@ -610,7 +775,7 @@ static void on_term(int sig) { (void)sig; logline("SIGTERM: 落盘并退出"); _
 
 int main(int argc, char **argv)
 {
-    (void)argc; (void)argv;
+    (void)argc;
     env_from_cmdline();
     int is_pid1 = (getpid() == 1);
     { FILE *cf = fopen("/proc/cmdline", "r"); char cb[512] = "?"; size_t n = 0;
@@ -630,9 +795,13 @@ int main(int argc, char **argv)
         signal(SIGTERM, on_term);
         /* initramfs 启动时这些还没挂，PID1 负责挂 */
         mkdir("/dev", 0755); mkdir("/proc", 0755); mkdir("/sys", 0755);
-        mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
-        mount("proc", "/proc", "proc", 0, NULL);
-        mount("sysfs", "/sys", "sysfs", 0, NULL);
+        {   /* 挂载结果必须落日志：三个里少一个，"找不到磁盘/找不到分区"的根因就藏在静默失败后面 */
+            int r1 = mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+            int r2 = mount("proc", "/proc", "proc", 0, NULL);
+            int r3 = mount("sysfs", "/sys", "sysfs", 0, NULL);
+            logline("挂载 dev=%d proc=%d sys=%d（0=已挂，EBUSY 属正常，其余为失败）", r1, r2, r3);
+            if (r1 || r2 || r3) logline("  挂载 errno dev=%d proc=%d sys=%d", r1 ? errno : 0, r2 ? errno : 0, r3 ? errno : 0);
+        }
         /* pty：引擎的 CLI 前端只往 /dev/tty 写，没有 devpts 连 forkpty 都失败 */
         mkdir("/dev/pts", 0755);
         if (mount("devpts", "/dev/pts", "devpts", 0, "newinstance,ptmxmode=0666,mode=0620") == 0)
@@ -767,6 +936,11 @@ int main(int argc, char **argv)
     }
 
     load_kernel_modules();
+
+    /* 磁盘安装的形态：kernel cmdline 带 root=/dev/vda2 rootfstype=squashfs，
+     * 由这里挂上真根并切进去（内核在 initramfs 场景不会自己挂 root=）。
+     * 失败只记日志留在 initramfs，所以 live 盘/无盘机行为不变。 */
+    if (is_pid1) switch_to_real_root(argv);
 
     /* ---- 装机模式：AGO_INSTALL=<目标盘|auto>，资产从安装介质读 ----
      * 真机上就是菜单里选 "Install AgentOS to disk"。介质既可以是光驱（/dev/sr0），

@@ -26,8 +26,12 @@ cp "$INITRD" "$WORK/iso/boot/agentos/initramfs.cpio.gz"
 ASSETS=${ASSETS:-$SRC/build/install}
 if [ -f "$ASSETS/p1.img" ]; then
   mkdir -p "$WORK/iso/boot/install"
-  cp "$ASSETS/p1.img" "$ASSETS/boot.img" "$ASSETS/core.img" "$WORK/iso/boot/install/"
-  echo "  安装资产已入介质：$(du -h "$ASSETS/p1.img" | cut -f1) 分区镜像"
+  # p1 = FAT32 启动分区（内核+initrd+GRUB），p2 = squashfs 根（引擎+模型+init）
+  for a in p1.img p2.img boot.img core.img; do
+    [ -f "$ASSETS/$a" ] || { echo "  ! 缺 $ASSETS/$a（先跑 08 / 09）"; exit 1; }
+    cp "$ASSETS/$a" "$WORK/iso/boot/install/"
+  done
+  echo "  安装资产已入介质：p1 $(du -h "$ASSETS/p1.img" | cut -f1) + p2 $(du -h "$ASSETS/p2.img" | cut -f1)"
 else
   echo "  ! 缺 build/install（先跑 scripts/08-install-assets.sh），本次 ISO 不含安装器"
 fi

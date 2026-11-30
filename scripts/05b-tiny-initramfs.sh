@@ -79,6 +79,11 @@ drivers/usb/host/ehci-pci
 drivers/ata/libata
 drivers/ata/libahci
 drivers/ata/ahci
+drivers/ata/ata_piix
+drivers/ata/ata_generic
+drivers/scsi/sd_mod
+drivers/usb/storage/usb-storage
+drivers/usb/storage/uas
 drivers/virtio/virtio_pci
 drivers/virtio/virtio_pci_modern_dev
 drivers/virtio/virtio_pci_legacy_dev

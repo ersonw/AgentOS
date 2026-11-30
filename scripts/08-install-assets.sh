@@ -14,9 +14,9 @@
 set -euo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 KERNEL=${KERNEL:-/home/user/agentos/rootfs/boot/vmlinuz-6.1.0-50-amd64}
-INITRD=${INITRD:-/home/user/agentos/agentos-tiny.cpio.gz}
+INITRD=${INITRD:-$SRC/build/install/initramfs-root.cpio.gz}   # 磁盘形态只放引导件（05c），不再塞模型
 OUTDIR=${OUTDIR:-$SRC/build/install}
-P1_MB=${P1_MB:-700}          # 分区大小：内核 8MB + initramfs 553MB + EFI + 余量
+P1_MB=${P1_MB:-64}           # 只放引导件：内核 8MB + initrd 十几 MB + GRUB 模块；系统本体在 p2（09）
 WORK=/tmp/ago-inst
 
 for b in grub-mkimage mkfs.vfat mcopy; do command -v $b >/dev/null || { echo "缺 $b"; exit 1; }; done
@@ -96,4 +96,5 @@ mdir -i "$OUTDIR/p1.img" ::/boot/agentos 2>/dev/null | sed -n '2,5p'
 mdir -i "$OUTDIR/p1.img" ::/EFI/BOOT 2>/dev/null | sed -n '2,4p'
 mdir -i "$OUTDIR/p1.img" ::/grub 2>/dev/null | sed -n '2,4p'
 ls -lh "$OUTDIR/p1.img" | awk '{print "  p1.img", $5}'
-echo "完成：$OUTDIR  （分区起始 LBA 约定见 src/install.c: PART_START=2048）"
+echo "完成：$OUTDIR  （p1 起始 LBA 2048；p2 由 09-rootfs-squashfs.sh 产出，起始 LBA 由安装器按 p1 大小对齐算出）"
+[ -f "$OUTDIR/p2.img" ] || echo "  注意：还没有 p2.img（先跑 scripts/09-rootfs-squashfs.sh），安装器会因资产不全拒装"
