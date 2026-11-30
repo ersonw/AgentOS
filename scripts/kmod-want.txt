@@ -47,39 +47,4 @@ drivers/net/ethernet/realtek/8139too
 drivers/net/virtio_net
 drivers/net/ethernet/amazon/ena/ena
 drivers/net/hyperv/hv_netvsc
-drivers/net/usb/usbnet""".split()
-deps = {}
-for line in open(sys.argv[1]):
-    left, _, right = line.partition(':')
-    deps[left.strip()] = right.split()
-seen, out = set(), []
-def walk(m):
-    if m in seen: return
-    seen.add(m)
-    for d in deps.get(m, []):
-        walk(d)
-    out.append(m)
-for w in want:
-    walk('kernel/' + w + '.ko')
-print('\n'.join(o[len('kernel/'):] for o in out))
-PYEOF
-)
-for f in $MODLIST; do
-  src="$KMOD/$KREL/kernel/$f"
-  if [ -f "$src" ]; then
-    sudo mkdir -p "$TINY/lib/modules/$KREL/kernel/$(dirname "$f")"
-    sudo cp -L "$src" "$TINY/lib/modules/$KREL/kernel/$f"
-  else
-    echo "  ! 源里没有 $f（跳过）"
-  fi
-done
-sudo cp -L "$KMOD/$KREL/modules.dep" "$TINY/lib/modules/$KREL/" 2>/dev/null || true
-echo "  模块 $(sudo find "$TINY/lib/modules" -name '*.ko' | wc -l) 个"
-
-echo "[4/4] 打包"
-mkdir -p "$(dirname "$OUT")"
-if command -v cpio >/dev/null; then
-  ( cd "$TINY" && sudo find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9 ) > "$OUT"
-else
-  sudo python3 "$SRC/scripts/cpio.py" mk "$TINY" "$OUT" >/dev/null
-fi
+drivers/gpu/drm/tiny/bochs

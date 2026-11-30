@@ -622,6 +622,13 @@ static void load_kernel_modules(void)
         "drivers/net/ethernet/amazon/ena/ena.ko",
         "drivers/net/hyperv/hv_netvsc.ko",
         "drivers/net/usb/usbnet.ko",
+        /* 帧缓冲：VESA/EFI framebuffer 是内建的，但 BIOS 直启（-kernel / 无 GRUB VBE 设置）
+         * 根本没有 VBE 模式，内建 vesafb 什么都拿不到，只能离屏。QEMU stdvga(=Bochs VBE)、
+         * 以及后续真机 DRM 显卡走的是 drm + bochs 这条模块路径，加载后才有 /dev/fb0。
+         * 依赖顺序交给 modules.dep 递归（这里是显式列出，便于日志核对） */
+        "drivers/gpu/drm/drm.ko", "drivers/gpu/drm/drm_kms_helper.ko",
+        "drivers/gpu/drm/ttm/ttm.ko", "drivers/gpu/drm/drm_ttm_helper.ko",
+        "drivers/gpu/drm/drm_vram_helper.ko", "drivers/gpu/drm/tiny/bochs.ko",
         NULL
     };
     int total = 0, ok = 0;
@@ -1585,6 +1592,22 @@ int main(int argc, char **argv)
     }
 
     load_kernel_modules();
+
+    /* 帧缓冲二次探测：显卡驱动（bochs/i915/amdgpu/nouveau…）几乎都是模块，
+     * /dev/fb0 只在模块加载之后才出现。之前只在 1517 行探一次（模块还没加载），
+     * 于是这类机器一律"离屏"，屏幕永远是黑的 —— 本轮实测 bochs-drm 已初始化
+     * （"Initialized bochs-drm 1.0.0 ... on minor 0"）却仍写着"降级为离屏"。
+     * 这里补一次：拿到真 fb 就切过去，离屏那块的 calloc 释放掉。 */
+    if (!hw) {
+        /* fb_open_dev 会先 memset(fb)，所以必须开在临时结构里；失败就不能覆盖掉
+         * 现有的离屏缓冲（否则后面每画一像素都写空指针） */
+        fb_t hwfb;
+        if (fb_open_dev(&hwfb, "/dev/fb0") == 0) {
+            fb_close(&fb);                     /* 释放离屏 calloc */
+            fb = hwfb; hw = 1;
+            logline("fb0(后加载) %dx%d %dpp bpx=%d stride=%d", fb.w, fb.h, fb.bpp, fb.bpx, fb.stride);
+        } else logline("fb0 仍不存在（无显示驱动，保持离屏）");
+    }
 
     /* 网卡起来了吗：装机后要能 /pull 模型 / 下载更新，没网等于半残。
      * 不假设接口名，扫 /sys/class/net 找真绑定了驱动的口再 DHCP（见 src/net.c）。 */
