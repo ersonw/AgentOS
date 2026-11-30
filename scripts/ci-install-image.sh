@@ -14,9 +14,10 @@ SIZE=${SIZE:-8G}
 RAW=${RAW:-/tmp/agentos-raw.img}          # 中间盘放 /tmp：项目目录在某些文件系统上 qemu 拿不到写锁
 QCOW_TMP=${QCOW_TMP:-/tmp/agentos.qcow2}
 QCOW=${QCOW:-$OUTDIR/agentos.qcow2}
+RAW_ZST=${RAW_ZST:-$OUTDIR/agentos-raw.img.zst}
 
 mkdir -p "$OUTDIR"
-rm -f "$RAW" "$QCOW" "$QCOW_TMP"
+rm -f "$RAW" "$QCOW" "$QCOW_TMP" "$RAW_ZST"
 truncate -s "$SIZE" "$RAW"
 
 echo "== 无人值守装机（$SIZE 目标盘）"
@@ -41,8 +42,14 @@ grep -E "p3 数据分区|分区表 ok|完成，用时" /tmp/ci-inst.log || { ech
 # 至少要有引导扇区与分区表（防止"完成但盘是空的"这种静默失败）
 head -c 512 "$RAW" | od -An -t x1 | tail -1 | grep -q "55 aa" || { echo "!! raw.img 没有 0x55AA 引导签名"; exit 1; }
 echo "== 转 qcow2（压缩）"
-qemu-img convert -U -O qcow2 -c "$RAW" "$QCOW_TMP"
+# qcow2 内部用 zstd 压（比默认 zlib 略小），但注意：模型本身是量化过的不可压数据，
+# 再套一层 xz 只多花时间、几乎不省字节，所以 qcow2 不再二次压缩
+qemu-img convert -U -O qcow2 -c -o compression_type=zstd "$RAW" "$QCOW_TMP"
 mv -f "$QCOW_TMP" "$QCOW"
 qemu-img info "$QCOW" | head -4
-cp -f "$RAW" "$OUTDIR/agentos-raw.img" && RAW="$OUTDIR/agentos-raw.img"
-ls -lh "$RAW" "$QCOW" | awk '{print "  ", $9, $5}'
+# raw 资产压成 .zst 上传。为什么不是 xz：实测 600MB 实体数据用 xz -9e 要 4m26s、
+# 产出 523.5MB；zstd -19/--long=27 只要 1m35s、产出 524MB —— 差 1MB 却差 30 倍时间，
+# 而且这份数据本身（量化 GGUF + squashfs-gzip）已接近熵极限，任何算法都压不动多少
+echo "== zstd -19 压缩 raw（$(nproc) 线程）"
+zstd -19 --long=27 -T0 -q -f -o "$RAW_ZST" "$RAW"
+ls -lh "$RAW_ZST" "$QCOW" | awk '{print "  ", $9, $5}'

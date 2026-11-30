@@ -31,7 +31,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            build-essential cmake git curl unzip xz-utils \
+            build-essential cmake git curl unzip xz-utils zstd \
             qemu-system-x86 qemu-utils \
             squashfs-tools xorriso mtools dosfstools e2fsprogs \
             grub-pc-bin grub-efi-amd64-bin ovmf cpio patchelf file
@@ -78,11 +78,11 @@ jobs:
         run: |
           VER="${{ github.event.release.tag_name || inputs.tag }}"
           cd build/release
-          mv agentos-raw.img "AgentOS-${VER}-x86_64-raw.img"
-          mv agentos.qcow2  "AgentOS-${VER}-x86_64.qcow2"
+          # raw 已经是 ci-install-image.sh 里 zstd -19 压好的包，直接改名，不再二次压缩
+          mv agentos-raw.img.zst "AgentOS-${VER}-x86_64-raw.img.zst"
+          mv agentos.qcow2      "AgentOS-${VER}-x86_64.qcow2"
           cp ../agentos-install2.iso "AgentOS-${VER}-x86_64-install.iso"
-          gzip -9 -c "AgentOS-${VER}-x86_64-raw.img" > "AgentOS-${VER}-x86_64-raw.img.gz"
-          rm -f "AgentOS-${VER}-x86_64-raw.img"
+          # 校验值覆盖压缩包与 ISO；用户解压后可用 zstd -d 得到同名 .img
           sha256sum AgentOS-* > SHA256SUMS.txt
           ls -lh
           echo "ver=$VER" >> "$GITHUB_OUTPUT"

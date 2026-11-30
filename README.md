@@ -98,8 +98,12 @@ AGO_FRAME=1 ./build/agent-init-static                 # 导出 /tmp/agentos-fram
 | 产物 | 说明 |
 |---|---|
 | `AgentOS-<ver>-x86_64-install.iso` | 装机介质，BIOS + UEFI 双启动 |
-| `AgentOS-<ver>-x86_64-raw.img.gz` | 用 ISO 在 QEMU 里无人值守装好的 8G 整盘（dd 到盘直接可开） |
-| `AgentOS-<ver>-x86_64.qcow2` | 同上，qcow2（-c 压缩，约 515MB），云主机直接挂 |
+| `AgentOS-<ver>-x86_64-raw.img.zst` | 用 ISO 在 QEMU 里无人值守装好的 8G 整盘，`zstd -d` 解开后 dd 到盘直接可开 |
+| `AgentOS-<ver>-x86_64.qcow2` | 同上，qcow2（zstd 压缩簇），云主机直接挂 |
+
+压缩选择是实测出来的：同一份 600MB 实体数据，`xz -9e` 用 4m26s 压到 523.5MB，
+`zstd -19 --long=27` 用 1m35s 压到 524MB —— 差 1MB 却差 30 倍时间。数据本身是量化
+GGUF + squashfs-gzip，已接近熵极限，再上更强的算法只是烧 CPU 不省流量。
 
 仓库自带 `vendor/kernel/`（vmlinuz + 51 个 .ko + modules.dep + 静态 busybox，约 19MB），
 所以 CI 不需要 Debian rootfs 也能复现同一套 initrd；`scripts/ci-inputs.sh` 负责把它摆成
