@@ -7,7 +7,7 @@ set -euo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 AGO=${AGO_ROOT:-/home/user/agentos}
 KREL=${KREL:-6.1.0-50-amd64}
-INITRD=${INITRD:-$SRC/build/install/initramfs-root.cpio.gz}
+INITRD=${INITRD:-$(ls $SRC/build/install/initramfs-root.cpio.zst 2>/dev/null || echo $SRC/build/install/initramfs-root.cpio.gz)}
 
 [ -f "$INITRD" ] || { echo "缺 $INITRD（先跑 05c-root-initrd.sh）"; exit 1; }
 rm -rf "$SRC/vendor/kernel"; mkdir -p "$SRC/vendor/kernel"

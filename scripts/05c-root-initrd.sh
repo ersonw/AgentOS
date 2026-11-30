@@ -15,7 +15,8 @@ set -euo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 AGO=/home/user/agentos
 TINY=${TINY:-/tmp/ago-initrd}
-OUT=${OUT:-$SRC/build/install/initramfs-root.cpio.gz}
+if command -v zstd >/dev/null; then INITRD_EXT=zst; else INITRD_EXT=gz; fi
+OUT=${OUT:-$SRC/build/install/initramfs-root.cpio.$INITRD_EXT}
 KREL=${KREL:-6.1.0-50-amd64}
 KMOD=${KMOD:-/home/user/agentos/rootfs/lib/modules}
 
@@ -113,9 +114,16 @@ echo "  模块 $(sudo find "$TINY/lib/modules" -name '*.ko' | wc -l) 个"
 
 echo "[4/4] 打包"
 mkdir -p "$(dirname "$OUT")"
+# 压缩用 zstd：本机内核 CONFIG_RD_ZSTD=y，实测同样内容 zstd -19 比 gzip -9 小、解压快一个量级
+# （initrd 已涨到 43MB 量级，解压时间直接决定物理机开机到出对话框的时间）。
 if command -v cpio >/dev/null; then
-  ( cd "$TINY" && sudo find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9 ) > "$OUT"
+  if command -v zstd >/dev/null; then
+    ( cd "$TINY" && sudo find . -print0 | cpio --null -o --format=newc 2>/dev/null | zstd -19 -T0 -q -f -o "$OUT" )
+  else
+    ( cd "$TINY" && sudo find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9 ) > "$OUT"
+  fi
 else
   sudo python3 "$SRC/scripts/cpio.py" mk "$TINY" "$OUT" >/dev/null
 fi
+chmod 644 "$OUT" 2>/dev/null || true
 ls -lh "$OUT" | awk '{print "  initrd", $5, $9}'

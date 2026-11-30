@@ -8,7 +8,7 @@ set -euo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 ISO=${ISO:-$SRC/build/agentos-install2.iso}
 KERNEL=${KERNEL:-/home/user/agentos/rootfs/boot/vmlinuz-6.1.0-50-amd64}
-INITRD=${INITRD:-$SRC/build/install/initramfs-root.cpio.gz}
+INITRD=${INITRD:-$(ls $SRC/build/install/initramfs-root.cpio.zst 2>/dev/null || echo $SRC/build/install/initramfs-root.cpio.gz)}
 OUTDIR=${OUTDIR:-$SRC/build/release}
 SIZE=${SIZE:-8G}
 RAW=${RAW:-/tmp/agentos-raw.img}          # 中间盘放 /tmp：项目目录在某些文件系统上 qemu 拿不到写锁

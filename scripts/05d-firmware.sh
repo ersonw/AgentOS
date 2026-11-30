@@ -35,10 +35,12 @@ ok=0 miss=0
 while read -r n; do
   case "$n" in
     amdgpu/*)
-      fam=$(basename "$n"); fam=${fam%%_*}
-      hit=0
-      for f in $AMD_FAMILIES; do [ "$fam" = "$f" ] && hit=1; done
-      [ $hit = 1 ] || continue ;;
+      if [ "$AMD_FAMILIES" != all ]; then
+        fam=$(basename "$n"); fam=${fam%%_*}
+        hit=0
+        for f in $AMD_FAMILIES; do [ "$fam" = "$f" ] && hit=1; done
+        [ $hit = 1 ] || continue
+      fi ;;
   esac
   mkdir -p "$OUT/$(dirname "$n")"
   if [ -f "$OUT/$n" ] || [ -f "$OUT/$n.xz" ]; then ok=$((ok+1)); continue; fi

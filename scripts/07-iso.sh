@@ -17,7 +17,7 @@ KERNEL=${KERNEL:-/home/user/agentos/rootfs/boot/vmlinuz-$KREL_DEF}
 # 默认必须用 05c 刚构建的"磁盘形态"initrd：老 agentos-tiny.cpio.gz 是 553MB 时代
 # 的单体 initramfs，里面的 PID1 是旧 installment 逻辑（只写 p1、不写 p2），
 # 拿它做安装介质会"装完 65MB 就报成功"，磁盘根本开不了机（本轮实测踩到）。
-INITRD=${INITRD:-$SRC/build/install/initramfs-root.cpio.gz}
+INITRD=${INITRD:-$(ls $SRC/build/install/initramfs-root.cpio.zst 2>/dev/null || echo $SRC/build/install/initramfs-root.cpio.gz)}
 OUT=${OUT:-$SRC/build/agentos-live.iso}
 WORK=/tmp/ago-iso
 GFXPAYLOAD=${GFXPAYLOAD:-1024x768x24}
