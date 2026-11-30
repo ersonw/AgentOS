@@ -174,7 +174,10 @@ static void jesc2(const char *in, char *out, size_t cap)
 
 /* 通用：连标签页 WS → 发一条 → 等 id=1 的回复。
  * 截图/输入注入/eval 都走它，区别只在 message 和后续解析。 */
-static int cdp_ws_call(const char *message, char *out, size_t cap)
+/* 一次连接里连发 n 条消息，第 i 条等 id=i+1 的回复（CDP 的 id 是调用方给的，
+ * 这里用 1..n 顺排）。输入注入（按下/抬起、点下/抬起）本质是两条命令，必须共用
+ * 同一个 WS —— 分两次连接会被浏览器当成两个会话，按钮状态就断了。 */
+static int cdp_ws_seq(const char *const *msgs, int n, char *out, size_t cap)
 {
     char host[64] = "", path[512] = "";
     int port = 0;
@@ -186,20 +189,89 @@ static int cdp_ws_call(const char *message, char *out, size_t cap)
     int fd = ws_connect(host, port, path, err, sizeof(err));
     if (fd < 0) { logline("cdp: ws 连不上 %s", err); snprintf(out, cap, "AI> WebSocket 连不上（%s）", err); return -1; }
     int rc = -1;
-    if (ws_send_text(fd, message) == 0) {
+    for (int i = 0; i < n; i++) {
+        if (ws_send_text(fd, msgs[i]) != 0) { snprintf(out, cap, "AI> 第 %d 条发送失败", i + 1); goto done; }
         char line[65536];
         long spent = 0;
+        int got = 0;
         while (spent < 30000) {
-            int n = ws_recv_text(fd, line, sizeof(line), 2000);
+            int r = ws_recv_text(fd, line, sizeof(line), 2000);
             spent += 2000;
-            if (n > 0) {
-                if (json_id_is(line, 1)) { snprintf(out, cap, "%s", line); rc = 0; break; }
+            if (r > 0) {
+                if (json_id_is(line, i + 1)) { snprintf(out, cap, "%s", line); got = 1; break; }
                 logline("cdp: 忽略事件帧 %.80s", line);
-            } else if (n == -2) { logline("cdp: 对端 close 帧"); break; }
+            } else if (r == -2) { logline("cdp: 对端 close 帧"); break; }
         }
-        if (rc != 0) snprintf(out, cap, "AI> 30s 内没等到 id=1 的回复");
-    } else snprintf(out, cap, "AI> 发送失败");
+        if (!got) {
+            /* 输入类命令（Input.*）的回包只有 {"id":n,"result":{}}，丢了也不致命；
+             * 但没收到就说明链路有问题，照样报出来 */
+            snprintf(out, cap, "AI> 第 %d 条 30s 内没等到 id=%d 的回复", i + 1, i + 1);
+            goto done;
+        }
+    }
+    rc = 0;
+done:
     ws_close(fd);
+    return rc;
+}
+
+static int cdp_ws_call(const char *message, char *out, size_t cap)
+{
+    const char *one[1] = { message };
+    return cdp_ws_seq(one, 1, out, cap);
+}
+
+/* ---- 输入注入：文本 / 单键 / 鼠标点击 ---- */
+
+int cdp_type(const char *text, char *out, size_t cap)
+{
+    static char m[8192];
+    char esc[4096];
+    jesc2(text, esc, sizeof(esc));
+    snprintf(m, sizeof(m),
+             "{\"id\": 1, \"method\": \"Input.insertText\", \"params\": {\"text\": \"%s\"}}", esc);
+    int rc = cdp_ws_seq((const char *const[]){ m }, 1, out, cap);
+    if (rc == 0) snprintf(out, cap, "AI> 已输入 %zu 字节文本", strlen(text));
+    return rc;
+}
+
+struct keyent { const char *name; const char *key; int vk; int code; };
+static const struct keyent KEYS[] = {
+    { "enter",     "Enter",     13, 13 }, { "return",  "Enter",  13, 13 },
+    { "tab",       "Tab",        9,  9 }, { "escape",  "Escape", 27, 27 },
+    { "esc",       "Escape",    27, 27 }, { "backspace","Backspace", 8, 8 },
+    { "space",     " ",         32, 32 }, { "delete",  "Delete", 46, 46 },
+    { "up",        "ArrowUp",   38, 38 }, { "down",    "ArrowDown", 40, 40 },
+    { "left",      "ArrowLeft", 37, 37 }, { "right",   "ArrowRight", 39, 39 },
+};
+
+int cdp_key(const char *name, char *out, size_t cap)
+{
+    const struct keyent *k = NULL;
+    for (size_t i = 0; i < sizeof(KEYS) / sizeof(KEYS[0]); i++)
+        if (!strcasecmp(KEYS[i].name, name)) { k = &KEYS[i]; break; }
+    if (!k) { snprintf(out, cap, "AI> 不认识的键：%s（支持 enter/tab/esc/backspace/space/delete/up/down/left/right）", name); return -1; }
+    static char down[512], up[512];
+    snprintf(down, sizeof(down),
+             "{\"id\": 1, \"method\": \"Input.dispatchKeyEvent\", \"params\": {\"type\": \"keyDown\", \"key\": \"%s\", \"windowsVirtualKeyCode\": %d, \"nativeVirtualKeyCode\": %d}}",
+             k->key, k->vk, k->code);
+    snprintf(up, sizeof(up),
+             "{\"id\": 2, \"method\": \"Input.dispatchKeyEvent\", \"params\": {\"type\": \"keyUp\", \"key\": \"%s\", \"windowsVirtualKeyCode\": %d, \"nativeVirtualKeyCode\": %d}}",
+             k->key, k->vk, k->code);
+    int rc = cdp_ws_seq((const char *const[]){ down, up }, 2, out, cap);
+    if (rc == 0) snprintf(out, cap, "AI> 按键 %s 已发送（按下+抬起）", k->name);
+    return rc;
+}
+
+int cdp_click(int x, int y, char *out, size_t cap)
+{
+    static char a[512], b[512];
+    snprintf(a, sizeof(a),
+             "{\"id\": 1, \"method\": \"Input.dispatchMouseEvent\", \"params\": {\"type\": \"mousePressed\", \"x\": %d, \"y\": %d, \"button\": \"left\", \"clickCount\": 1}}", x, y);
+    snprintf(b, sizeof(b),
+             "{\"id\": 2, \"method\": \"Input.dispatchMouseEvent\", \"params\": {\"type\": \"mouseReleased\", \"x\": %d, \"y\": %d, \"button\": \"left\", \"clickCount\": 1}}", x, y);
+    int rc = cdp_ws_seq((const char *const[]){ a, b }, 2, out, cap);
+    if (rc == 0) snprintf(out, cap, "AI> 已点击 (%d,%d)", x, y);
     return rc;
 }
 

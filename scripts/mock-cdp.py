@@ -76,7 +76,10 @@ def handle(c):
                 except Exception:
                     continue
                 open("/tmp/mock_cdp_ws.txt","a").write("recv %s\n" % json.dumps(msg, ensure_ascii=False))
-                if msg.get("method") == "Page.captureScreenshot":
+                if str(msg.get("method","")).startswith("Input."):
+                    r = {"id": msg.get("id"), "result": {}}
+                    send_frame(c, json.dumps(r))
+                elif msg.get("method") == "Page.captureScreenshot":
                     r = {"id": msg.get("id"), "result": {"data": SHOT_B64}}
                     send_frame(c, json.dumps(r))
                 elif msg.get("method") == "Runtime.evaluate":

@@ -1122,6 +1122,24 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 int rc = e2[0] ? cdp_eval(e2, buf, sizeof(buf)) : -1;
                 ui_hist_add(s, rc == 0 ? buf : (e2[0] ? buf : "AI> 用法：/cdp eval <JS 表达式>"),
                             rc == 0 ? C_TEXT : C_WARN);
+            } else if (!strncmp(a, "type", 4)) {
+                const char *t = a + 4;
+                while (*t == ' ') t++;
+                int rc = t[0] ? cdp_type(t, buf, sizeof(buf)) : -1;
+                ui_hist_add(s, rc == 0 ? buf : (t[0] ? buf : "AI> 用法：/cdp type <要输入的文字>"),
+                            rc == 0 ? C_TEXT : C_WARN);
+            } else if (!strncmp(a, "key", 3)) {
+                char kname[32] = "";
+                sscanf(a + 3, " %31s", kname);
+                int rc = kname[0] ? cdp_key(kname, buf, sizeof(buf)) : -1;
+                ui_hist_add(s, rc == 0 ? buf : (kname[0] ? buf : "AI> 用法：/cdp key enter|tab|esc|backspace|space|delete|up|down|left|right"),
+                            rc == 0 ? C_TEXT : C_WARN);
+            } else if (!strncmp(a, "click", 5)) {
+                int cx = -1, cy = -1;
+                sscanf(a + 5, " %d %d", &cx, &cy);
+                int rc = (cx >= 0 && cy >= 0) ? cdp_click(cx, cy, buf, sizeof(buf)) : -1;
+                ui_hist_add(s, rc == 0 ? buf : (cx >= 0 ? buf : "AI> 用法：/cdp click <x> <y>"),
+                            rc == 0 ? C_TEXT : C_WARN);
             } else if (!strncmp(a, "open", 4)) {
                 const char *u = a + 4;
                 while (*u == ' ') u++;
