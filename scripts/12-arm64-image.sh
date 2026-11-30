@@ -47,3 +47,6 @@ FW=/nonexistent TINY=/tmp/ago-initrd-arm64 OUT="$OUTDIR/initramfs-root.cpio.zst"
 bash "$SRC/scripts/05c-root-initrd.sh"
 
 ls -lh "$OUTDIR" | tail -3
+
+echo "[4/4] UEFI 盘（GPT: ESP + squashfs，直接可 -drive 启动）"
+OUT="$OUTDIR" KREL="$KREL" bash "$SRC/scripts/13-arm64-uefi-disk.sh"
