@@ -48,3 +48,6 @@ drivers/net/virtio_net
 drivers/net/ethernet/amazon/ena/ena
 drivers/net/hyperv/hv_netvsc
 drivers/gpu/drm/tiny/bochs
+drivers/gpu/drm/drm_ttm_helper
+drivers/gpu/drm/drm_shmem_helper
+drivers/gpu/drm/virtio/virtio-gpu

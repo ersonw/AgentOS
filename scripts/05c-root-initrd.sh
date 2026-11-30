@@ -84,6 +84,9 @@ for f in $MODLIST; do
   fi
 done
 sudo cp -L "$KMOD/$KREL/modules.dep" "$TINY/lib/modules/$KREL/" 2>/dev/null || true
+# init 与 05c 曾各有一份模块清单，加模块只改一边就会漏加载（本轮 virtio-gpu 就是这么漏的）。
+# 把清单本身装进 initrd，init 优先读它，脚本与内核侧从此只有一份事实来源。
+sudo cp -L "$SRC/scripts/kmod-want.txt" "$TINY/kmod-want.txt" 2>/dev/null || true
 echo "  模块 $(sudo find "$TINY/lib/modules" -name '*.ko' | wc -l) 个"
 
 echo "[4/4] 打包"

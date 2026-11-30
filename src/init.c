@@ -645,12 +645,33 @@ static void load_kernel_modules(void)
         "drivers/gpu/drm/drm_vram_helper.ko", "drivers/gpu/drm/tiny/bochs.ko",
         NULL
     };
+    struct utsname u0;
+    if (uname(&u0) != 0) return;
     int total = 0, ok = 0;
+    /* 清单来源：优先读 initramfs 里的 /kmod-want.txt（05c 从 scripts/kmod-want.txt 装进来的），
+     * 只有读不到时才用上面的内置表。否则"脚本加了模块、init 不知道"这类漏加载会反复发生
+     * （上一轮 virtio-gpu 就漏了：模块在 initrd 里、init 根本没去 insmod）。 */
+    FILE *wl = fopen("/kmod-want.txt", "r");
+    if (wl) {
+        char name[200];
+        while (fgets(name, sizeof(name), wl)) {
+            name[strcspn(name, "\r\n")] = 0;
+            if (!name[0] || name[0] == '#') continue;
+            char rel[256];
+            snprintf(rel, sizeof(rel), "%s.ko", name);
+            char path[300];
+            snprintf(path, sizeof(path), "/lib/modules/%s/kernel/%s", u0.release, rel);
+            if (access(path, R_OK) != 0 && !mod_is_loaded(rel)) continue;
+            total++;
+            if (load_module(rel, 0)) { ok++; logline("module %s ok", rel); }
+            else                     logline("module %s 不可用", rel);
+        }
+        fclose(wl);
+        logline("模块清单 /kmod-want.txt（与 scripts/kmod-want.txt 同源）");
+    } else
     for (int i = 0; want[i]; i++) {
-        struct utsname u;
-        if (uname(&u) != 0) return;
         char path[256];
-        snprintf(path, sizeof(path), "/lib/modules/%s/kernel/%s", u.release, want[i]);
+        snprintf(path, sizeof(path), "/lib/modules/%s/kernel/%s", u0.release, want[i]);
         if (access(path, R_OK) != 0 && !mod_is_loaded(want[i])) continue;
         total++;
         if (load_module(want[i], 0)) { ok++; logline("module %s ok", want[i]); }
