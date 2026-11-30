@@ -1140,6 +1140,12 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 int rc = (cx >= 0 && cy >= 0) ? cdp_click(cx, cy, buf, sizeof(buf)) : -1;
                 ui_hist_add(s, rc == 0 ? buf : (cx >= 0 ? buf : "AI> 用法：/cdp click <x> <y>"),
                             rc == 0 ? C_TEXT : C_WARN);
+            } else if (!strncmp(a, "do", 2) && (a[2] == ' ' || a[2] == 0)) {
+                const char *sc = a + 2;
+                while (*sc == ' ') sc++;
+                int rc = sc[0] ? cdp_batch(sc, buf, sizeof(buf)) : -1;
+                ui_hist_add(s, rc == 0 ? buf : (sc[0] ? buf : "AI> 用法：/cdp do click:100 200;type:hello;key:enter;eval:document.title"),
+                            rc == 0 ? C_TEXT : C_WARN);
             } else if (!strncmp(a, "open", 4)) {
                 const char *u = a + 4;
                 while (*u == ' ') u++;

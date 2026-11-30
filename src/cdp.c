@@ -368,3 +368,72 @@ int cdp_shot(char *out, size_t cap)
     snprintf(out, cap, "AI> 截图已存 %s（%ld 字节，%dx%d）", path, n, w, h);
     return 0;
 }
+
+/* ---- 批量动作：一条命令里跑一串动作，只握一次手 ----
+ * 语法 `/cdp do click:200,120;type:hello;key:enter;eval:document.title`
+ * 每条动作编译成 1~2 条 CDP 消息（按下=1、点=2），id 顺排，一次性在同一 WS 上发出。
+ * 这么做不是为了好看：真浏览器里 click 的按下/抬起如果跨会话，元素状态会断；
+ * 而每条命令都重连一次（第三十四轮之前甚至慢到 8s/条），在 40ms 级延迟下也纯属浪费。
+ * 注意：AGO_CMD 会把 ',' 和 '|' 换成空格，所以坐标写成 "click:200 120" 也能解析。 */
+int cdp_batch(const char *script, char *out, size_t cap)
+{
+    static char m[20][640];
+    const char *msgs[20];
+    int n = 0, acts = 0;
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%s", script);
+
+    char *save = NULL;
+    for (char *a = strtok_r(buf, ";", &save); a && n + 2 <= 20; a = strtok_r(NULL, ";", &save)) {
+        while (*a == ' ') a++;
+        if (!a[0]) continue;
+        if (!strncmp(a, "type:", 5)) {
+            char esc[420];
+            jesc2(a + 5, esc, sizeof(esc));
+            snprintf(m[n], sizeof(m[n]),
+                     "{\"id\": %d, \"method\": \"Input.insertText\", \"params\": {\"text\": \"%s\"}}", n + 1, esc);
+            msgs[n] = m[n]; n++; acts++;
+        } else if (!strncmp(a, "key:", 4)) {
+            const char *name = a + 4;
+            const struct keyent *k = NULL;
+            for (size_t i = 0; i < sizeof(KEYS) / sizeof(KEYS[0]); i++)
+                if (!strcasecmp(KEYS[i].name, name)) { k = &KEYS[i]; break; }
+            if (!k) { snprintf(out, cap, "AI> 批量里不认识的键：%s", name); return -1; }
+            snprintf(m[n], sizeof(m[n]),
+                     "{\"id\": %d, \"method\": \"Input.dispatchKeyEvent\", \"params\": {\"type\": \"keyDown\", \"key\": \"%s\", \"windowsVirtualKeyCode\": %d, \"nativeVirtualKeyCode\": %d}}",
+                     n + 1, k->key, k->vk, k->code);
+            msgs[n] = m[n]; n++;
+            snprintf(m[n], sizeof(m[n]),
+                     "{\"id\": %d, \"method\": \"Input.dispatchKeyEvent\", \"params\": {\"type\": \"keyUp\", \"key\": \"%s\", \"windowsVirtualKeyCode\": %d, \"nativeVirtualKeyCode\": %d}}",
+                     n + 1, k->key, k->vk, k->code);
+            msgs[n] = m[n]; n++; acts++;
+        } else if (!strncmp(a, "click:", 6)) {
+            int x = -1, y = -1;
+            sscanf(a + 6, " %d %d", &x, &y);
+            if (x < 0 || y < 0) { snprintf(out, cap, "AI> 批量里 click 坐标不合法：%s", a + 6); return -1; }
+            snprintf(m[n], sizeof(m[n]),
+                     "{\"id\": %d, \"method\": \"Input.dispatchMouseEvent\", \"params\": {\"type\": \"mousePressed\", \"x\": %d, \"y\": %d, \"button\": \"left\", \"clickCount\": 1}}", n + 1, x, y);
+            msgs[n] = m[n]; n++;
+            snprintf(m[n], sizeof(m[n]),
+                     "{\"id\": %d, \"method\": \"Input.dispatchMouseEvent\", \"params\": {\"type\": \"mouseReleased\", \"x\": %d, \"y\": %d, \"button\": \"left\", \"clickCount\": 1}}", n + 1, x, y);
+            msgs[n] = m[n]; n++; acts++;
+        } else if (!strncmp(a, "eval:", 5)) {
+            char esc[460];
+            jesc2(a + 5, esc, sizeof(esc));
+            snprintf(m[n], sizeof(m[n]),
+                     "{\"id\": %d, \"method\": \"Runtime.evaluate\", \"params\": {\"expression\": \"%s\", \"returnByValue\": true, \"awaitPromise\": true}}", n + 1, esc);
+            msgs[n] = m[n]; n++; acts++;
+        } else {
+            snprintf(out, cap, "AI> 批量里不认识的动作：%.40s（支持 type:/key:/click:/eval:）", a);
+            return -1;
+        }
+    }
+    if (n == 0) { snprintf(out, cap, "AI> 用法：/cdp do click:100 200;type:hello;key:enter;eval:document.title"); return -1; }
+
+    /* 最后的回复先放独立缓冲：直接往 out 里拼会自己引用自己 */
+    char last[1024];
+    int rc = cdp_ws_seq(msgs, n, last, sizeof(last));
+    if (rc != 0) { snprintf(out, cap, "%s", last); return rc; }
+    snprintf(out, cap, "AI> 批量完成：%d 个动作 / %d 条消息（同一连接）\n%s", acts, n, last);
+    return 0;
+}
