@@ -168,42 +168,55 @@ static void jesc(const char *in, char *out, size_t cap)
     out[o] = 0;
 }
 
-/* SSE 增量：找 "content":"…" 或 Anthropic 的 "text":"…"，把片段接起来 */
+/* SSE 增量：从一行里抽 "content":"…" 或 "text":"…" 的值。
+ * 修过的真实崩溃（第二十六轮）：旧写法 `while ((p = strstr(p,"\"content\":\"")) || (p = strstr(p,"\"text\":\"")))`
+ * 在第一种没命中时把 p 置成 NULL，短路求值又把 NULL 喂给第二个 strstr → 段错误，init 直接 panic
+ * （guest 日志：`init[1]: segfault at 0 ip ... in __strchr_sse2` / `Kernel panic - not syncing: Attempted to kill init!`）。
+ * 现在：逐个 key 独立扫描、NULL 一定先判、冒号后允许空格（OpenAI 两种写法 "content":"x" 与 "content": "x" 都有）、
+ * 值里的转义按 \n \t \uXXXX 还原，没闭合的片段直接丢（宁可少一个字，不能崩）。 */
 static int sse_collect(const char *s, char *out, size_t cap, int *hits)
 {
     size_t o = strlen(out);
-    const char *p = s;
     int n = 0;
-    while ((p = strstr(p, "\"content\":\"")) || (p = strstr(p, "\"text\":\""))) {
-        p = strchr(p, ':');
-        p = strchr(p, '"') + 1;
-        while (*p && *p != '"' && o + 4 < cap) {
-            if (*p == '\\') {
-                p++;
-                switch (*p) {
-                case 'n': out[o++] = '\n'; break;
-                case 't': out[o++] = ' '; break;
-                case 'u': {
-                    unsigned v = 0;
-                    for (int i = 1; i <= 4 && p[i]; i++) {
-                        v <<= 4; char c = p[i];
-                        v += (c >= '0' && c <= '9') ? (unsigned)(c - '0') : (unsigned)((c | 32) - 'a' + 10);
+    static const char *keys[] = { "\"content\":", "\"text\":" };
+    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+        const char *p = s;
+        while ((p = strstr(p, keys[k])) != NULL) {
+            const char *v = p + strlen(keys[k]);
+            while (*v == ' ') v++;
+            if (*v != '"') { p = v; continue; }
+            v++;
+            n++;
+            while (*v && *v != '"' && o + 4 < cap) {
+                if (*v == '\\') {
+                    v++;
+                    switch (*v) {
+                    case 'n': out[o++] = '\n'; break;
+                    case 't': out[o++] = ' '; break;
+                    case 'u': {
+                        unsigned u = 0;
+                        for (int i = 1; i <= 4 && v[i]; i++) {
+                            u <<= 4; char c = v[i];
+                            u += (c >= '0' && c <= '9') ? (unsigned)(c - '0') : (unsigned)((c | 32) - 'a' + 10);
+                        }
+                        if (u < 0x80) out[o++] = (char)u;
+                        else if (u < 0x800) { out[o++] = (char)(0xC0 | (u >> 6)); out[o++] = (char)(0x80 | (u & 0x3F)); }
+                        else { out[o++] = (char)(0xE0 | (u >> 12)); out[o++] = (char)(0x80 | ((u >> 6) & 0x3F)); out[o++] = (char)(0x80 | (u & 0x3F)); }
+                        v += 4; break;
                     }
-                    if (v < 0x80) out[o++] = (char)v;
-                    else if (v < 0x800) { out[o++] = (char)(0xC0 | (v >> 6)); out[o++] = (char)(0x80 | (v & 0x3F)); }
-                    else { out[o++] = (char)(0xE0 | (v >> 12)); out[o++] = (char)(0x80 | ((v >> 6) & 0x3F)); out[o++] = (char)(0x80 | (v & 0x3F)); }
-                    p += 4; break;
+                    case '\0': goto done;
+                    default: out[o++] = *v; break;
+                    }
+                    if (*v) v++;
+                    continue;
                 }
-                default: out[o++] = *p; break;
-                }
-                p++;
-                continue;
+                out[o++] = *v++;
             }
-            out[o++] = *p++;
+            if (*v == '"') p = v + 1; else p = v;      /* 没闭合就跳到末尾，别死循环 */
+            if (o + 4 >= cap) goto done;
         }
-        n++;
-        if (p == s) break;
     }
+done:
     out[o] = 0;
     if (hits) *hits = n;
     return (int)o;
@@ -227,10 +240,15 @@ int remote_ask(const char *prompt, int n_predict, char *out, size_t cap, long ti
     prov_t *p = &g_p[g_cur];
     out[0] = 0;
     if (access(CURL, X_OK) != 0) { logline("remote: 没有 curl"); return 0; }
+    /* key 可选：本地/自建 OpenAI 兼容端点（llama-server、ollama、vLLM 无鉴权）根本没有 key，
+       以前这里直接 return 0，等于把"本机没有云 key 就只能用本地引擎"钉死。现在缺 key 就当匿名请求发。 */
     char key[512];
-    if (get_key(p, key, sizeof(key)) != 0) { logline("remote: %s 缺 key 文件", p->name); return 0; }
+    int have_key = get_key(p, key, sizeof(key)) == 0;
+    if (!have_key) logline("remote: %s 无 key 文件，按匿名请求发送", p->name);
 
-    char ep[512], body[4096], pe[3000], cmd[2000], hdr[900], resp[262144];
+    char ep[512], body[4096], pe[3000], cmd[2000], hdr[900];
+    static char resp[262144];          /* remote_ask 只被主循环串行调用；放栈上 256KB 不保险 */
+    resp[0] = 0;
     int anth = !strcmp(p->kind, "anthropic");
     snprintf(ep, sizeof(ep), "%s%s", p->base, anth ? "/messages" : "/chat/completions");
     jesc(prompt, pe, sizeof(pe));
@@ -238,13 +256,15 @@ int remote_ask(const char *prompt, int n_predict, char *out, size_t cap, long ti
         snprintf(body, sizeof(body),
                  "{\"model\":\"%s\",\"max_tokens\":%d,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}]}",
                  p->model, n_predict, pe);
-        snprintf(hdr, sizeof(hdr), "-H 'x-api-key: %s' -H 'anthropic-version: 2023-06-01' -H 'content-type: application/json'", key);
+        if (have_key) snprintf(hdr, sizeof(hdr), "-H 'x-api-key: %s' -H 'anthropic-version: 2023-06-01' -H 'content-type: application/json'", key);
+        else          snprintf(hdr, sizeof(hdr), "-H 'anthropic-version: 2023-06-01' -H 'content-type: application/json'");
     } else {
         snprintf(body, sizeof(body),
                  "{\"model\":\"%s\",\"max_tokens\":%d,\"stream\":true,\"messages\":["
                  "{\"role\":\"system\",\"content\":\"你是 AgentOS 的内置助手，回答必须简短、口语化，不要 markdown。\"},"
                  "{\"role\":\"user\",\"content\":\"%s\"}]}", p->model, n_predict, pe);
-        snprintf(hdr, sizeof(hdr), "-H 'authorization: Bearer %s' -H 'content-type: application/json'", key);
+        if (have_key) snprintf(hdr, sizeof(hdr), "-H 'authorization: Bearer %s' -H 'content-type: application/json'", key);
+        else          snprintf(hdr, sizeof(hdr), "-H 'content-type: application/json'");
     }
     long secs = timeout_ms / 1000;
     if (secs < 10) secs = 10;
