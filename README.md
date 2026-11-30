@@ -110,6 +110,21 @@ GGUF + squashfs-gzip，已接近熵极限，再上更强的算法只是烧 CPU �
 脚本期望的 `/home/user/agentos` 布局。引擎按 `LLAMA_TAG` 从 llama.cpp 源码构建
 （`GGML_NATIVE=OFF`，可移植基线），模型从 HuggingFace 下载。
 
+`GGML_NATIVE=OFF` 不等于"只有 SSE 基线"：b12845 起 cmake 会打多变体 dispatch
+（`Adding CPU backend variant ggml-cpu: ...-mavx2`），运行期按 CPUID 自动选 AVX2，老 CPU 落 SSE，
+所以同一份产物在 2008 年的机器和最新桌面机上都不会 SIGILL。
+
+v1.0.0 首发实测（CI run 46374657943，12/12 步绿，约 35 分钟）：
+
+| 资产 | 字节 |
+|---|---|
+| `install.iso` | 587,948,032 |
+| `raw.img.zst` | 511,530,798（488 MiB，解压 8.0 GiB） |
+| `qcow2` | 516,639,232（493 MiB） |
+
+从 Release 拉回 `raw.img.zst` → 校验哈希 → `zstd -dc \| cp --sparse=always`（4.4 s）→
+QEMU 直接启动到 `interactive ready`，`/var/agent` 落盘、审计链写入正常。
+
 本地等价操作：
 ```bash
 bash scripts/ci-inputs.sh
