@@ -200,37 +200,47 @@ static void jesc2(const char *in, char *out, size_t cap)
 /* 一次连接里连发 n 条消息，第 i 条等 id=i+1 的回复（CDP 的 id 是调用方给的，
  * 这里用 1..n 顺排）。输入注入（按下/抬起、点下/抬起）本质是两条命令，必须共用
  * 同一个 WS —— 分两次连接会被浏览器当成两个会话，按钮状态就断了。 */
-static int cdp_ws_seq(const char *const *msgs, int n, char *out, size_t cap)
+/* 会话原语：开一次 WS、发一条、等它自己的 id 回复。
+ * cdp_ws_seq（固定序列）和 cdp_batch（带等待/轮询的脚本）都建在这两个函数上。 */
+static int cdp_open_ws(char *err, size_t errcap)
 {
     char host[64] = "", path[512] = "";
     int port = 0;
     if (cdp_page_ws(host, sizeof(host), &port, path, sizeof(path)) != 0) {
-        snprintf(out, cap, "AI> 拿不到标签页 WebSocket（/json/list 失败）");
+        snprintf(err, errcap, "拿不到标签页 WebSocket（/json/list 失败）");
         return -1;
     }
+    int fd = ws_connect(host, port, path, err, errcap);
+    if (fd < 0) { logline("cdp: ws 连不上 %s", err); }
+    return fd;
+}
+
+static int cdp_send_wait(int fd, const char *msg, int id, char *out, size_t cap)
+{
+    if (ws_send_text(fd, msg) != 0) { snprintf(out, cap, "AI> 发送失败"); return -1; }
+    char line[65536];
+    long spent = 0;
+    /* 截图/导航的回复可能很大（base64），等的时间也给足 */
+    while (spent < 30000) {
+        int r = ws_recv_text(fd, line, sizeof(line), 2000);
+        spent += 2000;
+        if (r > 0) {
+            if (json_id_is(line, id)) { snprintf(out, cap, "%s", line); return 0; }
+            logline("cdp: 忽略事件帧 %.80s", line);
+        } else if (r == -2) { logline("cdp: 对端 close 帧"); break; }
+    }
+    snprintf(out, cap, "AI> 30s 内没等到 id=%d 的回复", id);
+    return -1;
+}
+
+static int cdp_ws_seq(const char *const *msgs, int n, char *out, size_t cap)
+{
     char err[200] = "";
-    int fd = ws_connect(host, port, path, err, sizeof(err));
-    if (fd < 0) { logline("cdp: ws 连不上 %s", err); snprintf(out, cap, "AI> WebSocket 连不上（%s）", err); return -1; }
+    int fd = cdp_open_ws(err, sizeof(err));
+    if (fd < 0) { snprintf(out, cap, "AI> WebSocket 连不上（%s）", err); return -1; }
     int rc = -1;
     for (int i = 0; i < n; i++) {
-        if (ws_send_text(fd, msgs[i]) != 0) { snprintf(out, cap, "AI> 第 %d 条发送失败", i + 1); goto done; }
-        char line[65536];
-        long spent = 0;
-        int got = 0;
-        while (spent < 30000) {
-            int r = ws_recv_text(fd, line, sizeof(line), 2000);
-            spent += 2000;
-            if (r > 0) {
-                if (json_id_is(line, i + 1)) { snprintf(out, cap, "%s", line); got = 1; break; }
-                logline("cdp: 忽略事件帧 %.80s", line);
-            } else if (r == -2) { logline("cdp: 对端 close 帧"); break; }
-        }
-        if (!got) {
-            /* 输入类命令（Input.*）的回包只有 {"id":n,"result":{}}，丢了也不致命；
-             * 但没收到就说明链路有问题，照样报出来 */
-            snprintf(out, cap, "AI> 第 %d 条 30s 内没等到 id=%d 的回复", i + 1, i + 1);
-            goto done;
-        }
+        if (cdp_send_wait(fd, msgs[i], i + 1, out, cap) != 0) { goto done; }
     }
     rc = 0;
 done:
@@ -336,6 +346,25 @@ static long b64dec(const char *in, unsigned char *out, size_t cap)
     return (long)o;
 }
 
+/* 截图共用的落盘位置与 IHDR 解析：cdp_shot 与 /cdp do 里的 shot 动作共用 */
+#define SHOT_CAP (16u * 1024 * 1024)
+static unsigned char shot_buf[SHOT_CAP];
+static const char *cdp_shot_path(void)
+{
+    static char p[300];
+    const char *dir = access("/var/agent", W_OK) == 0 ? "/var/agent" : "/tmp";
+    snprintf(p, sizeof(p), "%s/cdp-shot.png", dir);
+    return p;
+}
+static void png_size(const unsigned char *b, long n, int *w, int *h)
+{
+    *w = *h = 0;
+    if (n > 24 && b[0] == 0x89 && b[1] == 'P') {
+        *w = (int)((unsigned)b[16] << 24 | (unsigned)b[17] << 16 | (unsigned)b[18] << 8 | b[19]);
+        *h = (int)((unsigned)b[20] << 24 | (unsigned)b[21] << 16 | (unsigned)b[22] << 8 | b[23]);
+    }
+}
+
 /* /cdp shot：Page.captureScreenshot → 把 base64 解成 PNG 落盘，并读 IHDR 报尺寸。
  * 落盘位置：/var/agent 可写就写那儿（数据分区），否则 /tmp。 */
 int cdp_shot(char *out, size_t cap)
@@ -349,91 +378,190 @@ int cdp_shot(char *out, size_t cap)
     while (*d && *d != '"') d++;
     if (!*d) { snprintf(out, cap, "AI> data 字段格式不认识"); return -1; }
     d++;
-    static unsigned char png[16 * 1024 * 1024];
-    long n = b64dec(d, png, sizeof(png));
+    long n = b64dec(d, shot_buf, SHOT_CAP);
     if (n <= 0) { snprintf(out, cap, "AI> 截图数据解码失败"); return -1; }
-    const char *dir = access("/var/agent", W_OK) == 0 ? "/var/agent" : "/tmp";
-    char path[300];
-    snprintf(path, sizeof(path), "%s/cdp-shot.png", dir);
+    const char *path = cdp_shot_path();
     FILE *f = fopen(path, "wb");
     if (!f) { snprintf(out, cap, "AI> 写 %s 失败", path); return -1; }
-    fwrite(png, 1, (size_t)n, f);
+    fwrite(shot_buf, 1, (size_t)n, f);
     fclose(f);
     int w = 0, h = 0;
-    if (n > 24 && png[0] == 0x89 && png[1] == 'P') {
-        w = (int)((unsigned)png[16] << 24 | (unsigned)png[17] << 16 | (unsigned)png[18] << 8 | png[19]);
-        h = (int)((unsigned)png[20] << 24 | (unsigned)png[21] << 16 | (unsigned)png[22] << 8 | png[23]);
-    }
+    png_size(shot_buf, n, &w, &h);
     logline("cdp: 截图 %ld 字节 %dx%d → %s", n, w, h, path);
     snprintf(out, cap, "AI> 截图已存 %s（%ld 字节，%dx%d）", path, n, w, h);
     return 0;
 }
 
 /* ---- 批量动作：一条命令里跑一串动作，只握一次手 ----
- * 语法 `/cdp do click:200,120;type:hello;key:enter;eval:document.title`
- * 每条动作编译成 1~2 条 CDP 消息（按下=1、点=2），id 顺排，一次性在同一 WS 上发出。
- * 这么做不是为了好看：真浏览器里 click 的按下/抬起如果跨会话，元素状态会断；
- * 而每条命令都重连一次（第三十四轮之前甚至慢到 8s/条），在 40ms 级延迟下也纯属浪费。
- * 注意：AGO_CMD 会把 ',' 和 '|' 换成空格，所以坐标写成 "click:200 120" 也能解析。 */
+ * 语法 `/cdp do click:200 120;type:hello;key:enter;wait:300;nav:http://x/;eval:document.title;shot`
+ * 与上一版（预编译所有消息一次性发出）的区别：现在按动作**逐步**发送，因此可以插入
+ * wait（睡一下）和 nav（Page.navigate 后真轮询 readyState 到 complete 再继续），
+ * 也能把 shot 拿到的截图直接落盘 —— 这些都是"先发后等"的模式做不到的。
+ * 注意 AGO_CMD 会把 ',' 和 '|' 换成空格，所以 click:200,120 与 click:200 120 等价。 */
+struct cdp_op {
+    char kind;          /* t=type k=key c=click e=eval n=nav w=wait s=shot */
+    int x, y, ms;
+    char arg[420];
+};
+
+/* 从 CDP 回包里取一个字符串字段（只处理 "key": "value" 这种简单形态，够用） */
+static int json_value_of(const char *line, const char *key, char *out, size_t cap)
+{
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(line, pat);
+    if (!p) return -1;
+    p += strlen(pat);
+    while (*p == ' ' || *p == ':') p++;
+    if (*p != '"') return -1;
+    p++;
+    size_t o = 0;
+    while (*p && *p != '"' && o + 1 < cap) out[o++] = *p++;
+    out[o] = 0;
+    return 0;
+}
+
 int cdp_batch(const char *script, char *out, size_t cap)
 {
-    static char m[20][640];
-    const char *msgs[20];
-    int n = 0, acts = 0;
+    struct cdp_op ops[16];
+    int nop = 0;
     char buf[512];
     snprintf(buf, sizeof(buf), "%s", script);
-
     char *save = NULL;
-    for (char *a = strtok_r(buf, ";", &save); a && n + 2 <= 20; a = strtok_r(NULL, ";", &save)) {
+    for (char *a = strtok_r(buf, ";", &save); a && nop < 16; a = strtok_r(NULL, ";", &save)) {
         while (*a == ' ') a++;
         if (!a[0]) continue;
-        if (!strncmp(a, "type:", 5)) {
-            char esc[420];
-            jesc2(a + 5, esc, sizeof(esc));
-            snprintf(m[n], sizeof(m[n]),
-                     "{\"id\": %d, \"method\": \"Input.insertText\", \"params\": {\"text\": \"%s\"}}", n + 1, esc);
-            msgs[n] = m[n]; n++; acts++;
-        } else if (!strncmp(a, "key:", 4)) {
-            const char *name = a + 4;
+        struct cdp_op *o = &ops[nop];
+        memset(o, 0, sizeof(*o));
+        if (!strncmp(a, "type:", 5)) { o->kind = 't'; snprintf(o->arg, sizeof(o->arg), "%s", a + 5); nop++; }
+        else if (!strncmp(a, "key:", 4)) { o->kind = 'k'; snprintf(o->arg, sizeof(o->arg), "%s", a + 4); nop++; }
+        else if (!strncmp(a, "click:", 6)) {
+            if (sscanf(a + 6, " %d %d", &o->x, &o->y) != 2 || o->x < 0 || o->y < 0) {
+                snprintf(out, cap, "AI> click 坐标不合法：%.30s", a + 6); return -1;
+            }
+            o->kind = 'c'; nop++;
+        } else if (!strncmp(a, "eval:", 5)) { o->kind = 'e'; snprintf(o->arg, sizeof(o->arg), "%s", a + 5); nop++; }
+        else if (!strncmp(a, "nav:", 4)) { o->kind = 'n'; snprintf(o->arg, sizeof(o->arg), "%s", a + 4); nop++; }
+        else if (!strncmp(a, "wait:", 5)) { o->kind = 'w'; o->ms = atoi(a + 5); nop++; }
+        else if (!strcmp(a, "shot")) { o->kind = 's'; nop++; }
+        else { snprintf(out, cap, "AI> 不认识的动作：%.30s（支持 type:/key:/click:/eval:/nav:/wait:/shot）", a); return -1; }
+    }
+    if (!nop) { snprintf(out, cap, "AI> 用法：/cdp do click:100 200;type:hi;nav:http://a/;wait:500;eval:document.title;shot"); return -1; }
+
+    char err[200] = "";
+    int fd = cdp_open_ws(err, sizeof(err));
+    if (fd < 0) { snprintf(out, cap, "AI> WebSocket 连不上（%s）", err); return -1; }
+
+    int id = 0, sent = 0, rc = 0;
+    char last[2048] = "", note[256] = "";
+    char report[1024] = "";   /* 每个动作一行结论：截图/回包是二进制，绝不能原样往界面糊 */
+    for (int i = 0; i < nop; i++) {
+        struct cdp_op *o = &ops[i];
+        char msg[1024];
+        switch (o->kind) {
+        case 'w':
+            if (o->ms > 0) {
+                if (o->ms > 5000) o->ms = 5000;
+                usleep((useconds_t)o->ms * 1000);
+            }
+            continue;
+        case 't': {
+            char esc[400]; jesc2(o->arg, esc, sizeof(esc));
+            snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Input.insertText\", \"params\": {\"text\": \"%s\"}}", id + 1, esc);
+            break;
+        }
+        case 'c':
+            snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Input.dispatchMouseEvent\", \"params\": {\"type\": \"mousePressed\", \"x\": %d, \"y\": %d, \"button\": \"left\", \"clickCount\": 1}}", id + 1, o->x, o->y);
+            break;
+        case 'e': {
+            char esc[400]; jesc2(o->arg, esc, sizeof(esc));
+            snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Runtime.evaluate\", \"params\": {\"expression\": \"%s\", \"returnByValue\": true, \"awaitPromise\": true}}", id + 1, esc);
+            break;
+        }
+        case 'n': {
+            char esc[400]; jesc2(o->arg, esc, sizeof(esc));
+            snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Page.navigate\", \"params\": {\"url\": \"%s\"}}", id + 1, esc);
+            break;
+        }
+        case 's':
+            snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Page.captureScreenshot\", \"params\": {\"format\": \"png\"}}", id + 1);
+            break;
+        case 'k': {
             const struct keyent *k = NULL;
-            for (size_t i = 0; i < sizeof(KEYS) / sizeof(KEYS[0]); i++)
-                if (!strcasecmp(KEYS[i].name, name)) { k = &KEYS[i]; break; }
-            if (!k) { snprintf(out, cap, "AI> 批量里不认识的键：%s", name); return -1; }
-            snprintf(m[n], sizeof(m[n]),
-                     "{\"id\": %d, \"method\": \"Input.dispatchKeyEvent\", \"params\": {\"type\": \"keyDown\", \"key\": \"%s\", \"windowsVirtualKeyCode\": %d, \"nativeVirtualKeyCode\": %d}}",
-                     n + 1, k->key, k->vk, k->code);
-            msgs[n] = m[n]; n++;
-            snprintf(m[n], sizeof(m[n]),
-                     "{\"id\": %d, \"method\": \"Input.dispatchKeyEvent\", \"params\": {\"type\": \"keyUp\", \"key\": \"%s\", \"windowsVirtualKeyCode\": %d, \"nativeVirtualKeyCode\": %d}}",
-                     n + 1, k->key, k->vk, k->code);
-            msgs[n] = m[n]; n++; acts++;
-        } else if (!strncmp(a, "click:", 6)) {
-            int x = -1, y = -1;
-            sscanf(a + 6, " %d %d", &x, &y);
-            if (x < 0 || y < 0) { snprintf(out, cap, "AI> 批量里 click 坐标不合法：%s", a + 6); return -1; }
-            snprintf(m[n], sizeof(m[n]),
-                     "{\"id\": %d, \"method\": \"Input.dispatchMouseEvent\", \"params\": {\"type\": \"mousePressed\", \"x\": %d, \"y\": %d, \"button\": \"left\", \"clickCount\": 1}}", n + 1, x, y);
-            msgs[n] = m[n]; n++;
-            snprintf(m[n], sizeof(m[n]),
-                     "{\"id\": %d, \"method\": \"Input.dispatchMouseEvent\", \"params\": {\"type\": \"mouseReleased\", \"x\": %d, \"y\": %d, \"button\": \"left\", \"clickCount\": 1}}", n + 1, x, y);
-            msgs[n] = m[n]; n++; acts++;
-        } else if (!strncmp(a, "eval:", 5)) {
-            char esc[460];
-            jesc2(a + 5, esc, sizeof(esc));
-            snprintf(m[n], sizeof(m[n]),
-                     "{\"id\": %d, \"method\": \"Runtime.evaluate\", \"params\": {\"expression\": \"%s\", \"returnByValue\": true, \"awaitPromise\": true}}", n + 1, esc);
-            msgs[n] = m[n]; n++; acts++;
-        } else {
-            snprintf(out, cap, "AI> 批量里不认识的动作：%.40s（支持 type:/key:/click:/eval:）", a);
-            return -1;
+            for (size_t j = 0; j < sizeof(KEYS) / sizeof(KEYS[0]); j++)
+                if (!strcasecmp(KEYS[j].name, o->arg)) { k = &KEYS[j]; break; }
+            if (!k) { snprintf(out, cap, "AI> 批量里不认识的键：%s", o->arg); rc = -1; goto done; }
+            /* keyDown + keyUp 两条：先发 down，再发 up，两条都等回复 */
+            snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Input.dispatchKeyEvent\", \"params\": {\"type\": \"keyDown\", \"key\": \"%s\", \"windowsVirtualKeyCode\": %d, \"nativeVirtualKeyCode\": %d}}", id + 1, k->key, k->vk, k->code);
+            if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
+            id++; sent++;
+            snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Input.dispatchKeyEvent\", \"params\": {\"type\": \"keyUp\", \"key\": \"%s\", \"windowsVirtualKeyCode\": %d, \"nativeVirtualKeyCode\": %d}}", id + 1, k->key, k->vk, k->code);
+            break;
+        }
+        default: continue;
+        }
+
+        if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
+        id++; sent++;
+
+        /* click 的抬起、以及 nav 的加载轮询，都在回复之后补发 */
+        if (o->kind == 'e') {
+            char val[200] = "";
+            json_value_of(last, "value", val, sizeof(val));
+            if (val[0] && strlen(report) + strlen(val) < sizeof(report) - 60)
+                snprintf(report + strlen(report), sizeof(report) - strlen(report), "  eval(%.40s) = %s\n", o->arg, val);
+        }
+        if (o->kind == 'c') {
+            snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Input.dispatchMouseEvent\", \"params\": {\"type\": \"mouseReleased\", \"x\": %d, \"y\": %d, \"button\": \"left\", \"clickCount\": 1}}", id + 1, o->x, o->y);
+            if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
+            id++; sent++;
+        }
+        if (o->kind == 'n') {
+            /* Page.navigate 只是"开始导航"，真正要等的是文档加载完；轮询 readyState 最多 4s */
+            int rounds = 0;
+            for (;;) {
+                rounds++;
+                usleep(120000);
+                snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Runtime.evaluate\", \"params\": {\"expression\": \"document.readyState\", \"returnByValue\": true}}", id + 1);
+                if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
+                id++; sent++;
+                char rs[64] = "";
+                json_value_of(last, "value", rs, sizeof(rs));
+                if (!strcmp(rs, "complete") || rounds >= 34) {
+                    snprintf(note, sizeof(note), "nav 完成（readyState=%s，%d 轮）", rs[0] ? rs : "?", rounds);
+                    snprintf(report + strlen(report), sizeof(report) - strlen(report), "  %s\n", note);
+                    break;
+                }
+            }
+        }
+        if (o->kind == 's') {
+            /* 截图：解 base64 落盘，再从 IHDR 读尺寸交叉校验 */
+            const char *bp = strstr(last, "\"data\"");
+            if (!bp) { snprintf(out, cap, "AI> 截图回包里没有 data"); rc = -1; goto done; }
+            bp = strstr(bp, "\"");
+            while (bp && *bp && *bp != ':') bp++;
+            while (bp && (*bp == ':' || *bp == ' ')) bp++;
+            if (!bp || *bp != '"') { snprintf(out, cap, "AI> 截图 data 格式不认识"); rc = -1; goto done; }
+            bp++;
+            size_t nb = b64dec(bp, shot_buf, SHOT_CAP);
+            const char *path = cdp_shot_path();
+            if (!nb || !path) { snprintf(out, cap, "AI> 截图解码/落盘失败"); rc = -1; goto done; }
+            FILE *f = fopen(path, "wb");
+            if (!f) { snprintf(out, cap, "AI> 写不进 %s", path); rc = -1; goto done; }
+            fwrite(shot_buf, 1, nb, f); fclose(f);
+            int w = 0, h = 0; png_size(shot_buf, nb, &w, &h);
+            snprintf(note, sizeof(note), "截图 %zu 字节 %dx%d → %s", nb, w, h, path);
+            snprintf(report + strlen(report), sizeof(report) - strlen(report), "  %s\n", note);
         }
     }
-    if (n == 0) { snprintf(out, cap, "AI> 用法：/cdp do click:100 200;type:hello;key:enter;eval:document.title"); return -1; }
-
-    /* 最后的回复先放独立缓冲：直接往 out 里拼会自己引用自己 */
-    char last[1024];
-    int rc = cdp_ws_seq(msgs, n, last, sizeof(last));
-    if (rc != 0) { snprintf(out, cap, "%s", last); return rc; }
-    snprintf(out, cap, "AI> 批量完成：%d 个动作 / %d 条消息（同一连接）\n%s", acts, n, last);
-    return 0;
+    if (report[0])
+        snprintf(out, cap, "AI> 批量完成：%d 个动作 / %d 条消息（同一连接）\n%s", nop, sent, report);
+    else if (strlen(last) <= 480)
+        snprintf(out, cap, "AI> 批量完成：%d 个动作 / %d 条消息（同一连接）\n%s", nop, sent, last);
+    else
+        snprintf(out, cap, "AI> 批量完成：%d 个动作 / %d 条消息（同一连接，末条回包 %zu 字节，太大不显示）",
+                 nop, sent, strlen(last));
+done:
+    ws_close(fd);
+    return rc;
 }
