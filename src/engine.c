@@ -271,7 +271,10 @@ int engine_ask(eng_proc_t *ep, const char *model, const char *prompt,
     }
 
     const char *w = getenv("AGO_ENGINE_WAIT");
-    long boot_wait = w ? atol(w) : 120000;   /* 首模型装载时间；TCG 无加速时会很长 */
+    /* 端口就绪的等待上限。默认 20s：真机上 1~3s 就起，TCG 里慢但也不该让开机的
+     * 对话框干等两分钟（实测这台 TCG 上端口是早早就通的，慢的是首个 token）。 */
+    long boot_wait = w ? atol(w) : 20000;
+    struct timespec t_all0; clock_gettime(CLOCK_MONOTONIC, &t_all0);  /* 整次调用的总预算起点 */
     if (engine_start(ep, model ? model : "", threads, boot_wait) != 0) {
         snprintf(out, cap, "(引擎启动失败 status=%d)", g_eng_status);
         return 0;
@@ -286,13 +289,27 @@ int engine_ask(eng_proc_t *ep, const char *model, const char *prompt,
     int blen = (int)strlen(body);
 
     struct timespec t_req; clock_gettime(CLOCK_MONOTONIC, &t_req);
-    long wait_left = timeout_ms;
+    /* 总预算要扣掉"等端口"花掉的时间，否则 boot_wait + 503 轮询会叠加：
+     * 实测 TCG 上端口 20s 才通，探测就拖到 40.5s，界面被卡在后面。 */
+    long elapsed = (t_req.tv_sec - t_all0.tv_sec) * 1000 + (t_req.tv_nsec - t_all0.tv_nsec) / 1000000;
+    logline("engine: 等端口/启动 %ld ms，总预算 %ld ms，剩余 %ld ms", elapsed, timeout_ms, timeout_ms - elapsed);
     int attempt = 0;
 retry:
     /* 上限按时间算，不按次数算：大模型在慢盘上装载可能要好几分钟，
      * 写死 60 次（60 秒）等于把 AGO_ENGINE_WAIT 架空 */
     attempt++;
-    if (wait_left <= 0) { snprintf(out, cap, "(引擎装载超时：%ld ms 内一直 503)", timeout_ms); return 0; }
+    /* 预算一律用"从调用开始算的真实时间"来判，不再靠一个自己减的计数器：
+     * 之前 wait_left 减到 (0,1000) 之间时会算出 backoff=0，于是退化成
+     * 每 30ms 打一次 503、永远到不了 <=0 的忙等（实测连打 712 次）。 */
+    {
+        struct timespec tn; clock_gettime(CLOCK_MONOTONIC, &tn);
+        long used = (tn.tv_sec - t_all0.tv_sec) * 1000 + (tn.tv_nsec - t_all0.tv_nsec) / 1000000;
+        if (used >= timeout_ms) {
+            logline("engine: 503 轮询结束，总用时 %ld ms（attempt=%d）", used, attempt);
+            snprintf(out, cap, "(引擎装载超时：%ld ms 内一直 503)", timeout_ms);
+            return 0;
+        }
+    }
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { snprintf(out, cap, "(socket 失败)"); return 0; }
@@ -329,13 +346,16 @@ retry:
 
     /* llama-server 在模型装载期间对请求回 503，这里等它装完再来 */
     if (strstr(resp, "503") || strstr(resp, "Loading model")) {
-        int backoff = attempt <= 2 ? 1 : (attempt <= 4 ? 2 : 5);
-        if (backoff * 1000L > wait_left) backoff = wait_left > 1000 ? 1 : 0;
-        struct timespec ts = { .tv_sec = backoff, .tv_nsec = 0 };
-        if (backoff > 0) nanosleep(&ts, NULL);
-        wait_left -= (long)backoff * 1000L;
-        log_eng("503 装载中（第 %d 次，剩 %lds）", attempt, wait_left / 1000);
-        if (wait_left > 0) goto retry;
+        struct timespec tn; clock_gettime(CLOCK_MONOTONIC, &tn);
+        long used = (tn.tv_sec - t_all0.tv_sec) * 1000 + (tn.tv_nsec - t_all0.tv_nsec) / 1000000;
+        long remain = timeout_ms - used;
+        if (remain > 0) {
+            long nap = remain < 500 ? remain : (remain < 3000 ? 300 : 1000);   /* 末尾别死等 */
+            struct timespec ts = { .tv_sec = nap / 1000, .tv_nsec = (nap % 1000) * 1000000L };
+            nanosleep(&ts, NULL);
+            log_eng("503 装载中（第 %d 次，剩 %lds）", attempt, (timeout_ms - used) / 1000);
+            goto retry;
+        }
     }
 
     int r = json_content(resp, out, cap);

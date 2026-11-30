@@ -394,12 +394,23 @@ static int probe_backends(char *summary, size_t cap)
     /* 健康检查只跑 1 个 token：这不是性能测试，是要证明后端真的能出词。
      * 8 个 token 在 TCG 虚拟机里要等好几分钟，没必要。 */
     if (getenv("AGO_SKIP_PROBE")) { snprintf(summary, cap, "probe-skipped"); return 1; }
-    logline("probe engine (1 token)…");
-    int n = engine_ask(&ep, model, "hi", 1, 4, out, sizeof(out), 600000);
+    /* 开机探测必须**有上限**：实测 UEFI 冷启动时 TCG 里首个 token 要等 44.8s，
+     * 而它把"开机即对话框"整个卡在后面（interactive ready 从 1.2s 拖到 46.7s）。
+     * 现在默认只等 5s（AGO_PROBE_WAIT 可调），超时就先放行，引擎在后台继续装载，
+     * 用户第一次提问时 engine_ask 会接着等。真机 GPU 上 0.5B 装完不到 2s，
+     * 5s 足够证明后端能出词；TCG 纯模拟慢是模拟器的事，不该让开机对话框陪等。 */
+    const char *pw = getenv("AGO_PROBE_WAIT");
+    long probe_ms = pw ? atol(pw) : 5000;
+    if (probe_ms < 1000) probe_ms = 1000;
+    logline("probe engine (1 token, 上限 %ld ms)…", probe_ms);
+    int n = engine_ask(&ep, model, "hi", 1, 4, out, sizeof(out), probe_ms);
     logline("probe done n=%d", n);
-    if (n <= 0 && backend_fallback_cpu(&ep)) {
+    int timed_out = (n <= 0) && strstr(out, "超时");
+    if (timed_out)
+        logline("probe %ld ms 内没出词，先放行（引擎后台继续装载，首次提问会再等）", probe_ms);
+    if (n <= 0 && !timed_out && backend_fallback_cpu(&ep)) {
         logline("retry with CPU baseline…");
-        n = engine_ask(&ep, model, "hi", 1, 4, out, sizeof(out), 600000);
+        n = engine_ask(&ep, model, "hi", 1, 4, out, sizeof(out), probe_ms);
         logline("probe retry n=%d", n);
     }
     int nthr = (int)sysconf(_SC_NPROCESSORS_ONLN);
