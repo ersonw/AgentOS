@@ -97,7 +97,8 @@ AGO_FRAME=1 ./build/agent-init-static                 # 导出 /tmp/agentos-fram
 
 | 产物 | 说明 |
 |---|---|
-| `AgentOS-<ver>-x86_64-install.iso` | 装机介质，BIOS + UEFI 双启动 |
+| `AgentOS-<ver>-x86_64-install.iso` | 装机介质，BIOS + UEFI 双启动（直接 dd 到 U 盘） |
+| `AgentOS-<ver>-x86_64-install.iso.zst` | 同一 ISO 的 zstd 包（587MB→512MB），慢线路用，`zstd -d` 后字节一致 |
 | `AgentOS-<ver>-x86_64-raw.img.zst` | 用 ISO 在 QEMU 里无人值守装好的 8G 整盘，`zstd -d` 解开后 dd 到盘直接可开 |
 | `AgentOS-<ver>-x86_64.qcow2` | 同上，qcow2（zstd 压缩簇），云主机直接挂 |
 
@@ -134,3 +135,18 @@ bash scripts/09-rootfs-squashfs.sh && bash scripts/08-install-assets.sh
 INITRD=build/install/initramfs-root.cpio.gz OUT=build/agentos-install2.iso DEFAULT=3 bash scripts/07-iso.sh
 bash scripts/ci-install-image.sh      # -> build/release/{agentos-raw.img, agentos.qcow2}
 ```
+
+## GPU 后端（CI 编不了，用脚本）
+
+托管 runner 没有 GPU 也没有 nvcc/hipcc/glslc，所以 GPU 后端不进供应流程，改成在目标机上就地编：
+
+```bash
+bash scripts/10-gpu-backends.sh                 # 有谁编谁
+CUDA_ARCH=75;86 bash scripts/10-gpu-backends.sh # 指定算力
+AMDGPU_TARGETS=gfx1100 bash scripts/10-gpu-backends.sh
+```
+
+产物落 `build/payload/lib/backends/{cuda,hip,vulkan}/` 并自动补 `manifest.json`，随后重跑 09 → 08 → 07 把后端带进镜像。
+
+运行时选择在 `src/hw.c:hw_pick_backend()`：链条是「专用后端 → Vulkan 兜底 → CPU 变体」，
+判据是各目录里**自己的库文件名**（`libggml-cuda.so.1` / `libggml-hip.so.1` / `libggml-vulkan.so.1` / `libggml-cpu.so.1`）。

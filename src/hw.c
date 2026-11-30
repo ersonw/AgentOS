@@ -60,37 +60,53 @@ int hw_gpu_kind(void)
 
 /* 选后端目录：GPU 优先（更快），没有再退到 CPU 变体。
  * 只选「机器上确实存在」的目录，缺了就往下退，绝不假设它存在。 */
+/* 一个后端目录「算数」的判断必须看它自己的库名：
+ * cuda 目录里是 libggml-cuda.so.1，hip 是 libggml-hip.so.1，vulkan 是 libggml-vulkan.so.1，
+ * CPU 变体才是 libggml-cpu.so.1。曾经这里统一探 libggml-cpu.so.1，
+ * 于是 GPU 目录永远"不存在"，编好了的 CUDA 后端一次都没被选中过。 */
+static int dir_has_backend(const char *dir, const char *stem)
+{
+    char p[300];
+    const char *suffix[] = { ".so.1", ".so", NULL };
+    for (int i = 0; suffix[i]; i++) {
+        snprintf(p, sizeof(p), "%s/%s%s", dir, stem, suffix[i]);
+        if (access(p, R_OK) == 0) return 1;
+    }
+    return 0;
+}
+
 const char *hw_pick_backend(char *out, size_t cap, char *why, size_t whycap)
 {
     int gpu = hw_gpu_kind();
     int cpu = hw_cpu_tier();
-    const char *dirs_cuda[] = { "/opt/agentos/lib/backends/cuda", NULL };
-    const char *dirs_rocm[] = { "/opt/agentos/lib/backends/hip", NULL };
-    const char *dirs_vk[]   = { "/opt/agentos/lib/backends/vulkan", NULL };
-    const char *dirs_cpu[4];
-    int nc = 0;
-    if (cpu >= HW_CPU_AVX512) dirs_cpu[nc++] = "/opt/agentos/lib/backends/avx512";
-    if (cpu >= HW_CPU_AVX2)   dirs_cpu[nc++] = "/opt/agentos/lib/backends/avx2";
-    dirs_cpu[nc++] = "/opt/agentos/lib/backends/base";
-    dirs_cpu[nc] = NULL;
 
-    const char *const *cand = NULL;
+    /* GPU 优先，但链条是「专用后端 → Vulkan 兜底 → CPU 变体」：
+     * N 卡没装 cuda 后端时还能试 vulkan；A 卡的 hip 没编出来同理。 */
+    struct pickent { const char *dir; const char *stem; const char *tag; } chain[8];
+    int n = 0;
     switch (gpu) {
-    case HW_GPU_NVIDIA: cand = dirs_cuda; break;
-    case HW_GPU_AMD:    cand = dirs_rocm; break;
-    default:            cand = dirs_vk;   break;
+    case HW_GPU_NVIDIA:
+        chain[n++] = (struct pickent){"/opt/agentos/lib/backends/cuda", "libggml-cuda", "GPU 后端"};
+        chain[n++] = (struct pickent){"/opt/agentos/lib/backends/vulkan", "libggml-vulkan", "GPU 后端"};
+        break;
+    case HW_GPU_AMD:
+        chain[n++] = (struct pickent){"/opt/agentos/lib/backends/hip", "libggml-hip", "GPU 后端"};
+        chain[n++] = (struct pickent){"/opt/agentos/lib/backends/vulkan", "libggml-vulkan", "GPU 后端"};
+        break;
+    default:   /* Intel / 未知 DRM 节点 / 无独显：Vulkan 是最可能有效的路径 */
+        chain[n++] = (struct pickent){"/opt/agentos/lib/backends/vulkan", "libggml-vulkan", "GPU 后端"};
+        break;
     }
-    /* 候选里第一个真实存在的目录就用它；但只有「后端库文件也在」才算数 */
-    for (int pass = 0; pass < 2; pass++) {
-        const char *const *list = pass == 0 ? cand : dirs_cpu;
-        for (int i = 0; list[i]; i++) {
-            char probe[256];
-            snprintf(probe, sizeof(probe), "%s/libggml-cpu.so.1", list[i]);
-            if (access(probe, R_OK) == 0) {
-                snprintf(out, cap, "%s", list[i]);
-                snprintf(why, whycap, "%s", pass == 0 ? "GPU 后端" : "CPU 后端");
-                return out;
-            }
+    if (cpu >= HW_CPU_AVX512) chain[n++] = (struct pickent){"/opt/agentos/lib/backends/avx512", "libggml-cpu", "CPU 后端"};
+    if (cpu >= HW_CPU_AVX2)   chain[n++] = (struct pickent){"/opt/agentos/lib/backends/avx2",   "libggml-cpu", "CPU 后端"};
+    chain[n++] = (struct pickent){"/opt/agentos/lib/backends/base", "libggml-cpu", "CPU 后端"};
+    chain[n].dir = NULL;
+
+    for (int i = 0; chain[i].dir; i++) {
+        if (dir_has_backend(chain[i].dir, chain[i].stem)) {
+            snprintf(out, cap, "%s", chain[i].dir);
+            snprintf(why, whycap, "%s", chain[i].tag);
+            return out;
         }
     }
     snprintf(out, cap, "%s", "/opt/agentos/bin");

@@ -82,7 +82,11 @@ jobs:
           mv agentos-raw.img.zst "AgentOS-${VER}-x86_64-raw.img.zst"
           mv agentos.qcow2      "AgentOS-${VER}-x86_64.qcow2"
           cp ../agentos-install2.iso "AgentOS-${VER}-x86_64-install.iso"
-          # 校验值覆盖压缩包与 ISO；用户解压后可用 zstd -d 得到同名 .img
+          # ISO 同时给一份 zstd 包：587MB → 512MB，慢线路下省 13%，
+          # 解压 zstd -d 后与原 ISO 字节一致（sha256 可对）
+          zstd -19 --long=27 -T0 -q -f "AgentOS-${VER}-x86_64-install.iso" \
+               -o "AgentOS-${VER}-x86_64-install.iso.zst"
+          # 校验值覆盖全部产物（含压缩包）；用户解压后可用 zstd -d 得到同名 .img / .iso
           sha256sum AgentOS-* > SHA256SUMS.txt
           ls -lh
           echo "ver=$VER" >> "$GITHUB_OUTPUT"
