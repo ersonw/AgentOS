@@ -54,6 +54,10 @@ sudo cp "$MODEL" "$ROOT/models/"
 mkdir -p "$(dirname "$OUT")"
 rm -f "$OUT"
 mksquashfs "$ROOT" "$OUT" -noappend -comp gzip -b 131072 -no-progress >/dev/null
+# 补齐到 1MB 整数倍：squashfs 只按 bytes_used 读数据，尾部填充无副作用；
+# 而分区大小由镜像文件长度算出来，两边都对齐 1MB 才不会出现"镜像比分区大 4KB"→mount EINVAL（账本 E51）
+SZ=$(stat -c%s "$OUT"); PAD=$(( (SZ + 1048576 - 1) / 1048576 * 1048576 ))
+[ "$PAD" -gt "$SZ" ] && truncate -s "$PAD" "$OUT" && echo "  已补齐到 $((PAD/1048576)) MB（原 $SZ 字节）"
 ls -lh "$OUT" | awk '{print "  p2.img", $5}'
 # 自检：镜像头部魔数必须是 hsqs，否则内核 mount squashfs 直接 EINVAL
 head -c 4 "$OUT" | od -An -c | grep -q h && echo "  squashfs 魔数 ok（$(head -c 4 "$OUT")）"

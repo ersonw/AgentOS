@@ -18,10 +18,14 @@
 
 /* ---------- 帧缓冲 ---------- */
 typedef struct {
-    int w, h;          /* 像素 */
-    int stride;        /* 字节/行 */
-    int bpp;           /* 32 = XRGB8888 */
-    unsigned char *pix;
+    int w, h;          /* 可见像素（vi.xres / vi.yres） */
+    int stride;        /* 字节/行（fi.line_length） */
+    int bpp;           /* 15/16/24/32，真机 VESA/GOP 常见 24 */
+    int bpx;           /* 字节/像素 = (bpp+7)/8 */
+    int xoff, yoff;    /* vi.xoffset / vi.yoffset（像素），可见窗口在显存里的起点 */
+    unsigned char *pix;/* 指向可见窗口第 0 行的起点（已加 yoff*stride + xoff*bpx） */
+    unsigned char *map;/* mmap 基址（fb_close 用） */
+    size_t map_len;
     int fd;            /* -1 = 内存模式 */
 } fb_t;
 

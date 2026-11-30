@@ -868,7 +868,11 @@ int main(int argc, char **argv)
 
     /* 帧缓冲 */
     fb_t fb; int hw = 0;
-    if (fb_open_dev(&fb, "/dev/fb0") == 0) { hw = 1; logline("fb0 %dx%d %dpp", fb.w, fb.h, fb.bpp); }
+    if (fb_open_dev(&fb, "/dev/fb0") == 0) {
+        hw = 1;
+        logline("fb0 %dx%d %dpp bpx=%d stride=%d xoff=%d yoff=%d",
+                fb.w, fb.h, fb.bpp, fb.bpx, fb.stride, fb.xoff, fb.yoff);
+    }
     else if (fb_open_mem(&fb, 1024, 640) == 0) logline("fb 降级为离屏 1024x640（串口模式）");
     else { logline("无可用显示，仅串口"); return 1; }
 

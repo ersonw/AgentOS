@@ -106,7 +106,10 @@ int install_to_disk(const char *dev, const char *assets)
     }
     unsigned p1sec = (unsigned)((p1sz + SECTOR - 1) / SECTOR);
     unsigned p2start = (PART_START + p1sec + ALIGN_SECT - 1) / ALIGN_SECT * ALIGN_SECT;
+    /* p2 也要按 1MB 对齐：镜像补齐到 1MB（09 脚本），分区同样对齐，
+     * 这样"镜像长度 > 分区长度"导致 squashfs mount EINVAL 的情况不会发生 */
     unsigned p2sec = (unsigned)((p2sz + SECTOR - 1) / SECTOR);
+    p2sec = (p2sec + ALIGN_SECT - 1) / ALIGN_SECT * ALIGN_SECT;
     long long need = (long long)(p2start + p2sec) * SECTOR;
 
     int fd = open(dev, O_RDWR | O_SYNC);
