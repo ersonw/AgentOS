@@ -20,6 +20,9 @@ KERNEL=${KERNEL:-/home/user/agentos/rootfs/boot/vmlinuz-$KREL_DEF}
 INITRD=${INITRD:-$SRC/build/install/initramfs-root.cpio.gz}
 OUT=${OUT:-$SRC/build/agentos-live.iso}
 WORK=/tmp/ago-iso
+GFXPAYLOAD=${GFXPAYLOAD:-1024x768x24}
+# GRUB 的 gfxpayload 决定内核拿到的 bpp：24=32bpp 常见，16=x16（老 VGA 机器）。
+# 做成可注入，才能真的测 16bpp 下的 UI 覆盖而不是只测 32bpp。
 
 [ -f "$KERNEL" ] || { echo "缺内核 $KERNEL"; exit 1; }
 [ -f "$INITRD" ] || { echo "缺 initramfs $INITRD"; exit 1; }
@@ -63,27 +66,27 @@ terminal_output console serial
 # "vga=0x318 is deprecated"），仍然保证内核拿到 1024x768 真 framebuffer。
 
 menuentry "AgentOS (standard boot)" {
-    set gfxpayload=1024x768x24
+    set gfxpayload=__GFXPAYLOAD__
     linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet
     initrd /boot/agentos/initramfs.cpio.gz
 }
 menuentry "AgentOS (safe: force CPU baseline backend)" {
-    set gfxpayload=1024x768x24
+    set gfxpayload=__GFXPAYLOAD__
     linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet GGML_BACKEND_PATH=/opt/agentos/lib/backends/base
     initrd /boot/agentos/initramfs.cpio.gz
 }
 menuentry "AgentOS (debug: serial shell + verbose engine)" {
-    set gfxpayload=1024x768x24
+    set gfxpayload=__GFXPAYLOAD__
     linux /boot/agentos/vmlinuz console=ttyS0,115200 AGO_SHELL=1 AGO_ENGINE_LOG=console AGO_ENGINE_WAIT=1800000
     initrd /boot/agentos/initramfs.cpio.gz
 }
 menuentry "Install AgentOS to disk (wipes first hard disk)" {
-    set gfxpayload=1024x768x24
+    set gfxpayload=__GFXPAYLOAD__
     linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_INSTALL=auto AGO_INSTALL_SRC=/dev/sr0
     initrd /boot/agentos/initramfs.cpio.gz
 }
 menuentry "AgentOS (demo: auto-type nihao and ask)" {
-    set gfxpayload=1024x768x24
+    set gfxpayload=__GFXPAYLOAD__
     linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_SKIP_PROBE=1 AGO_VKBD=nihao,spc,enter AGO_ENGINE_WAIT=1800000
     initrd /boot/agentos/initramfs.cpio.gz
 }
@@ -93,6 +96,13 @@ EOF
 # 也避免了"5 秒倒计时内键鼠注入"这类无法脚本化的验证）
 DEFAULT=${DEFAULT:-0}
 sed -i "s/^set default=.*/set default=$DEFAULT/" "$WORK/iso/boot/grub/grub.cfg"
+sed -i "s/__GFXPAYLOAD__/$GFXPAYLOAD/g" "$WORK/iso/boot/grub/grub.cfg"
+# 调试/取证时附加内核参数（例如 AGO_FBTEST=1、AGO_CMD=/version），不影响正常菜单
+if [ -n "${GRUB_EXTRA:-}" ]; then
+  sed -i "s|^\( *linux /boot/agentos/vmlinuz.*\)$|\1 $GRUB_EXTRA|" "$WORK/iso/boot/grub/grub.cfg"
+  echo "  GRUB_EXTRA=$GRUB_EXTRA"
+fi
+echo "  gfxpayload=$GFXPAYLOAD"
 echo "  默认菜单项 = $DEFAULT"
 
 echo "[2/4] grub-mkrescue（BIOS eltorito + x86_64-efi 同时打进去）"

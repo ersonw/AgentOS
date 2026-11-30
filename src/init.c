@@ -1564,6 +1564,18 @@ int main(int argc, char **argv)
     /* 帧缓冲 */
     fb_t fb; int hw = 0;
     if (fb_open_dev(&fb, "/dev/fb0") == 0) {
+    /* AGO_FBTEST=1：四象限纯色。用来把"帧缓冲写入错"和"UI 绘制错"彻底分开——
+     * 16bpp 屏上如果四色块也错位/变色，问题在 fb 访问而不是 ui.c。 */
+    if (getenv("AGO_FBTEST")) {
+        fb_fill(&fb, 0, 0, fb.w / 2, fb.h / 2, 0x00FF0000);
+        fb_fill(&fb, fb.w / 2, 0, fb.w - fb.w / 2, fb.h / 2, 0x0000FF00);
+        fb_fill(&fb, 0, fb.h / 2, fb.w / 2, fb.h - fb.h / 2, 0x000000FF);
+        fb_fill(&fb, fb.w / 2, fb.h / 2, fb.w - fb.w / 2, fb.h - fb.h / 2, 0x00FFFFFF);
+        logline("fbtest: %dx%d %dbpp bpx=%d stride=%d 四象限已绘", fb.w, fb.h, fb.bpp, fb.bpx, fb.stride);
+        if (getenv("AGO_FBTEST_STUCK")) { logline("fbtest: 停留 30s 供截屏"); sleep(30); }
+    }
+
+
         hw = 1;
         logline("fb0 %dx%d %dpp bpx=%d stride=%d xoff=%d yoff=%d",
                 fb.w, fb.h, fb.bpp, fb.bpx, fb.stride, fb.xoff, fb.yoff);
@@ -1647,15 +1659,32 @@ int main(int argc, char **argv)
      * 于是这类机器一律"离屏"，屏幕永远是黑的 —— 本轮实测 bochs-drm 已初始化
      * （"Initialized bochs-drm 1.0.0 ... on minor 0"）却仍写着"降级为离屏"。
      * 这里补一次：拿到真 fb 就切过去，离屏那块的 calloc 释放掉。 */
-    if (!hw) {
+    {
         /* fb_open_dev 会先 memset(fb)，所以必须开在临时结构里；失败就不能覆盖掉
          * 现有的离屏缓冲（否则后面每画一像素都写空指针） */
         fb_t hwfb;
         if (fb_open_dev(&hwfb, "/dev/fb0") == 0) {
-            fb_close(&fb);                     /* 释放离屏 calloc */
-            fb = hwfb; hw = 1;
-            logline("fb0(后加载) %dx%d %dpp bpx=%d stride=%d", fb.w, fb.h, fb.bpp, fb.bpx, fb.stride);
-        } else logline("fb0 仍不存在（无显示驱动，保持离屏）");
+            if (!hw) {
+                fb_close(&fb);                 /* 释放离屏 calloc */
+                fb = hwfb; hw = 1;
+                logline("fb0(后加载) %dx%d %dpp bpx=%d stride=%d", fb.w, fb.h, fb.bpp, fb.bpx, fb.stride);
+            } else if (hwfb.bpp != fb.bpp || hwfb.w != fb.w || hwfb.h != fb.h || hwfb.stride != fb.stride) {
+                /* 关键：GRUB 先把屏幕设成 1024x768x16，随后 bochs-drm 模块又把模式改回 32bpp。
+                 * 首次 fb_open 拿的是"模块加载前"的旧信息（16pp/2048），继续按旧 bpp 画，
+                 * 每个像素只写 2 字节、行跨度也少一半 —— 实测屏幕会变成两半错位的紫色鬼影。
+                 * 所以模块加载后不管开没开成功，都要重新读一次模式；变了就重开重画。 */
+                logline("fb0 模式被驱动改变：%dx%d %dbpp stride=%d → %dx%d %dbpp stride=%d，重开",
+                        fb.w, fb.h, fb.bpp, fb.stride, hwfb.w, hwfb.h, hwfb.bpp, hwfb.stride);
+                fb_close(&hwfb);
+                fb_close(&fb);
+                if (fb_open_dev(&fb, "/dev/fb0") == 0) {
+                    logline("fb0 重开成功 %dx%d %dbpp bpx=%d stride=%d", fb.w, fb.h, fb.bpp, fb.bpx, fb.stride);
+                    if (have_font) { ui_render(&fb, &tx, &ui); }
+                } else logline("fb0 重开失败，保持旧映射（画面可能错位）");
+            } else {
+                fb_close(&hwfb);               /* 模式没变，临时句柄关掉即可 */
+            }
+        } else if (!hw) logline("fb0 仍不存在（无显示驱动，保持离屏）");
     }
 
     /* 网卡起来了吗：装机后要能 /pull 模型 / 下载更新，没网等于半残。

@@ -87,6 +87,15 @@ sudo cp -L "$KMOD/$KREL/modules.dep" "$TINY/lib/modules/$KREL/" 2>/dev/null || t
 # init 与 05c 曾各有一份模块清单，加模块只改一边就会漏加载（本轮 virtio-gpu 就是这么漏的）。
 # 把清单本身装进 initrd，init 优先读它，脚本与内核侧从此只有一份事实来源。
 sudo cp -L "$SRC/scripts/kmod-want.txt" "$TINY/kmod-want.txt" 2>/dev/null || true
+
+# 字体与拼音表必须跟着 initramfs 走：从 ISO/U 盘直接开机时，机器上根本没有 p2，
+# switch_root 找不到 squashfs 就留在 initramfs，若字体只在 p2 里，UI 全黑（本轮实测）。
+# 四个文件合计 ~392 KB，压缩后几十 KB，代价可以忽略。
+sudo mkdir -p "$TINY/opt/agentos/share"
+for f in latin8x16.fnt cjk16.fnt pinyin.tsv charfreq.tsv; do
+    [ -f "$SRC/font/$f" ] && sudo cp -L "$SRC/font/$f" "$TINY/opt/agentos/share/$f"
+done
+echo "  字体 $(sudo ls "$TINY/opt/agentos/share" | wc -l) 个已入 initramfs"
 echo "  模块 $(sudo find "$TINY/lib/modules" -name '*.ko' | wc -l) 个"
 
 echo "[4/4] 打包"
