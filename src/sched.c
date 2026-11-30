@@ -90,6 +90,8 @@ static int add(const char *kind, long secs, const char *prompt)
 int sched_add_once(long secs, const char *prompt) { return add("once", secs, prompt); }
 int sched_add_every(long secs, const char *prompt) { return add("every", secs, prompt); }
 
+int sched_count(void) { return g_n; }
+
 long sched_next_in(time_t now)
 {
     long best = -1;

@@ -2021,6 +2021,8 @@ kbd_mode:
             }
             if (!code) {
                 if ((tick % 330) == 0 && sched_next_in(time(NULL)) >= 0) {
+                    if (getenv("AGO_SCHED_DEBUG"))
+                        logline("sched: 检查到期 now=%ld next_in=%ld n=%d", (long)time(NULL), sched_next_in(time(NULL)), sched_count());
                     if (nmouse > 0) cursor_hide();
                     sched_tick(&ui, &fb, &tx, have_font);
                     if (nmouse > 0) cursor_show();
