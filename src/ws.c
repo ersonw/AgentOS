@@ -171,7 +171,7 @@ int ws_recv_text(int fd, char *out, size_t cap, int ms)
         int pr = poll(&p, 1, 100); spent += 100;
         if (pr <= 0) continue;
         unsigned char h[2];
-        if (read(fd, h, 2) != 2) return -1;
+        { size_t rd = 0; while (rd < 2) { ssize_t r = read(fd, h + rd, 2 - rd); if (r <= 0) return -1; rd += (size_t)r; } }
         int op = h[0] & 0x0f;
         unsigned long long len = h[1] & 0x7f;
         if (len == 126) { unsigned char b2[2]; if (read(fd, b2, 2) != 2) return -1; len = ((unsigned)b2[0] << 8) | b2[1]; }
@@ -190,6 +190,61 @@ int ws_recv_text(int fd, char *out, size_t cap, int ms)
         if (op == 0x9) { ws_write_frame(fd, 0xA, buf, len); free(buf); continue; }  /* ping → pong */
         if (op == 0x1) { snprintf(out, cap < len + 1 ? cap : len + 1, "%s", buf); free(buf); return (int)len; }
         free(buf);
+    }
+    return -1;
+}
+
+/* 流式收帧：payload 分块交给回调，内存占用与帧大小无关。
+ * 分片帧（FIN=0 的续帧）这里按"整帧"处理——CDP 的回包都是单帧；
+ * 真遇到续帧，会把它当成独立帧继续回调，长度计数照样累加，不影响"读干净字节"的目标。 */
+long ws_recv_stream(int fd, ws_chunk_cb cb, void *ud, int ms)
+{
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    long spent = 0, total = 0;
+    unsigned char buf[65536];
+    while (spent < ms) {
+        int pr = poll(&p, 1, 100); spent += 100;
+        if (pr <= 0) continue;
+        unsigned char h[2];
+        if (read(fd, h, 2) != 2) return -1;
+        int fin = h[0] & 0x80, op = h[0] & 0x0f;
+        unsigned long long len = h[1] & 0x7f;
+        if (len == 126) { unsigned char b2[2]; size_t rd=0; while(rd<2){ssize_t r=read(fd,b2+rd,2-rd); if(r<=0) return -1; rd+=(size_t)r;} len = ((unsigned)b2[0] << 8) | b2[1]; }
+        else if (len == 127) { unsigned char b8[8]; size_t rd=0; while(rd<8){ssize_t r=read(fd,b8+rd,8-rd); if(r<=0) return -1; rd+=(size_t)r;} len = 0; for (int i = 0; i < 8; i++) len = (len << 8) | b8[i]; }
+        if (h[1] & 0x80) { /* 服务端不该带掩码，真遇到就按 RFC 读 4 字节 key */ unsigned char k[4]; size_t rd=0; while(rd<4){ssize_t r=read(fd,k+rd,4-rd); if(r<=0) return -1; rd+=(size_t)r;} }
+        logline("ws: 流式帧 op=%d fin=%d len=%llu", op, fin, len);
+        if (op == 0x8) return -2;                      /* close */
+        if (op != 0x1 && op != 0x0 && op != 0x9) {     /* 只处理 text/续帧/ping */
+            unsigned long long got = 0;
+            while (got < len) {
+                size_t n = (size_t)((len - got) > sizeof(buf) ? sizeof(buf) : (len - got));
+                size_t rd = 0;
+                while (rd < n) {
+                    ssize_t r = read(fd, buf + rd, n - rd);
+                    if (r <= 0) return -1;
+                    rd += (size_t)r;
+                }
+                got += n;
+            }
+            continue;
+        }
+        unsigned long long got = 0;
+        int stopped = 0;
+        while (got < len) {
+            size_t n = (size_t)((len - got) > sizeof(buf) ? sizeof(buf) : (len - got));
+            size_t rd = 0;                       /* read 可能短读，必须循环到凑满 n */
+            while (rd < n) {
+                ssize_t r = read(fd, buf + rd, n - rd);
+                if (r <= 0) return -1;
+                rd += (size_t)r;
+            }
+            got += n;
+            if (op == 0x9) { ws_write_frame(fd, 0xA, buf, n); continue; }
+            total += (long)n;
+            int first = (got - n) == 0;
+            if (cb && cb(ud, (const char *)buf, n, first) != 0) stopped = 1;
+        }
+        if (op == 0x1 && fin) return total;   /* 一条完整的 text 帧收完 */
     }
     return -1;
 }

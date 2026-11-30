@@ -8,7 +8,7 @@
 #define UI_MAXHIST 512
 
 typedef struct {
-    char text[UI_MAXLINE][256];
+    char text[UI_MAXLINE][1024];   /* 256 太小：/cdp do 的逐动作报告一超就被腰斩（实测截在 "截图 64"） */
     uint32_t color[UI_MAXLINE];
     int n;
     int scroll;          /* 行偏移 */

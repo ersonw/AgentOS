@@ -234,18 +234,25 @@ static int cdp_send_wait(int fd, const char *msg, int id, char *out, size_t cap)
     return -1;
 }
 
-/* 大回包通道：截图的 base64 动辄几百 KB 到几 MB，64KB 的栈缓冲装不下。
- * ws_recv_text 收到超 cap 的帧会直接丢弃，所以这里按需分配一个够大的堆缓冲，
- * 只有 shot 这种"回包是图片"的动作才走这条路，普通 eval/insertText 仍用小的。 */
-#define CDP_BIG (10u * 1024 * 1024)
-static char *big_buf;
-static char *cdp_big(void)
+/* 等一条 CDP 事件（不带 id 的帧）。用于 nav 之后精确知道"文档 load 完了"，
+ * 比轮询 readyState 更省消息、也不用猜间隔。事件帧都很小，用 4KB 缓冲足够。 */
+static int cdp_wait_event(int fd, const char *method, int ms, int *frames, char *err, size_t errcap)
 {
-    if (!big_buf) {
-        big_buf = malloc(CDP_BIG);
-        if (big_buf) big_buf[0] = 0;
+    char line[4096];
+    long spent = 0;
+    *frames = 0;
+    char pat[96];
+    snprintf(pat, sizeof(pat), "\"method\":\"%s\"", method);
+    while (spent < ms) {
+        int r = ws_recv_text(fd, line, sizeof(line), 200);
+        spent += 200;
+        if (r == -2) { snprintf(err, errcap, "浏览器关了连接"); return -1; }
+        if (r <= 0) continue;
+        (*frames)++;
+        if (strstr(line, pat)) return 0;
     }
-    return big_buf;
+    snprintf(err, errcap, "%d ms 内没等到 %s", ms, method);
+    return -1;
 }
 
 static int cdp_ws_seq(const char *const *msgs, int n, char *out, size_t cap)
@@ -347,23 +354,7 @@ static int b64v(char c)
     return -1;
 }
 
-static long b64dec(const char *in, unsigned char *out, size_t cap)
-{
-    size_t o = 0;
-    int acc = 0, bits = 0;
-    for (const char *p = in; *p && o < cap; p++) {
-        if (*p == '=' ) break;
-        int v = b64v(*p);
-        if (v < 0) continue;              /* 跳过换行/空白 */
-        acc = (acc << 6) | v; bits += 6;
-        if (bits >= 8) { bits -= 8; out[o++] = (unsigned char)((acc >> bits) & 0xff); }
-    }
-    return (long)o;
-}
-
-/* 截图共用的落盘位置与 IHDR 解析：cdp_shot 与 /cdp do 里的 shot 动作共用 */
-#define SHOT_CAP (16u * 1024 * 1024)
-static unsigned char shot_buf[SHOT_CAP];
+/* 截图落盘位置与 IHDR 解析（流式版共用） */
 static const char *cdp_shot_path(void)
 {
     static char p[300];
@@ -374,38 +365,134 @@ static const char *cdp_shot_path(void)
 static void png_size(const unsigned char *b, long n, int *w, int *h)
 {
     *w = *h = 0;
-    if (n > 24 && b[0] == 0x89 && b[1] == 'P') {
+    if (n >= 24 && b[0] == 0x89 && b[1] == 'P') {
         *w = (int)((unsigned)b[16] << 24 | (unsigned)b[17] << 16 | (unsigned)b[18] << 8 | b[19]);
         *h = (int)((unsigned)b[20] << 24 | (unsigned)b[21] << 16 | (unsigned)b[22] << 8 | b[23]);
     }
 }
 
-/* /cdp shot：Page.captureScreenshot → 把 base64 解成 PNG 落盘，并读 IHDR 报尺寸。
- * 落盘位置：/var/agent 可写就写那儿（数据分区），否则 /tmp。 */
+/* ---- 截图：流式落盘，内存不随图大小涨 ----
+ * 早先的版本整条 base64 进内存再解码，于是被 64KB（后来 10MB）的缓冲卡死；4K 噪声图
+ * 的 base64 就有二十几 MB。现在用 ws_recv_stream 分块喂进来，边扫 "data":" 边解码写文件，
+ * 只保留前 24 字节（PNG 的 IHDR）用于报尺寸。 */
+struct shot_st {
+    FILE *f;
+    int phase;            /* 0=找 "data":"  1=base64 中  2=结束  3=出错 */
+    int frame_state;      /* 0=还没确定这帧是不是我们的回包 1=是 2=不是（整帧跳过） */
+    char pre[160]; int pn;  /* 帧首若干字符，用来分辨 "id"（回包）与 "method"（事件） */
+    char win[16]; int wn;   /* 滑动窗口：跨块匹配 "data":" 用 */
+    char head[600]; size_t hn;   /* 出错时能报一句人话 */
+    unsigned acc; int bits; long bytes; int pad; int ih_n; unsigned char ihdr[24];
+};
+
+/* 把一段字符喂进"找 data 并解码"的状态机 */
+static void shot_feed(struct shot_st *s, const char *d, size_t n)
+{
+    for (size_t i = 0; i < n && s->phase == 1; i++) {
+        char c = d[i];
+        if (c == '"') { s->phase = 2; return; }
+        int v = b64v(c);
+        if (v < 0) { if (c == '=') s->pad++; continue; }
+        s->acc = (s->acc << 6) | (unsigned)v;
+        s->bits += 6;
+        if (s->bits >= 8) {
+            s->bits -= 8;
+            unsigned char b = (unsigned char)((s->acc >> s->bits) & 0xff);
+            if (fwrite(&b, 1, 1, s->f) != 1) { s->phase = 3; return; }
+            if (s->ih_n < 24) s->ihdr[s->ih_n++] = b;
+            s->bytes++;
+        }
+    }
+}
+
+static int shot_cb(void *ud, const char *d, size_t n, int new_frame)
+{
+    struct shot_st *s = ud;
+    if (new_frame) { s->frame_state = 0; s->pn = 0; s->wn = 0; s->hn = 0; }
+
+    if (s->frame_state == 0) {
+        /* 一条连接上可能先来一堆 Page 事件（frameStoppedLoading…），只认带 "id" 的回包。
+         * 帧首 160 字符足够分辨：事件是 {"method":…}，回包是 {"id":…}。 */
+        for (size_t i = 0; i < n && s->pn < (int)sizeof(s->pre) - 1 && s->frame_state == 0; i++) {
+            s->pre[s->pn++] = d[i];
+            s->pre[s->pn] = 0;
+            if (strstr(s->pre, "\"method\":")) { s->frame_state = 2; break; }
+            if (strstr(s->pre, "\"id\":")) { s->frame_state = 1; s->wn = 0; s->hn = 0; }
+        }
+        if (s->frame_state == 2) return 1;              /* 事件帧，整帧跳过 */
+        if (s->frame_state == 0) return 0;              /* 还没看够前缀，等下一块 */
+        /* 认定是我们的回包：把这一块从头再过一遍找 "data":" */
+    }
+
+    if (s->phase == 1) { shot_feed(s, d, n); return 0; }   /* 已经在 base64 里：接着解 */
+    if (s->phase == 0) {
+        for (size_t i = 0; i < n && s->phase == 0; i++) {
+            char c = d[i];
+            if (s->hn < sizeof(s->head) - 1) s->head[s->hn++] = c;
+            if (s->wn < (int)sizeof(s->win) - 1) s->win[s->wn++] = c;
+            else { memmove(s->win, s->win + 1, sizeof(s->win) - 2); s->win[s->wn - 1] = c; }
+            s->win[s->wn] = 0;
+            static const char want[] = "\"data\":\"";
+            if (s->wn >= (int)strlen(want) && !strcmp(s->win + s->wn - (int)strlen(want), want)) {
+                s->phase = 1;
+                /* 本块里 data 之后的部分直接解码 */
+                if (i + 1 < n) shot_feed(s, d + i + 1, n - i - 1);
+                return 0;
+            }
+        }
+    }
+    return 0;
+}
+
+/* 在已连好的 fd 上发一条截图请求并把结果流式写到 path。返回 0/-1，err 写错误原因。 */
+static int shot_stream_fd(int fd, const char *msg, const char *path, long *bytes, int *w, int *h, char *err, size_t errcap)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) { snprintf(err, errcap, "写 %s 失败", path); return -1; }
+    struct shot_st st;
+    memset(&st, 0, sizeof(st));
+    st.f = f;
+    if (ws_send_text(fd, msg) != 0) { fclose(f); snprintf(err, errcap, "发送失败"); return -1; }
+    /* ws_recv_stream 一次只收完一帧就返回；连接上可能先来若干 Page 事件，
+     * 所以要循环到"我们的回包"解码结束（或超时）为止。 */
+    long n = 0;
+    time_t t0 = time(NULL); int frames = 0;
+    while (st.phase != 2 && st.phase != 3 && (time(NULL) - t0) < 90 && frames < 200) {
+        n = ws_recv_stream(fd, shot_cb, &st, 5000);
+        frames++;
+        if (n == -2) break;
+        if (n < 0) { if (st.phase == 0 && frames < 2) continue; break; }
+    }
+    logline("cdp: 截图收到 %d 帧，phase=%d，解码 %ld 字节", frames, st.phase, st.bytes);
+    fclose(f);
+    if (st.phase != 2) {
+        if (st.phase == 3) snprintf(err, errcap, "写盘中断");
+        else if (n == -2) snprintf(err, errcap, "浏览器关了连接");
+        else if (n < 0) snprintf(err, errcap, "没等到截图回包（%d 帧）", frames);
+        else if (st.frame_state == 2 || st.pn == 0) snprintf(err, errcap, "连接上来的都是事件帧，没有 id 回包");
+        else snprintf(err, errcap, "回包里没有 data（%.110s）", st.head);
+        unlink(path);
+        return -1;
+    }
+    *bytes = st.bytes;
+    png_size(st.ihdr, st.ih_n, w, h);
+    return 0;
+}
+
+/* /cdp shot：单发版（自己开连接，id=1） */
 int cdp_shot(char *out, size_t cap)
 {
-    /* 走大回包通道：800x521 的噪声页面 PNG 就有几百 KB，4K 截图更大，64KB 装不下 */
-    char *js = cdp_big();
-    if (!js) { snprintf(out, cap, "AI> 内存不足（大回包缓冲分配失败）"); return -1; }
-    int rc = cdp_ws_call("{\"id\":1,\"method\":\"Page.captureScreenshot\",\"params\":{\"format\":\"png\"}}", js, CDP_BIG);
-    if (rc != 0) { snprintf(out, cap, "%s", js); return -1; }
-    const char *d = strstr(js, "\"data\"");
-    if (!d) { logline("cdp: 截图回复里没有 data 字段：%.120s", js); snprintf(out, cap, "AI> 回复里没有 data（浏览器可能没开 Page 域）"); return -1; }
-    while (*d && *d != ':') d++;
-    while (*d && *d != '"') d++;
-    if (!*d) { snprintf(out, cap, "AI> data 字段格式不认识"); return -1; }
-    d++;
-    long n = b64dec(d, shot_buf, SHOT_CAP);
-    if (n <= 0) { snprintf(out, cap, "AI> 截图数据解码失败"); return -1; }
+    char err[200] = "";
     const char *path = cdp_shot_path();
-    FILE *f = fopen(path, "wb");
-    if (!f) { snprintf(out, cap, "AI> 写 %s 失败", path); return -1; }
-    fwrite(shot_buf, 1, (size_t)n, f);
-    fclose(f);
-    int w = 0, h = 0;
-    png_size(shot_buf, n, &w, &h);
-    logline("cdp: 截图 %ld 字节 %dx%d → %s", n, w, h, path);
-    snprintf(out, cap, "AI> 截图已存 %s（%ld 字节，%dx%d）", path, n, w, h);
+    long bytes = 0; int w = 0, h = 0;
+    int fd = cdp_open_ws(err, sizeof(err));
+    if (fd < 0) { snprintf(out, cap, "AI> WebSocket 连不上（%s）", err); return -1; }
+    int rc = shot_stream_fd(fd, "{\"id\":1,\"method\":\"Page.captureScreenshot\",\"params\":{\"format\":\"png\"}}",
+                            path, &bytes, &w, &h, err, sizeof(err));
+    ws_close(fd);
+    if (rc != 0) { logline("cdp: 截图失败 %s", err); snprintf(out, cap, "AI> 截图失败：%s", err); return -1; }
+    logline("cdp: 截图 %ld 字节 %dx%d → %s", bytes, w, h, path);
+    snprintf(out, cap, "AI> 截图已存 %s（%ld 字节，%dx%d）", path, bytes, w, h);
     return 0;
 }
 
@@ -416,7 +503,7 @@ int cdp_shot(char *out, size_t cap)
  * 也能把 shot 拿到的截图直接落盘 —— 这些都是"先发后等"的模式做不到的。
  * 注意 AGO_CMD 会把 ',' 和 '|' 换成空格，所以 click:200,120 与 click:200 120 等价。 */
 struct cdp_op {
-    char kind;          /* t=type k=key c=click e=eval n=nav w=wait s=shot u=until */
+    char kind;          /* t=type k=key c=click e=eval n=nav w=wait s=shot u=until z=size l=load */
     int x, y, ms;
     char arg[420];
 };
@@ -461,8 +548,15 @@ int cdp_batch(const char *script, char *out, size_t cap)
         else if (!strncmp(a, "nav:", 4)) { o->kind = 'n'; snprintf(o->arg, sizeof(o->arg), "%s", a + 4); nop++; }
         else if (!strncmp(a, "wait:", 5)) { o->kind = 'w'; o->ms = atoi(a + 5); nop++; }
         else if (!strncmp(a, "until:", 6)) { o->kind = 'u'; snprintf(o->arg, sizeof(o->arg), "%s", a + 6); nop++; }
+        else if (!strncmp(a, "size:", 5)) {
+            if (sscanf(a + 5, " %dx%d", &o->x, &o->y) != 2 || o->x < 64 || o->y < 64 || o->x > 8192 || o->y > 8192) {
+                snprintf(out, cap, "AI> size 参数不合法（应为 宽x高，64~8192）：%.20s", a + 5); return -1;
+            }
+            o->kind = 'z'; nop++;
+        }
+        else if (!strcmp(a, "load")) { o->kind = 'l'; nop++; }
         else if (!strcmp(a, "shot")) { o->kind = 's'; nop++; }
-        else { snprintf(out, cap, "AI> 不认识的动作：%.30s（支持 type:/key:/click:/eval:/nav:/wait:/until:/shot）", a); return -1; }
+        else { snprintf(out, cap, "AI> 不认识的动作：%.30s（支持 type:/key:/click:/eval:/nav:/wait:/until:/load:/size:/shot）", a); return -1; }
     }
     if (!nop) { snprintf(out, cap, "AI> 用法：/cdp do click:100 200;type:hi;nav:http://a/;wait:500;eval:document.title;shot"); return -1; }
 
@@ -472,11 +566,32 @@ int cdp_batch(const char *script, char *out, size_t cap)
 
     int id = 0, sent = 0, rc = 0;
     char last[4096] = "", note[256] = "";
-    char *big = cdp_big();   /* 只给 shot 用，别把它当普通回包缓冲 */
-    char report[2048] = "";   /* 每个动作一行结论：截图/回包是二进制，绝不能原样往界面糊 */
+    char report[4096] = "";   /* 每个动作一行结论：截图/回包是二进制，绝不能原样往界面糊 */
     for (int i = 0; i < nop; i++) {
         struct cdp_op *o = &ops[i];
         char msg[1024];
+        if (o->kind == 'l') {
+            /* 事件驱动等 load：先保证 Page 域开着，再等 Page.loadEventFired */
+            snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Page.enable\"}", id + 1);
+            if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
+            id++; sent++;
+            int frames = 0;
+            char eerr[160] = "";
+            if (cdp_wait_event(fd, "Page.loadEventFired", 4000, &frames, eerr, sizeof(eerr)) != 0) {
+                snprintf(report + strlen(report), sizeof(report) - strlen(report), "  load 等待失败：%s\n", eerr);
+            } else {
+                snprintf(report + strlen(report), sizeof(report) - strlen(report), "  load 事件已到（跳过 %d 帧其他消息）\n", frames - 1);
+            }
+            continue;
+        }
+        if (o->kind == 'z') {
+            /* 改视口：device metrics override，用来触发比真机屏更大的截图 */
+            snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Emulation.setDeviceMetricsOverride\", \"params\": {\"width\": %d, \"height\": %d, \"deviceScaleFactor\": 1, \"mobile\": false}}", id + 1, o->x, o->y);
+            if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
+            id++; sent++;
+            snprintf(report + strlen(report), sizeof(report) - strlen(report), "  视口改为 %dx%d\n", o->x, o->y);
+            continue;
+        }
         if (o->kind == 'u') {
             /* until:<js>：轮询表达式直到为真。nav 只等 readyState=complete，
              * SPA 常常在 complete 之后才渲染，得靠谓词等。150ms/轮，最多 20 轮（约 3s）。 */
@@ -517,11 +632,8 @@ int cdp_batch(const char *script, char *out, size_t cap)
             snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Runtime.evaluate\", \"params\": {\"expression\": \"%s\", \"returnByValue\": true, \"awaitPromise\": true}}", id + 1, esc);
             break;
         }
-        case 'n': {
-            char esc[400]; jesc2(o->arg, esc, sizeof(esc));
-            snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Page.navigate\", \"params\": {\"url\": \"%s\"}}", id + 1, esc);
-            break;
-        }
+        case 'n':
+            goto do_nav;   /* 导航自己发 Page.enable + navigate 并等事件，不走通用发送 */
         case 's':
             snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Page.captureScreenshot\", \"params\": {\"format\": \"png\"}}", id + 1);
             break;
@@ -541,12 +653,19 @@ int cdp_batch(const char *script, char *out, size_t cap)
         }
 
         if (o->kind == 's') {
-            /* 截图回包是图片，走 10MB 大通道 */
-            if (!big) { snprintf(out, cap, "AI> 内存不足"); rc = -1; goto done; }
-            if (cdp_send_wait(fd, msg, id + 1, big, CDP_BIG) != 0) { rc = -1; goto done; }
-        } else {
-            if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
+            /* 截图走流式落盘：不占内存，4K 也不怕 */
+            char serr[200] = "";
+            long sbytes = 0; int sw = 0, sh = 0;
+            if (shot_stream_fd(fd, msg, cdp_shot_path(), &sbytes, &sw, &sh, serr, sizeof(serr)) != 0) {
+                snprintf(out, cap, "AI> 截图失败：%s", serr); rc = -1; goto done;
+            }
+            id++; sent++;
+            snprintf(note, sizeof(note), "截图 %ld 字节 %dx%d → %s", sbytes, sw, sh, cdp_shot_path());
+            snprintf(report + strlen(report), sizeof(report) - strlen(report), "  %s\n", note);
+            logline("cdp: shot note=[%s] report=%zu", note, strlen(report));
+            continue;
         }
+        if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
         id++; sent++;
 
         /* click 的抬起、以及 nav 的加载轮询，都在回复之后补发 */
@@ -561,44 +680,39 @@ int cdp_batch(const char *script, char *out, size_t cap)
             if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
             id++; sent++;
         }
+        do_nav:
         if (o->kind == 'n') {
-            /* Page.navigate 只是"开始导航"，真正要等的是文档加载完；轮询 readyState 最多 4s */
-            int rounds = 0;
-            for (;;) {
-                rounds++;
-                usleep(120000);
-                snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Runtime.evaluate\", \"params\": {\"expression\": \"document.readyState\", \"returnByValue\": true}}", id + 1);
-                if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
-                id++; sent++;
-                char rs[64] = "";
-                json_value_of(last, "value", rs, sizeof(rs));
-                if (!strcmp(rs, "complete") || rounds >= 34) {
-                    snprintf(note, sizeof(note), "nav 完成（readyState=%s，%d 轮）", rs[0] ? rs : "?", rounds);
-                    snprintf(report + strlen(report), sizeof(report) - strlen(report), "  %s\n", note);
-                    break;
+            /* 先开 Page 域，事件才有来源 */
+            snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Page.enable\"}", id + 1);
+            if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
+            id++; sent++;
+            snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Page.navigate\", \"params\": {\"url\": \"%s\"}}", id + 1, o->arg);
+            if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
+            id++; sent++;
+            /* 等 Page.loadEventFired 事件（真实 load 时刻），拿不到再退回 readyState 轮询 */
+            int frames = 0;
+            char eerr[160] = "";
+            if (cdp_wait_event(fd, "Page.loadEventFired", 6000, &frames, eerr, sizeof(eerr)) == 0) {
+                snprintf(report + strlen(report), sizeof(report) - strlen(report),
+                         "  nav 完成（Page.loadEventFired，跳过 %d 帧）\n", frames - 1);
+            } else {
+                int rounds = 0, done = 0;
+                for (; rounds < 34; rounds++) {
+                    if (rounds) usleep(120000);
+                    snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Runtime.evaluate\", \"params\": {\"expression\": \"document.readyState\", \"returnByValue\": true}}", id + 1);
+                    if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
+                    id++; sent++;
+                    char rs[64] = "";
+                    json_value_of(last, "value", rs, sizeof(rs));
+                    if (!strcmp(rs, "complete")) { done = 1; break; }
                 }
+                snprintf(report + strlen(report), sizeof(report) - strlen(report),
+                         "  nav 完成（没等到 load 事件，退回 readyState 轮询，%d 轮）\n", rounds + 1);
+                (void)done;
             }
         }
-        if (o->kind == 's') {
-            /* 截图：解 base64 落盘，再从 IHDR 读尺寸交叉校验 */
-            const char *bp = strstr(big, "\"data\"");
-            if (!bp) { snprintf(out, cap, "AI> 截图回包里没有 data"); rc = -1; goto done; }
-            bp = strstr(bp, "\"");
-            while (bp && *bp && *bp != ':') bp++;
-            while (bp && (*bp == ':' || *bp == ' ')) bp++;
-            if (!bp || *bp != '"') { snprintf(out, cap, "AI> 截图 data 格式不认识"); rc = -1; goto done; }
-            bp++;
-            size_t nb = b64dec(bp, shot_buf, SHOT_CAP);
-            const char *path = cdp_shot_path();
-            if (!nb || !path) { snprintf(out, cap, "AI> 截图解码/落盘失败"); rc = -1; goto done; }
-            FILE *f = fopen(path, "wb");
-            if (!f) { snprintf(out, cap, "AI> 写不进 %s", path); rc = -1; goto done; }
-            fwrite(shot_buf, 1, nb, f); fclose(f);
-            int w = 0, h = 0; png_size(shot_buf, nb, &w, &h);
-            snprintf(note, sizeof(note), "截图 %zu 字节 %dx%d → %s", nb, w, h, path);
-            snprintf(report + strlen(report), sizeof(report) - strlen(report), "  %s\n", note);
-        }
     }
+    logline("cdp: 批量报告 %zu 字节 / out 上限 %zu", strlen(report), cap);
     if (report[0])
         snprintf(out, cap, "AI> 批量完成：%d 个动作 / %d 条消息（同一连接）\n%s", nop, sent, report);
     else if (strlen(last) <= 480)
