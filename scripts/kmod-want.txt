@@ -30,10 +30,10 @@ fs/fat/vfat
 fs/nls/nls_utf8
 fs/nls/nls_cp437
 fs/squashfs/squashfs
-lib/libcrc32c
 crypto/crc32c_generic
 crypto/crc32_generic
 arch/x86/crypto/crc32c-intel
+lib/libcrc32c
 fs/mbcache
 fs/jbd2/jbd2
 fs/ext4/ext4
@@ -51,3 +51,14 @@ drivers/gpu/drm/tiny/bochs
 drivers/gpu/drm/drm_ttm_helper
 drivers/gpu/drm/drm_shmem_helper
 drivers/gpu/drm/virtio/virtio-gpu
+drivers/i2c/algos/i2c-algo-bit
+drivers/gpu/drm/drm
+drivers/gpu/drm/drm_kms_helper
+drivers/gpu/drm/ttm/ttm
+drivers/media/rc/rc-core
+drivers/media/cec/core/cec
+drivers/gpu/drm/display/drm_display_helper
+drivers/platform/x86/wmi
+drivers/acpi/video
+drivers/gpu/drm/drm_buddy
+drivers/gpu/drm/i915/i915
