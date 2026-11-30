@@ -1113,7 +1113,10 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
             const char *a = q + 4;
             while (*a == ' ') a++;
             static char buf[8192];
-            if (!strncmp(a, "eval", 4)) {
+            if (!strncmp(a, "shot", 4)) {
+                int rc = cdp_shot(buf, sizeof(buf));
+                ui_hist_add(s, buf, rc == 0 ? C_TEXT : C_WARN);
+            } else if (!strncmp(a, "eval", 4)) {
                 const char *e2 = a + 4;
                 while (*e2 == ' ') e2++;
                 int rc = e2[0] ? cdp_eval(e2, buf, sizeof(buf)) : -1;

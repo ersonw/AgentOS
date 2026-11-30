@@ -10,6 +10,7 @@ guest 侧：AGO_CDP_HOST=10.0.2.2 AGO_CDP_PORT=8100，然后 `/cdp eval 1+1`
 import base64, hashlib, json, socket, struct, threading
 
 import sys
+SHOT_B64 = open("/tmp/shotb64.txt").read().strip() if __import__("os").path.exists("/tmp/shotb64.txt") else ""
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8100
 HOST_ADDR = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1"
 PAGE = "ws://%s:%d/devtools/page/mock" % (HOST_ADDR, PORT)
@@ -75,7 +76,10 @@ def handle(c):
                 except Exception:
                     continue
                 open("/tmp/mock_cdp_ws.txt","a").write("recv %s\n" % json.dumps(msg, ensure_ascii=False))
-                if msg.get("method") == "Runtime.evaluate":
+                if msg.get("method") == "Page.captureScreenshot":
+                    r = {"id": msg.get("id"), "result": {"data": SHOT_B64}}
+                    send_frame(c, json.dumps(r))
+                elif msg.get("method") == "Runtime.evaluate":
                     r = {"id": msg.get("id"), "result": {"result": {"type": "string", "value": "2", "description": "2"}}}
                     send_frame(c, json.dumps(r))
         else:

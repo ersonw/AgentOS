@@ -8,6 +8,7 @@ int  cdp_targets(char *out, size_t cap);    /* GET /json/list */
 int  cdp_open(const char *url, char *out, size_t cap);   /* PUT /json/new?url= */
 int  cdp_close(const char *id);             /* GET /json/close/<id> */
 int  cdp_set_host(const char *h);           /* AGO_CDP_HOST：默认 127.0.0.1 */
-int  cdp_eval(const char *expr, char *out, size_t cap);  /* WS: Runtime.evaluate（走第一个标签页） */
+int  cdp_eval(const char *expr, char *out, size_t cap);
+int  cdp_shot(char *out, size_t cap);      /* WS: Page.captureScreenshot → PNG 落盘 */  /* WS: Runtime.evaluate（走第一个标签页） */
 int  cdp_page_ws(char *host, size_t hcap, int *port, char *path, size_t pcap);  /* 取第一个标签页的 webSocketDebuggerUrl */
 #endif

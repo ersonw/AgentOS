@@ -172,7 +172,9 @@ static void jesc2(const char *in, char *out, size_t cap)
     out[o] = 0;
 }
 
-int cdp_eval(const char *expr, char *out, size_t cap)
+/* 通用：连标签页 WS → 发一条 → 等 id=1 的回复。
+ * 截图/输入注入/eval 都走它，区别只在 message 和后续解析。 */
+static int cdp_ws_call(const char *message, char *out, size_t cap)
 {
     char host[64] = "", path[512] = "";
     int port = 0;
@@ -183,25 +185,15 @@ int cdp_eval(const char *expr, char *out, size_t cap)
     char err[200] = "";
     int fd = ws_connect(host, port, path, err, sizeof(err));
     if (fd < 0) { logline("cdp: ws 连不上 %s", err); snprintf(out, cap, "AI> WebSocket 连不上（%s）", err); return -1; }
-    char expr_esc[1200], msg[1600];
-    jesc2(expr, expr_esc, sizeof(expr_esc));
-    snprintf(msg, sizeof(msg),
-             "{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"%s\",\"returnByValue\":true,\"awaitPromise\":true}}",
-             expr_esc);
     int rc = -1;
-    if (ws_send_text(fd, msg) == 0) {
-        char line[8192];
+    if (ws_send_text(fd, message) == 0) {
+        char line[65536];
         long spent = 0;
         while (spent < 30000) {
             int n = ws_recv_text(fd, line, sizeof(line), 2000);
             spent += 2000;
             if (n > 0) {
-                if (json_id_is(line, 1)) {
-                    snprintf(out, cap, "%s", line);
-                    logline("cdp: Runtime.evaluate → %d 字节", n);
-                    rc = 0;
-                    break;
-                }
+                if (json_id_is(line, 1)) { snprintf(out, cap, "%s", line); rc = 0; break; }
                 logline("cdp: 忽略事件帧 %.80s", line);
             } else if (n == -2) { logline("cdp: 对端 close 帧"); break; }
         }
@@ -209,4 +201,75 @@ int cdp_eval(const char *expr, char *out, size_t cap)
     } else snprintf(out, cap, "AI> 发送失败");
     ws_close(fd);
     return rc;
+}
+
+int cdp_eval(const char *expr, char *out, size_t cap)
+{
+    char expr_esc[1200], msg[1600];
+    jesc2(expr, expr_esc, sizeof(expr_esc));
+    snprintf(msg, sizeof(msg),
+             "{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"%s\",\"returnByValue\":true,\"awaitPromise\":true}}",
+             expr_esc);
+    int rc = cdp_ws_call(msg, out, cap);
+    if (rc == 0) logline("cdp: Runtime.evaluate → %d 字节", (int)strlen(out));
+    return rc;
+}
+
+/* ---------------- 截图 ---------------- */
+/* base64 解码（只处理 CDP 返回的连续 base64，不认空白外的花样） */
+static int b64v(char c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static long b64dec(const char *in, unsigned char *out, size_t cap)
+{
+    size_t o = 0;
+    int acc = 0, bits = 0;
+    for (const char *p = in; *p && o < cap; p++) {
+        if (*p == '=' ) break;
+        int v = b64v(*p);
+        if (v < 0) continue;              /* 跳过换行/空白 */
+        acc = (acc << 6) | v; bits += 6;
+        if (bits >= 8) { bits -= 8; out[o++] = (unsigned char)((acc >> bits) & 0xff); }
+    }
+    return (long)o;
+}
+
+/* /cdp shot：Page.captureScreenshot → 把 base64 解成 PNG 落盘，并读 IHDR 报尺寸。
+ * 落盘位置：/var/agent 可写就写那儿（数据分区），否则 /tmp。 */
+int cdp_shot(char *out, size_t cap)
+{
+    char js[65536];
+    int rc = cdp_ws_call("{\"id\":1,\"method\":\"Page.captureScreenshot\",\"params\":{\"format\":\"png\"}}", js, sizeof(js));
+    if (rc != 0) { snprintf(out, cap, "%s", js); return -1; }
+    const char *d = strstr(js, "\"data\"");
+    if (!d) { logline("cdp: 截图回复里没有 data 字段：%.120s", js); snprintf(out, cap, "AI> 回复里没有 data（浏览器可能没开 Page 域）"); return -1; }
+    while (*d && *d != ':') d++;
+    while (*d && *d != '"') d++;
+    if (!*d) { snprintf(out, cap, "AI> data 字段格式不认识"); return -1; }
+    d++;
+    static unsigned char png[16 * 1024 * 1024];
+    long n = b64dec(d, png, sizeof(png));
+    if (n <= 0) { snprintf(out, cap, "AI> 截图数据解码失败"); return -1; }
+    const char *dir = access("/var/agent", W_OK) == 0 ? "/var/agent" : "/tmp";
+    char path[300];
+    snprintf(path, sizeof(path), "%s/cdp-shot.png", dir);
+    FILE *f = fopen(path, "wb");
+    if (!f) { snprintf(out, cap, "AI> 写 %s 失败", path); return -1; }
+    fwrite(png, 1, (size_t)n, f);
+    fclose(f);
+    int w = 0, h = 0;
+    if (n > 24 && png[0] == 0x89 && png[1] == 'P') {
+        w = (int)((unsigned)png[16] << 24 | (unsigned)png[17] << 16 | (unsigned)png[18] << 8 | png[19]);
+        h = (int)((unsigned)png[20] << 24 | (unsigned)png[21] << 16 | (unsigned)png[22] << 8 | png[23]);
+    }
+    logline("cdp: 截图 %ld 字节 %dx%d → %s", n, w, h, path);
+    snprintf(out, cap, "AI> 截图已存 %s（%ld 字节，%dx%d）", path, n, w, h);
+    return 0;
 }
