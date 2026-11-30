@@ -32,8 +32,8 @@ static int req(const char *method, const char *path, char *body, size_t cap)
     if (inet_pton(AF_INET, g_host, &a.sin_addr) != 1) a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) { close(fd); return -1; }
     char rq[800];
-    snprintf(rq, sizeof(rq), "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-             method, path, g_host);
+    snprintf(rq, sizeof(rq), "%s %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+             method, path, g_host, g_port);
     if (write(fd, rq, strlen(rq)) != (ssize_t)strlen(rq)) { close(fd); return -1; }
     /* 读全部响应，跳过头 */
     char raw[16384]; int used = 0;
@@ -136,6 +136,13 @@ int cdp_page_ws(char *host, size_t hcap, int *port, char *path, size_t pcap)
         logline("cdp: 解析 ws url 失败：%s", url);
         return -1;
     }
+    /* 远程浏览器（AGO_CDP_HOST）场景：/json/list 里的 webSocketDebuggerUrl 写的是浏览器
+     * 自己的 127.0.0.1，从 guest 连过去只会打到 guest 自己。所以用 g_host 覆盖 WS 主机，
+     * 端口沿用 URL 里的（远程浏览器与 HTTP 端点同端口）。 */
+    if (g_host[0] && strcmp(g_host, "127.0.0.1")) snprintf(host, hcap, "%s", g_host);
+    /* Host 头不带端口时，CEF 生成的 webSocketDebuggerUrl 也就不带端口（实测拿到 ws://10.0.2.2/devtools/...，
+       解析出 80）。远程/中继场景下 HTTP 与 WS 同端口，这里统一以实际用的 g_port 兜底。 */
+    if (g_port > 0 && g_port != 9222) *port = g_port;
     logline("cdp: 标签页 ws=%s:%d%s", host, *port, path);
     return 0;
 }
