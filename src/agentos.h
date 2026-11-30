@@ -6,6 +6,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* ---------- 日志 ---------- */
+uint64_t ETICK(void);                       /* 墙钟毫秒，启动时刻为 0 */
+void     logline(const char *fmt, ...);     /* [agent-init NNN ms] ...\n，带 fflush */
+
 /* ---------- 颜色 ---------- */
 #define C_BG        0x00101418u   /* 背景 */
 #define C_PANEL     0x001A2026u   /* 面板 */

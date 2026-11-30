@@ -42,6 +42,7 @@ import sys
 want = """drivers/input/evdev
 drivers/input/misc/uinput
 drivers/hid/hid
+drivers/hid/hid-generic
 drivers/hid/usbhid/usbhid
 drivers/usb/host/xhci-hcd
 drivers/usb/host/xhci-pci

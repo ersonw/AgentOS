@@ -5,12 +5,14 @@
  * 再把 struct input_event 里的键码排队成字符。
  */
 #include "input.h"
+#include "agentos.h"
 
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <string.h>
 #include <glob.h>
+#include <errno.h>
 #include <sys/ioctl.h>
 #include <linux/input.h>
 
@@ -21,38 +23,98 @@ static int has_key(int fd, int code)
     return (bits[code / 8] >> (code % 8)) & 1;
 }
 
-int input_open_kbd(kbd_t *kb, const char *force_path)
+static int is_keyboard(int fd)
+{
+    /* 真键盘至少要有字母、回车、空格；鼠标/电源键/触摸屏都过不了这一关 */
+    return has_key(fd, KEY_A) && has_key(fd, KEY_ENTER) && has_key(fd, KEY_SPACE);
+}
+
+static int path_busy(kbd_t *arr, int count, const char *path)
+{
+    for (int i = 0; i < count; i++) if (!strcmp(arr[i].path, path)) return 1;
+    return 0;
+}
+
+/* 打开一个 event 结点；成功返回 0 并把 fd/name/path 写进 kb */
+static int kbd_try_open(kbd_t *kb, const char *path, int quiet)
 {
     memset(kb, 0, sizeof(*kb));
     kb->fd = -1;
-
-    const char *paths[64];
-    glob_t g;
-    int n = 0;
-    if (force_path) {
-        paths[n++] = force_path;
-    } else if (glob("/dev/input/event*", 0, NULL, &g) == 0) {
-        for (size_t i = 0; i < g.gl_pathc && n < 60; i++) paths[n++] = g.gl_pathv[i];
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) { if (!quiet) logline("input: %s 打不开 errno=%d", path, errno); return -1; }
+    char name[80] = "?";
+    ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
+    if (!is_keyboard(fd)) {
+        if (!quiet) logline("input: %s [%s] 不是键盘（缺 A/ENTER/SPACE），跳过", path, name);
+        close(fd);
+        return -1;
     }
+    kb->fd = fd;
+    snprintf(kb->name, sizeof(kb->name), "%s", name);
+    snprintf(kb->path, sizeof(kb->path), "%s", path);
+    return 0;
+}
 
-    for (int i = 0; i < n; i++) {
-        int fd = open(paths[i], O_RDONLY | O_NONBLOCK);
-        if (fd < 0) continue;
-        if (!has_key(fd, KEY_A) || !has_key(fd, KEY_ENTER) || !has_key(fd, KEY_SPACE)) {
-            close(fd);          /* 鼠标、电源键之类，跳过 */
-            continue;
+int input_bind_keyboards(kbd_t *arr, int max, const char *force_path)
+{
+    for (int i = 0; i < max; i++) { memset(&arr[i], 0, sizeof(arr[i])); arr[i].fd = -1; }
+
+    if (force_path) {
+        if (kbd_try_open(&arr[0], force_path, 0) == 0) {
+            logline("kbd[0] ok [%s] %s", arr[0].name, arr[0].path);
+            return 1;
         }
-        char name[80] = "keyboard";
-        ioctl(fd, EVIOCGNAME(sizeof(name)), name);
-        kb->fd = fd;
-        snprintf(kb->name, sizeof(kb->name), "%s", name);
-        kb->path[0] = 0;
-        snprintf(kb->path, sizeof(kb->path), "%s", paths[i]);
-        if (!force_path) globfree(&g);
         return 0;
     }
-    if (!force_path) globfree(&g);
-    return -1;
+
+    glob_t g;
+    int count = 0;
+    if (glob("/dev/input/event*", 0, NULL, &g) != 0) return 0;
+    /* glob 是按字典序的：event10 会排在 event2 前面，但我们要的是"能用的都打开"，
+     * 顺序只影响日志可读性，不影响功能 */
+    for (size_t i = 0; i < g.gl_pathc && count < max; i++) {
+        if (kbd_try_open(&arr[count], g.gl_pathv[i], 0) == 0) {
+            logline("kbd[%d] ok [%s] %s", count, arr[count].name, arr[count].path);
+            count++;
+        }
+    }
+    globfree(&g);
+    return count;
+}
+
+int input_rescan_keyboards(kbd_t *arr, int *count, int max)
+{
+    if (*count >= max) return 0;
+    glob_t g;
+    int added = 0;
+    if (glob("/dev/input/event*", 0, NULL, &g) != 0) return 0;
+    for (size_t i = 0; i < g.gl_pathc && *count < max; i++) {
+        const char *p = g.gl_pathv[i];
+        if (path_busy(arr, *count, p)) continue;      /* 已打开（含鼠标等已跳过的，不算） */
+        /* 只处理"新出现"的结点：已跳过的鼠标结点不存在 busy 记录，会每轮重试一次，
+         * 代价是一次 open+ioctl，2s 一次，可以接受 */
+        if (kbd_try_open(&arr[*count], p, 1) == 0) {
+            logline("kbd[%d] 热插拔接入 [%s] %s", *count, arr[*count].name, arr[*count].path);
+            (*count)++; added++;
+        }
+    }
+    globfree(&g);
+    return added;
+}
+
+void input_log_devices(void)
+{
+    glob_t g;
+    if (glob("/dev/input/event*", 0, NULL, &g) != 0) { logline("input: 没有任何 event 结点"); return; }
+    for (size_t i = 0; i < g.gl_pathc; i++) {
+        int fd = open(g.gl_pathv[i], O_RDONLY | O_NONBLOCK);
+        if (fd < 0) { logline("input: %s open 失败 errno=%d", g.gl_pathv[i], errno); continue; }
+        char name[80] = "?";
+        ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
+        logline("input: %s [%s] %s", g.gl_pathv[i], name, is_keyboard(fd) ? "keyboard" : "not-keyboard");
+        close(fd);
+    }
+    globfree(&g);
 }
 
 /* 读一个按键（只取按下事件）；返回 0 = 本次没有，>0 = KEY_* 码

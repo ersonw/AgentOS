@@ -37,26 +37,6 @@
 #include "input.h"
 
 #define SHARE "/opt/agentos/share"
-/* 墙钟毫秒：clock() 只算 CPU 时间，等引擎时几乎不动，measured 会谎报 1ms */
-static uint64_t ETICK(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t now = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-    static uint64_t base;              /* 用启动时刻做 0 点，日志更像人话 */
-    if (!base) base = now;
-    return now - base;
-}
-
-static void logline(const char *fmt, ...)
-{
-    va_list ap; va_start(ap, fmt);
-    printf("[agent-init %6llu ms] ", (unsigned long long)ETICK());
-    vprintf(fmt, ap);
-    printf("\n");
-    fflush(stdout);
-    va_end(ap);
-}
 
 /* 内核命令行也能带参数：AGO_FRAME=1 AGO_KEYS="nihao SP ENTER"
  * 这样服务器/虚拟机/无键盘机器都能被脚本化验证，不必依赖物理键盘。 */
@@ -537,7 +517,9 @@ static void load_kernel_modules(void)
 {
     static const char *want[] = {
         "drivers/input/evdev.ko", "drivers/input/misc/uinput.ko",
-        "drivers/hid/hid.ko", "drivers/hid/usbhid/usbhid.ko",
+        /* 6.1 里 hid.ko 只是核心，真正把 USB HID 键鼠绑成 input 设备的是 hid-generic.ko：
+         * 少了它，usb-kbd 插着也看不到 /dev/input/event*（本轮实测就是这个） */
+        "drivers/hid/hid.ko", "drivers/hid/hid-generic.ko", "drivers/hid/usbhid/usbhid.ko",
         "drivers/usb/host/xhci-hcd.ko", "drivers/usb/host/xhci-pci.ko",
         "drivers/usb/host/ehci-hcd.ko", "drivers/usb/host/ehci-pci.ko",
         /* 存储：装机器要看见 SATA/NVMe 盘与 virtio 盘 */
@@ -1079,11 +1061,19 @@ int main(int argc, char **argv)
         if (vkfd >= 0 && node) { logline("vkbd node=%s", node); setenv("AGO_KBD", node, 1); }
     }
 
-    kbd_t kb;
-    int have_kbd = (input_open_kbd(&kb, getenv("AGO_KBD")) == 0);
-    if (vkfd >= 0 && have_kbd) vkbd_emit(vkfd, vk);   /* 设备已打开，事件进队列 */
-    if (have_kbd) logline("kbd ok [%s] %s", kb.name, kb.path);
-    else          logline("kbd none（无 /dev/input 或无键盘：退化为演示/串口模式）");
+    /* 先把 /dev/input 里有什么全打出来（真机上"键盘没反应"的第一现场就是这里） */
+    input_log_devices();
+    static kbd_t kbs[KBD_MAX];
+    int nkbd = input_bind_keyboards(kbs, KBD_MAX, getenv("AGO_KBD"));
+    if (vkfd >= 0 && nkbd > 0) vkbd_emit(vkfd, vk);   /* 设备已打开，事件进队列 */
+    if (nkbd > 0) {
+        char names[256]; names[0] = 0;
+        for (int i = 0; i < nkbd; i++) {
+            size_t l = strlen(names);
+            snprintf(names + l, sizeof(names) - l, "%s%s", i ? " + " : "", kbs[i].name);
+        }
+        logline("kbd ok %d 个键盘 [%s]", nkbd, names);
+    } else logline("kbd none（无 /dev/input 或无键盘：退化为演示/串口模式）");
 
     int ascii_mode = 0;              /* 0=中文（拼音）1=英文直打 */
 
@@ -1147,15 +1137,32 @@ int main(int argc, char **argv)
     }
 
     /* ---- 真·对话框事件循环：键盘 → 输入法 → 引擎 → 渲染 ---- */
-    if (have_kbd && have_font) {
+    if (nkbd > 0 && have_font) {
         ui_set_status(&ui, "就绪 - 回车发送 %s", bwhy);
         ui_render(&fb, &tx, &ui);
-        logline("interactive ready（键盘 %s）", kb.name);
+        logline("interactive ready（键盘 %d 个，首个 %s）", nkbd, kbs[0].name);
+        /* 每 2 s 扫一次 /dev/input：USB 键盘后插也能用，不要求开机时就插着 */
+        unsigned long long tick = 0;
         for (;;) {
-            int code = input_poll_key(&kb);
-            if (!code) { usleep(3000); continue; }
-            if (getenv("AGO_KBD_DEBUG")) logline("key code=%d ascii=%d pinyin=\"%s\"",
-                                                 code, (int)input_key_char(code), ui.pinyin);
+            int code = 0, src = -1;
+            for (int i = 0; i < nkbd; i++) {
+                int c = input_poll_key(&kbs[i]);
+                if (c) { code = c; src = i; break; }   /* 多键盘：谁先给就算谁的，按键序不乱 */
+            }
+            if (!code) {
+                if ((tick++ % 660) == 0) {         /* ~2 s（单轮约 3 ms） */
+                    int added;
+                    while ((added = input_rescan_keyboards(kbs, &nkbd, KBD_MAX)) > 0) {
+                        ui_set_status(&ui, "就绪 - 已接入 %d 个键盘", nkbd);
+                        ui_render(&fb, &tx, &ui);
+                    }
+                }
+                usleep(3000);
+                continue;
+            }
+            if (getenv("AGO_KBD_DEBUG")) logline("key code=%d ascii=%d dev=%d[%s] pinyin=\"%s\"",
+                                                 code, (int)input_key_char(code), src,
+                                                 src >= 0 ? kbs[src].name : "?", ui.pinyin);
             key_dispatch(code, &ui, &ime, &fb, &tx, have_font, have_ime, &ascii_mode);
         }
     }
