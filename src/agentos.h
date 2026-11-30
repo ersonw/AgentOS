@@ -47,7 +47,11 @@ int  fb_write_ppm(const fb_t *fb, const char *path, int scale);
 
 /* ---------- 数据分区 ---------- */
 void datapart_pregrow(const char *rootdev);  /* 第一阶段：只改 MBR 让内核重读分区（此时盘还没挂） */
-void datapart_setup(const char *rootdev);   /* 建/挂/扩 /var/agent（ext4 p3） */
+void datapart_setup(const char *rootdev);
+
+/* 网络：挑真实存在的网口并跑 DHCP（见 src/net.c） */
+int       net_pick_iface(char *out, size_t cap);
+int       net_up(char *ifname, size_t ifcap, char *ip, size_t ipcap);   /* 返回 1=拿到 IPv4 */
 
 /* ---------- 软件光标 ---------- */
 void cursor_init(fb_t *fb, int x, int y);

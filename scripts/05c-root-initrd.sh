@@ -77,7 +77,17 @@ arch/x86/crypto/crc32c-intel
 fs/mbcache
 fs/jbd2/jbd2
 fs/ext4/ext4
-drivers/block/loop""".split()
+drivers/block/loop
+drivers/net/ethernet/intel/e1000/e1000
+drivers/net/ethernet/intel/e1000e/e1000e
+drivers/net/ethernet/intel/igb/igb
+drivers/net/ethernet/intel/ixgbe/ixgbe
+drivers/net/ethernet/realtek/r8169
+drivers/net/ethernet/realtek/8139too
+drivers/net/virtio_net
+drivers/net/ethernet/amazon/ena/ena
+drivers/net/hyperv/hv_netvsc
+drivers/net/usb/usbnet""".split()
 deps = {}
 for line in open(sys.argv[1]):
     left, _, right = line.partition(':')

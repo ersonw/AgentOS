@@ -150,3 +150,15 @@ AMDGPU_TARGETS=gfx1100 bash scripts/10-gpu-backends.sh
 
 运行时选择在 `src/hw.c:hw_pick_backend()`：链条是「专用后端 → Vulkan 兜底 → CPU 变体」，
 判据是各目录里**自己的库文件名**（`libggml-cuda.so.1` / `libggml-hip.so.1` / `libggml-vulkan.so.1` / `libggml-cpu.so.1`）。
+
+## 网络（默认 DHCP）
+
+装好的系统不做任何配置就能联网：`src/net.c` 扫 `/sys/class/net/<if>/device` 找真绑定了驱动的网口
+（不写死 eth0），拉链路 up，然后跑镜像自带的 `busybox udhcpc` 拿租约，再用 SIOCGIFADDR 读回地址。
+日志里能看到 `net: eth0 up ip=10.0.2.15（DHCP）`，状态栏也会显示 `eth0 10.0.2.15`。
+
+网卡驱动覆盖：`e1000 / e1000e / igb / ixgbe`（Intel）、`r8169 / 8139too`（Realtek 消费级主板）、
+`virtio_net`（QEMU/KVM）、`ena`（AWS）、`hv_netvsc`（Hyper-V）、`usbnet`（USB 网卡）。
+
+要静态地址就用 cmdline/env：`AGO_NET_IP=192.168.1.50/24 AGO_NET_GW=192.168.1.1 AGO_NET_DNS=223.5.5.5`，
+不设就走 DHCP。想自证连通性可加 `AGO_NET_TEST=host:port`，会真的建一次 TCP 连接并把 rc 写进日志。

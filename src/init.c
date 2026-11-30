@@ -567,6 +567,18 @@ static void load_kernel_modules(void)
         "drivers/scsi/sr_mod.ko", "fs/isofs/isofs.ko",
         /* 磁盘上的 squashfs 根（后续版本用） */
         "fs/squashfs/squashfs.ko", "drivers/block/loop.ko",
+        /* 网卡：装机后要能联网 /pull 模型。覆盖 QEMU/KVM(virtio)、云主机(ena/hv_netvsc)、
+         * 消费级主板(Realtek RTL8168)、服务器(Intel e1000e/igb/ixgbe)、USB 网卡 */
+        "drivers/net/ethernet/intel/e1000/e1000.ko",
+        "drivers/net/ethernet/intel/e1000e/e1000e.ko",
+        "drivers/net/ethernet/intel/igb/igb.ko",
+        "drivers/net/ethernet/intel/ixgbe/ixgbe.ko",
+        "drivers/net/ethernet/realtek/r8169.ko",
+        "drivers/net/ethernet/realtek/8139too.ko",
+        "drivers/net/virtio_net.ko",
+        "drivers/net/ethernet/amazon/ena/ena.ko",
+        "drivers/net/hyperv/hv_netvsc.ko",
+        "drivers/net/usb/usbnet.ko",
         NULL
     };
     int total = 0, ok = 0;
@@ -954,6 +966,40 @@ int main(int argc, char **argv)
     }
 
     load_kernel_modules();
+
+    /* 网卡起来了吗：装机后要能 /pull 模型 / 下载更新，没网等于半残。
+     * 不假设接口名，扫 /sys/class/net 找真绑定了驱动的口再 DHCP（见 src/net.c）。 */
+    {   char ifn[32], ip[32];
+        if (net_up(ifn, sizeof(ifn), ip, sizeof(ip))) {
+            logline("net: %s up ip=%s（%s）", ifn, ip,
+                    getenv("AGO_NET_IP") ? "静态配置" : "DHCP");
+            snprintf(ui.backend, sizeof(ui.backend), "%s %s", ifn, ip);
+            /* 连通性自证：AGO_NET_TEST="host:port" 时真建一次 TCP 连接（busybox nc），
+             * 连不上就如实记失败——不拿"拿到 IP"冒充"能上网" */
+            {   const char *u = getenv("AGO_NET_TEST");
+                if (u && *u) {
+                    char host[64] = "", port[16] = "", c[600];
+                    const char *cp = strchr(u, ':');
+                    if (cp) {
+                        snprintf(host, sizeof host, "%.*s", (int)(cp - u), u);
+                        snprintf(port, sizeof port, "%s", cp + 1);
+                        snprintf(c, sizeof c, "/bin/busybox nc -w 5 %s %s </dev/null >/tmp/.ntl 2>&1; echo rc=$? >>/tmp/.ntl",
+                                 host, port);
+                        (void)system(c);
+                        FILE *nf = fopen("/tmp/.ntl", "r");
+                        char nl[200] = "";
+                        if (nf) { while (fgets(nl, sizeof nl, nf)) { if (strstr(nl, "rc=")) break; } fclose(nf); }
+                        nl[strcspn(nl, "\n")] = 0;
+                        logline("net: TCP 连接 %s:%s → %s", host, port, nl[0] ? nl : "(无输出)");
+                    }
+                }
+            }
+        } else if (ifn[0]) {
+            logline("net: %s 存在但没拿到 IPv4（DHCP 无应答或链路断开）", ifn);
+        } else {
+            logline("net: 没找到以太网口（无网卡驱动或无线网卡）");
+        }
+    }
 
     /* 磁盘安装的形态：kernel cmdline 带 root=/dev/vda2 rootfstype=squashfs，
      * 由这里挂上真根并切进去（内核在 initramfs 场景不会自己挂 root=）。

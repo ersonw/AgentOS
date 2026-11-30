@@ -11,7 +11,8 @@ INITRD=${INITRD:-$SRC/build/install/initramfs-root.cpio.gz}
 
 [ -f "$INITRD" ] || { echo "缺 $INITRD（先跑 05c-root-initrd.sh）"; exit 1; }
 rm -rf "$SRC/vendor/kernel"; mkdir -p "$SRC/vendor/kernel"
-( cd "$SRC/vendor/kernel" && zcat "$INITRD" | cpio -idm --quiet 'lib/modules/*' )
+# 05c 打出来的路径带 "./" 前缀，两种写法都要匹配，否则静默抽不到模块
+( cd "$SRC/vendor/kernel" && zcat "$INITRD" | cpio -idm --quiet './lib/modules/*' 'lib/modules/*' )
 cp -f "$AGO/rootfs/boot/vmlinuz-$KREL" "$SRC/vendor/kernel/"
 install -m 755 "$AGO/busybox-static" "$SRC/vendor/kernel/busybox"
 du -sh "$SRC/vendor/kernel"
