@@ -218,19 +218,34 @@ static int cdp_open_ws(char *err, size_t errcap)
 static int cdp_send_wait(int fd, const char *msg, int id, char *out, size_t cap)
 {
     if (ws_send_text(fd, msg) != 0) { snprintf(out, cap, "AI> 发送失败"); return -1; }
-    char line[65536];
     long spent = 0;
-    /* 截图/导航的回复可能很大（base64），等的时间也给足 */
+    /* 直接把回包收进调用方的缓冲区 —— 之前这里写死了 64KB 的栈缓冲，
+     * 截图 base64 一旦超过就被 ws_recv_text 判"帧太大"丢掉，大缓冲通道形同虚设。 */
     while (spent < 30000) {
-        int r = ws_recv_text(fd, line, sizeof(line), 2000);
+        int r = ws_recv_text(fd, out, cap, 2000);
         spent += 2000;
         if (r > 0) {
-            if (json_id_is(line, id)) { snprintf(out, cap, "%s", line); return 0; }
-            logline("cdp: 忽略事件帧 %.80s", line);
+            if (json_id_is(out, id)) return 0;
+            logline("cdp: 忽略事件帧 %.80s", out);
+            out[0] = 0;
         } else if (r == -2) { logline("cdp: 对端 close 帧"); break; }
     }
     snprintf(out, cap, "AI> 30s 内没等到 id=%d 的回复", id);
     return -1;
+}
+
+/* 大回包通道：截图的 base64 动辄几百 KB 到几 MB，64KB 的栈缓冲装不下。
+ * ws_recv_text 收到超 cap 的帧会直接丢弃，所以这里按需分配一个够大的堆缓冲，
+ * 只有 shot 这种"回包是图片"的动作才走这条路，普通 eval/insertText 仍用小的。 */
+#define CDP_BIG (10u * 1024 * 1024)
+static char *big_buf;
+static char *cdp_big(void)
+{
+    if (!big_buf) {
+        big_buf = malloc(CDP_BIG);
+        if (big_buf) big_buf[0] = 0;
+    }
+    return big_buf;
 }
 
 static int cdp_ws_seq(const char *const *msgs, int n, char *out, size_t cap)
@@ -369,8 +384,10 @@ static void png_size(const unsigned char *b, long n, int *w, int *h)
  * 落盘位置：/var/agent 可写就写那儿（数据分区），否则 /tmp。 */
 int cdp_shot(char *out, size_t cap)
 {
-    char js[65536];
-    int rc = cdp_ws_call("{\"id\":1,\"method\":\"Page.captureScreenshot\",\"params\":{\"format\":\"png\"}}", js, sizeof(js));
+    /* 走大回包通道：800x521 的噪声页面 PNG 就有几百 KB，4K 截图更大，64KB 装不下 */
+    char *js = cdp_big();
+    if (!js) { snprintf(out, cap, "AI> 内存不足（大回包缓冲分配失败）"); return -1; }
+    int rc = cdp_ws_call("{\"id\":1,\"method\":\"Page.captureScreenshot\",\"params\":{\"format\":\"png\"}}", js, CDP_BIG);
     if (rc != 0) { snprintf(out, cap, "%s", js); return -1; }
     const char *d = strstr(js, "\"data\"");
     if (!d) { logline("cdp: 截图回复里没有 data 字段：%.120s", js); snprintf(out, cap, "AI> 回复里没有 data（浏览器可能没开 Page 域）"); return -1; }
@@ -399,7 +416,7 @@ int cdp_shot(char *out, size_t cap)
  * 也能把 shot 拿到的截图直接落盘 —— 这些都是"先发后等"的模式做不到的。
  * 注意 AGO_CMD 会把 ',' 和 '|' 换成空格，所以 click:200,120 与 click:200 120 等价。 */
 struct cdp_op {
-    char kind;          /* t=type k=key c=click e=eval n=nav w=wait s=shot */
+    char kind;          /* t=type k=key c=click e=eval n=nav w=wait s=shot u=until */
     int x, y, ms;
     char arg[420];
 };
@@ -443,8 +460,9 @@ int cdp_batch(const char *script, char *out, size_t cap)
         } else if (!strncmp(a, "eval:", 5)) { o->kind = 'e'; snprintf(o->arg, sizeof(o->arg), "%s", a + 5); nop++; }
         else if (!strncmp(a, "nav:", 4)) { o->kind = 'n'; snprintf(o->arg, sizeof(o->arg), "%s", a + 4); nop++; }
         else if (!strncmp(a, "wait:", 5)) { o->kind = 'w'; o->ms = atoi(a + 5); nop++; }
+        else if (!strncmp(a, "until:", 6)) { o->kind = 'u'; snprintf(o->arg, sizeof(o->arg), "%s", a + 6); nop++; }
         else if (!strcmp(a, "shot")) { o->kind = 's'; nop++; }
-        else { snprintf(out, cap, "AI> 不认识的动作：%.30s（支持 type:/key:/click:/eval:/nav:/wait:/shot）", a); return -1; }
+        else { snprintf(out, cap, "AI> 不认识的动作：%.30s（支持 type:/key:/click:/eval:/nav:/wait:/until:/shot）", a); return -1; }
     }
     if (!nop) { snprintf(out, cap, "AI> 用法：/cdp do click:100 200;type:hi;nav:http://a/;wait:500;eval:document.title;shot"); return -1; }
 
@@ -453,11 +471,32 @@ int cdp_batch(const char *script, char *out, size_t cap)
     if (fd < 0) { snprintf(out, cap, "AI> WebSocket 连不上（%s）", err); return -1; }
 
     int id = 0, sent = 0, rc = 0;
-    char last[2048] = "", note[256] = "";
-    char report[1024] = "";   /* 每个动作一行结论：截图/回包是二进制，绝不能原样往界面糊 */
+    char last[4096] = "", note[256] = "";
+    char *big = cdp_big();   /* 只给 shot 用，别把它当普通回包缓冲 */
+    char report[2048] = "";   /* 每个动作一行结论：截图/回包是二进制，绝不能原样往界面糊 */
     for (int i = 0; i < nop; i++) {
         struct cdp_op *o = &ops[i];
         char msg[1024];
+        if (o->kind == 'u') {
+            /* until:<js>：轮询表达式直到为真。nav 只等 readyState=complete，
+             * SPA 常常在 complete 之后才渲染，得靠谓词等。150ms/轮，最多 20 轮（约 3s）。 */
+            int rounds = 0, ok = 0;
+            char esc[400]; jesc2(o->arg, esc, sizeof(esc));
+            for (; rounds < 20; rounds++) {
+                if (rounds) usleep(150000);
+                snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Runtime.evaluate\", \"params\": {\"expression\": \"%s\", \"returnByValue\": true}}", id + 1, esc);
+                if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
+                id++; sent++;
+                char v[64] = "";
+                json_value_of(last, "value", v, sizeof(v));
+                int truthy = (!v[0] && strstr(last, "\"value\":true")) ||
+                             (v[0] && strcmp(v, "false") && strcmp(v, "0") && strcmp(v, "null") && strcmp(v, "undefined"));
+                if (truthy) { ok = 1; break; }
+            }
+            snprintf(report + strlen(report), sizeof(report) - strlen(report),
+                     "  until(%.32s) = %s（%d 轮）\n", o->arg, ok ? "真" : "3s 内未变真", rounds + 1);
+            continue;
+        }
         switch (o->kind) {
         case 'w':
             if (o->ms > 0) {
@@ -501,7 +540,13 @@ int cdp_batch(const char *script, char *out, size_t cap)
         default: continue;
         }
 
-        if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
+        if (o->kind == 's') {
+            /* 截图回包是图片，走 10MB 大通道 */
+            if (!big) { snprintf(out, cap, "AI> 内存不足"); rc = -1; goto done; }
+            if (cdp_send_wait(fd, msg, id + 1, big, CDP_BIG) != 0) { rc = -1; goto done; }
+        } else {
+            if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
+        }
         id++; sent++;
 
         /* click 的抬起、以及 nav 的加载轮询，都在回复之后补发 */
@@ -509,7 +554,7 @@ int cdp_batch(const char *script, char *out, size_t cap)
             char val[200] = "";
             json_value_of(last, "value", val, sizeof(val));
             if (val[0] && strlen(report) + strlen(val) < sizeof(report) - 60)
-                snprintf(report + strlen(report), sizeof(report) - strlen(report), "  eval(%.40s) = %s\n", o->arg, val);
+                snprintf(report + strlen(report), sizeof(report) - strlen(report), "  eval(%.32s) = %.120s\n", o->arg, val);
         }
         if (o->kind == 'c') {
             snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Input.dispatchMouseEvent\", \"params\": {\"type\": \"mouseReleased\", \"x\": %d, \"y\": %d, \"button\": \"left\", \"clickCount\": 1}}", id + 1, o->x, o->y);
@@ -536,7 +581,7 @@ int cdp_batch(const char *script, char *out, size_t cap)
         }
         if (o->kind == 's') {
             /* 截图：解 base64 落盘，再从 IHDR 读尺寸交叉校验 */
-            const char *bp = strstr(last, "\"data\"");
+            const char *bp = strstr(big, "\"data\"");
             if (!bp) { snprintf(out, cap, "AI> 截图回包里没有 data"); rc = -1; goto done; }
             bp = strstr(bp, "\"");
             while (bp && *bp && *bp != ':') bp++;
