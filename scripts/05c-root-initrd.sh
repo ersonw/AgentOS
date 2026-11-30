@@ -95,6 +95,19 @@ sudo mkdir -p "$TINY/opt/agentos/share"
 for f in latin8x16.fnt cjk16.fnt pinyin.tsv charfreq.tsv; do
     [ -f "$SRC/font/$f" ] && sudo cp -L "$SRC/font/$f" "$TINY/opt/agentos/share/$f"
 done
+# GPU 固件：amdgpu/i915/nouveau 在 initramfs 阶段就 insmod，缺 /lib/firmware 里的 blob 时
+# 内核只能报 "Direct firmware load failed" 然后放弃 modeset（真机上就等于没有 fb0、没有 UI）。
+# 固件按 /sbin/modinfo -F firmware 声明的名字收集（scripts/05d-firmware.sh），按选定的家族裁剪。
+if [ -d "$SRC/build/firmware" ]; then
+    n=$(find "$SRC/build/firmware" -type f | wc -l)
+    if [ "$n" -gt 0 ]; then
+        sudo mkdir -p "$TINY/lib/firmware"
+        sudo cp -a "$SRC/build/firmware/." "$TINY/lib/firmware/"
+        echo "  固件 $n 个 / $(du -sh "$TINY/lib/firmware" | cut -f1) 已入 initramfs"
+    fi
+else
+    echo "  ! build/firmware 不存在（先跑 scripts/05d-firmware.sh），GPU 真机 modeset 会失败"
+fi
 echo "  字体 $(sudo ls "$TINY/opt/agentos/share" | wc -l) 个已入 initramfs"
 echo "  模块 $(sudo find "$TINY/lib/modules" -name '*.ko' | wc -l) 个"
 
