@@ -517,7 +517,7 @@ int cdp_shot(char *out, size_t cap)
  * 也能把 shot 拿到的截图直接落盘 —— 这些都是"先发后等"的模式做不到的。
  * 注意 AGO_CMD 会把 ',' 和 '|' 换成空格，所以 click:200,120 与 click:200 120 等价。 */
 struct cdp_op {
-    char kind;          /* t=type k=key c=click e=eval n=nav w=wait s=shot u=until z=size l=load q=sel */
+    char kind;          /* t=type k=key c=click e=eval n=nav w=wait s=shot u=until z=size l=load q=sel p=tap */
     int x, y, ms;
     char arg[420];
 };
@@ -570,8 +570,9 @@ int cdp_batch(const char *script, char *out, size_t cap)
         }
         else if (!strcmp(a, "load")) { o->kind = 'l'; nop++; }
         else if (!strncmp(a, "sel:", 4)) { o->kind = 'q'; snprintf(o->arg, sizeof(o->arg), "%s", a + 4); nop++; }
+        else if (!strncmp(a, "tap:", 4)) { o->kind = 'p'; snprintf(o->arg, sizeof(o->arg), "%s", a + 4); nop++; }
         else if (!strcmp(a, "shot")) { o->kind = 's'; nop++; }
-        else { snprintf(out, cap, "AI> 不认识的动作：%.30s（支持 type:/key:/click:/eval:/nav:/wait:/until:/sel:/load:/size:/shot）", a); return -1; }
+        else { snprintf(out, cap, "AI> 不认识的动作：%.30s（支持 type:/key:/click:/tap:/eval:/nav:/wait:/until:/sel:/load:/size:/shot）", a); return -1; }
     }
     if (!nop) { snprintf(out, cap, "AI> 用法：/cdp do click:100 200;type:hi;nav:http://a/;wait:500;eval:document.title;shot"); return -1; }
 
@@ -606,6 +607,38 @@ int cdp_batch(const char *script, char *out, size_t cap)
             g_dev_w = o->x; g_dev_h = o->y;     /* 记住，后续新连接自动回放 */
             id++; sent++;
             snprintf(report + strlen(report), sizeof(report) - strlen(report), "  视口改为 %dx%d\n", o->x, o->y);
+            continue;
+        }
+        if (o->kind == 'p') {
+            /* tap:<css>：不用手填坐标 —— 取元素 getBoundingClientRect 的中心再点。
+             * 真机调试时坐标写死是最容易踩的坑（页面一改版就点空）。 */
+            char css[420], esc[460], expr[560];
+            jesc2(o->arg, css, sizeof(css));
+            snprintf(expr, sizeof(expr), "JSON.stringify(document.querySelector('%s').getBoundingClientRect())", css);
+            jesc2(expr, esc, sizeof(esc));
+            snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Runtime.evaluate\", \"params\": {\"expression\": \"%s\", \"returnByValue\": true}}", id + 1, esc);
+            if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
+            id++; sent++;
+            /* 回包里的 value 是转义过的 JSON：{\"x\":100,\"y\":200,...} */
+            double gx = -1, gy = -1, gw = 0, gh = 0;
+            const char *sx = strstr(last, "x\\\":"), *sy = strstr(last, "y\\\":"), *sw = strstr(last, "width\\\":"), *sh = strstr(last, "height\\\":");
+            if (sx && sy && sw && sh) {
+                /* 偏移量必须数准：x\": 占 4 字符，width\": 8，height\": 9 —— 差一位就会把首数字吃掉 */
+                gx = atof(sx + 4); gy = atof(sy + 4); gw = atof(sw + 8); gh = atof(sh + 9);
+            }
+            logline("cdp: tap 回包 %.300s", last);
+            if (gx < 0 || gy < 0 || gw <= 0 || gh <= 0) {
+                rc = -1; snprintf(out, cap, "AI> tap 找不到元素或没有尺寸：%.40s", o->arg); goto done;
+            }
+            int cx = (int)(gx + gw / 2), cy = (int)(gy + gh / 2);
+            snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Input.dispatchMouseEvent\", \"params\": {\"type\": \"mousePressed\", \"x\": %d, \"y\": %d, \"button\": \"left\", \"clickCount\": 1}}", id + 1, cx, cy);
+            if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
+            id++; sent++;
+            snprintf(msg, sizeof(msg), "{\"id\": %d, \"method\": \"Input.dispatchMouseEvent\", \"params\": {\"type\": \"mouseReleased\", \"x\": %d, \"y\": %d, \"button\": \"left\", \"clickCount\": 1}}", id + 1, cx, cy);
+            if (cdp_send_wait(fd, msg, id + 1, last, sizeof(last)) != 0) { rc = -1; goto done; }
+            id++; sent++;
+            snprintf(report + strlen(report), sizeof(report) - strlen(report),
+                     "  tap(%.30s) 点在 (%d,%d)〔元素 %.0fx%.0f @%.0f,%.0f〕\n", o->arg, cx, cy, gw, gh, gx, gy);
             continue;
         }
         if (o->kind == 'q') {
