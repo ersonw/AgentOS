@@ -57,6 +57,17 @@ for so in "$OUT/bin"/libggml-cpu*.so* "$OUT/bin"/libggml-base*.so*; do
 done
 cp -f "$OUT/bin/libggml.so"* "$OUT/lib/backends/base/" 2>/dev/null || true
 
+# 2b) TLS 下载工具：https 上的 GGUF（HF 等）只能靠有 TLS 栈的客户端拉。
+#     镜像自带的 busybox 1.30.1 wget 实测在 guest 里必 SIGSEGV（账本 E65），
+#     这里 vendor 一份静态 musl curl（自带 OpenSSL），并附带 Mozilla CA 包。
+if [ -x "$ROOT/vendor/bin/curl-amd64" ]; then
+    install -m 755 "$ROOT/vendor/bin/curl-amd64" "$OUT/bin/curl"
+    install -m 644 "$ROOT/vendor/ca-certificates.crt" "$OUT/share/ca-certificates.crt"
+    echo "-- curl: $("$OUT/bin/curl" -V 2>/dev/null | head -1)"
+else
+    echo "!! 缺 vendor/bin/curl-amd64，https 下载不可用" >&2
+fi
+
 # 3) 字体与词表
 cp -f "$ROOT"/font/*.fnt "$OUT/share/" 2>/dev/null || true
 cp -f "$ROOT"/font/pinyin.tsv "$OUT/share/" 2>/dev/null || true

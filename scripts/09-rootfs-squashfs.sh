@@ -41,6 +41,16 @@ for a in sh ls cat mount umount mkdir ps dmesg sleep echo reboot poweroff; do
   sudo ln -sf /bin/busybox "$ROOT/bin/$a"
 done
 
+# /etc/resolv.conf 必须是"存在的普通文件"：DNS 走 bind-mount 覆盖它，只读 squashfs 里不能凭空创建
+sudo touch "$ROOT/etc/resolv.conf"
+
+# curl 的默认 CA 路径是 /etc/ssl/certs/ca-certificates.crt，不放这里它会一律证书校验失败
+if [ -f "$PAYLOAD/share/ca-certificates.crt" ]; then
+  sudo mkdir -p "$ROOT/etc/ssl/certs"
+  sudo cp "$PAYLOAD/share/ca-certificates.crt" "$ROOT/etc/ssl/certs/ca-certificates.crt"
+  echo "  CA 包 $(stat -c%s "$ROOT/etc/ssl/certs/ca-certificates.crt") 字节 → /etc/ssl/certs/ca-certificates.crt"
+fi
+
 echo "[3/4] glibc（llama-server 是动态链接，init 自己是静态的）"
 for so in $(ldd "$PAYLOAD/bin/llama-server" 2>/dev/null | grep -oE '/[^ ()]+' | sort -u || true); do
   [ -e "$so" ] || continue

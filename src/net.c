@@ -22,8 +22,40 @@
 #include <fcntl.h>
 #include <termios.h>
 #include <netdb.h>
+#include <sys/mount.h>
+#include <errno.h>
+#include <sys/stat.h>
 
 #define BUSYBOX "/bin/busybox"
+
+/* 把 DNS 写进 /etc/resolv.conf。磁盘根的 / 是只读 squashfs，直接写会 EROFS，
+ * 所以退一步：写到 /tmp/resolv.conf（tmpfs，任何形态的根都可写），再 bind-mount 盖到 /etc/resolv.conf。
+ * 两条路都失败就如实写日志，不假装能解析域名。 */
+int net_set_resolver(const char *dns_list)
+{
+    if (!dns_list || !*dns_list) return 0;
+    char body[256] = "";
+    char tmp[128]; snprintf(tmp, sizeof(tmp), "%s", dns_list);
+    int n = 0;
+    for (char *tok = strtok(tmp, " "); tok && n < 4; tok = strtok(NULL, " "), n++)
+        snprintf(body + strlen(body), sizeof(body) - strlen(body), "nameserver %s\n", tok);
+
+    FILE *f = fopen("/etc/resolv.conf", "w");
+    if (f) { fputs(body, f); fclose(f); logline("dns: /etc/resolv.conf 直写成功（%d 条）", n); return 1; }
+    int e1 = errno;
+
+    /* 不依赖数据分区是否已挂载：/tmp 是 init 挂的 tmpfs，任何形态（initramfs / 只读 squashfs 根）都可写 */
+    FILE *g = fopen("/tmp/resolv.conf", "w");
+    if (!g) { logline("dns: /tmp 不可写 errno=%d", errno); return 0; }
+    fputs(body, g); fclose(g);
+
+    if (mount("/tmp/resolv.conf", "/etc/resolv.conf", NULL, MS_BIND, NULL) == 0) {
+        logline("dns: bind-mount /tmp/resolv.conf → /etc/resolv.conf（%d 条，直写曾 errno=%d）", n, e1);
+        return 1;
+    }
+    logline("dns: bind-mount 失败 errno=%d", errno);
+    return 0;
+}
 
 /* DHCP 拿到租约后 busybox 会调这个脚本，脚本再从 udhcpc 导出的环境变量里取地址 */
 static const char *UDHCPC_SCRIPT =
@@ -34,6 +66,7 @@ static const char *UDHCPC_SCRIPT =
     "    " BUSYBOX " ip addr add $ip/$mask dev $interface\n"
     "    " BUSYBOX " ip link set $interface up\n"
     "    " BUSYBOX " ip route replace default via $router dev $interface\n"
+    "    [ -n \"$dns\" ] && echo \"$dns\" > /tmp/.dns\n"
     "    ;;\n"
     "esac\n"
     "exit 0\n";
@@ -109,9 +142,8 @@ int net_up(char *ifname, size_t ifcap, char *ip, size_t ipcap)
             snprintf(cmd, sizeof cmd, BUSYBOX " route add default gw %s %s >/dev/null 2>&1", gw, ifname);
             (void)system(cmd);
         }
-        {   FILE *rf = fopen("/etc/resolv.conf", "w");
-            const char *dns = getenv("AGO_NET_DNS");
-            if (rf) { fprintf(rf, "nameserver %s\n", (dns && *dns) ? dns : "223.5.5.5"); fclose(rf); }
+        {   const char *dns = getenv("AGO_NET_DNS");
+            net_set_resolver((dns && *dns) ? dns : "223.5.5.5");
         }
         return iface_ipv4(ifname, ip, ipcap);
     }
@@ -122,7 +154,17 @@ int net_up(char *ifname, size_t ifcap, char *ip, size_t ipcap)
     snprintf(cmd, sizeof cmd,
              BUSYBOX " udhcpc -i %s -s /tmp/udhcpc.sh -q -t 4 -T 3 >/tmp/.dhcp 2>&1", ifname);
     int rc = system(cmd);
-    if (!iface_ipv4(ifname, ip, ipcap)) {
+    int ok = iface_ipv4(ifname, ip, ipcap);
+    if (ok) {
+        char dl[160] = "";
+        FILE *df = fopen("/tmp/.dns", "r");
+        if (df) { if (!fgets(dl, sizeof(dl), df)) dl[0] = 0; fclose(df); }
+        dl[strcspn(dl, "\n")] = 0;
+        logline("net: DHCP 下发 dns=%s", dl[0] ? dl : "(无)");
+        if (dl[0]) net_set_resolver(dl);
+        else net_set_resolver("223.5.5.5");
+    }
+    if (!ok) {
         /* 拿不到就说明白原因，不要让人对着"没网"猜 */
         FILE *df = fopen("/tmp/.dhcp", "r");
         char dl[200] = "";

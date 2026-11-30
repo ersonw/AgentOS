@@ -53,6 +53,7 @@ void datapart_setup(const char *rootdev);
 int       net_pick_iface(char *out, size_t cap);
 int       net_up(char *ifname, size_t ifcap, char *ip, size_t ipcap);   /* 返回 1=拿到 IPv4 */
 int       net_run_pty(const char *shcmd, const char *logfile);           /* pty 里跑命令（wget 需要 tty） */
+int       net_set_resolver(const char *dns_list);                          /* 写/bind-mount resolv.conf */
 long      net_http_get(const char *url, const char *dst);                   /* 内置 http:// 下载，返回字节数 */
 
 /* ---------- 软件光标 ---------- */

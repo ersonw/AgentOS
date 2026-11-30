@@ -669,20 +669,48 @@ static void cmd_pull(ui_state_t *s, const char *url, const char *dir)
     snprintf(staged, sizeof(staged), "%s/%s", tmpd, base);
     snprintf(cmd, sizeof(cmd), "/bin/busybox mkdir -p '%s' '%s' 2>/dev/null", dir, tmpd);
     (void)system(cmd);
+    /* 只读根（没挂数据分区时 /var 是 squashfs）写不进去，就退到 /tmp——不静默失败，
+     * 也不假装下到模型目录，落点由日志和界面说清楚。 */
+    char dirbuf[440]; snprintf(dirbuf, sizeof(dirbuf), "%s", dir);
+    if (access(dir, W_OK) != 0) {
+        snprintf(dirbuf, sizeof(dirbuf), "/tmp/models");
+        snprintf(tmpd, sizeof(tmpd), "%s/.pulltmp", dirbuf);
+        snprintf(dst, sizeof(dst), "%s/%s", dirbuf, base);
+        snprintf(staged, sizeof(staged), "%s/%s", tmpd, base);
+        snprintf(cmd, sizeof(cmd), "/bin/busybox mkdir -p '%s' '%s' 2>/dev/null", dirbuf, tmpd);
+        (void)system(cmd);
+        logline("pull: %s 不可写，改用 %s", dir, dirbuf);
+    }
     unlink(staged);
 
-    /* 走内置 HTTP 客户端：镜像自带 busybox 1.30.1 的 wget 在本机 guest 里下任何文件都 SIGSEGV。
-     * 只有 http:// 支持；https:// 这里明确拒绝，不假装能下。 */
+    /* 下载策略：有 vendor curl 就用它（https 也能下，CA 在 /etc/ssl/certs）；
+     * 没有就走内置 HTTP 客户端（只 http://）。镜像自带 busybox wget 在本 guest 必 SIGSEGV（账本 E65），不用。 */
     long t0 = (long)ETICK();
-    long got = net_http_get(url, staged);
+    long got = 0;
+    int rc = -1;
+    const char *curl = "/opt/agentos/bin/curl";
+    if (access(curl, X_OK) == 0) {
+        snprintf(cmd, sizeof(cmd), "%s -fsSL --connect-timeout 20 -o '%s' '%s' 2>/tmp/.pull", curl, staged, url);
+        rc = system(cmd);
+        struct stat cs;
+        if (rc == 0 && stat(staged, &cs) == 0) got = (long)cs.st_size;
+        logline("pull via curl rc=%d bytes=%ld", rc, got);
+    } else {
+        got = net_http_get(url, staged);
+        rc = got > 0 ? 0 : -1;
+        logline("pull via builtin rc=%d bytes=%ld", rc, got);
+    }
     long dt = (long)ETICK() - t0;
-    int rc = got > 0 ? 0 : -1;
+    if (rc != 0) rc = -1;
 
     struct stat st;
     if (rc != 0 || stat(staged, &st) != 0 || st.st_size < 1024) {
-        const char *why = (strncmp(url, "https://", 8) == 0)
-            ? "本版 /pull 只支持 http://（无 TLS 栈）"
-            : (got > 0 ? "文件太小，不像模型（已丢弃）" : "连不上或对端非 2xx");
+        char fl[160] = "";
+        FILE *pf = fopen("/tmp/.pull", "r");
+        if (pf) { if (!fgets(fl, sizeof(fl), pf)) fl[0] = 0; fclose(pf); }
+        fl[strcspn(fl, "\n")] = 0;
+        const char *why = (got > 0) ? "文件太小，不像模型（已丢弃）"
+                                    : (fl[0] ? fl : "连不上或对端非 2xx");
         snprintf(line, sizeof(line), "AI> 下载失败（%.1f s）：%s", dt / 1000.0, why);
         ui_hist_add(s, line, C_WARN);
         logline("pull FAILED url=%s got=%ld why=%s", url, got, why);
