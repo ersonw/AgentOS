@@ -21,6 +21,17 @@ rm -rf "$WORK"; mkdir -p "$WORK/iso/boot/agentos" "$WORK/iso/boot/grub"
 cp "$KERNEL" "$WORK/iso/boot/agentos/vmlinuz"
 cp "$INITRD" "$WORK/iso/boot/agentos/initramfs.cpio.gz"
 
+# 安装资产（08 造）：p1.img / boot.img / core.img。放在介质上让 guest 挂 isofs 读，
+# 不塞进 initramfs，避免 700MB 分区镜像被装两遍。装机时 init 会把它们原样写到目标盘。
+ASSETS=${ASSETS:-$SRC/build/install}
+if [ -f "$ASSETS/p1.img" ]; then
+  mkdir -p "$WORK/iso/boot/install"
+  cp "$ASSETS/p1.img" "$ASSETS/boot.img" "$ASSETS/core.img" "$WORK/iso/boot/install/"
+  echo "  安装资产已入介质：$(du -h "$ASSETS/p1.img" | cut -f1) 分区镜像"
+else
+  echo "  ! 缺 build/install（先跑 scripts/08-install-assets.sh），本次 ISO 不含安装器"
+fi
+
 # 两台机器内核命令行可以不一样，所以做成菜单：
 #   默认项 = 串口 + fb 控制台（物理机接显示器/串口都能看）
 #   安全项 = 强制 base 后端（老 CPU 或 GPU 后端崩了时的救命入口）
@@ -53,12 +64,23 @@ menuentry "AgentOS (debug: serial shell + verbose engine)" {
     linux /boot/agentos/vmlinuz console=ttyS0,115200 AGO_SHELL=1 AGO_ENGINE_LOG=console AGO_ENGINE_WAIT=1800000
     initrd /boot/agentos/initramfs.cpio.gz
 }
+menuentry "Install AgentOS to disk (wipes first hard disk)" {
+    set gfxpayload=1024x768x24
+    linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_INSTALL=auto AGO_INSTALL_SRC=/dev/sr0
+    initrd /boot/agentos/initramfs.cpio.gz
+}
 menuentry "AgentOS (demo: auto-type nihao and ask)" {
     set gfxpayload=1024x768x24
     linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_SKIP_PROBE=1 AGO_VKBD=nihao,spc,enter AGO_ENGINE_WAIT=1800000
     initrd /boot/agentos/initramfs.cpio.gz
 }
 EOF
+
+# DEFAULT=<n> 指定默认菜单项：3 = 装到磁盘（做无人值守安装盘时就靠它，
+# 也避免了"5 秒倒计时内键鼠注入"这类无法脚本化的验证）
+DEFAULT=${DEFAULT:-0}
+sed -i "s/^set default=.*/set default=$DEFAULT/" "$WORK/iso/boot/grub/grub.cfg"
+echo "  默认菜单项 = $DEFAULT"
 
 echo "[2/4] grub-mkrescue（BIOS eltorito + x86_64-efi 同时打进去）"
 grub-mkrescue -o "$OUT" "$WORK/iso" 2>&1 | tail -3

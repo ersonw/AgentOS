@@ -9,6 +9,8 @@
 #include "agentos.h"
 #include "ui.h"
 #include "engine.h"
+#include "install.h"
+#include <sys/reboot.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -287,43 +289,117 @@ static void vkbd_emit(int fd, const char *spec)
     logline("vkbd: 已注入 %s", spec);
 }
 
-static void load_kernel_modules(void)
+/* 内核模块加载：按 modules.dep 递归解依赖，不写死顺序。
+ * 早先手写 insmod 顺序在 virtio_pci 上翻车（缺 virtio_pci_modern_dev/legacy_dev → unknown symbol），
+ * 说明依赖必须由 dep 文件决定，而不是靠人记住。 */
+static char *g_dep;
+static int g_dep_loaded, g_mod_ok, g_mod_total;
+
+static void dep_load(void)
 {
+    if (g_dep_loaded) return;
+    g_dep_loaded = 1;
     struct utsname u;
     if (uname(&u) != 0) return;
-    static const struct { const char *file, *name; } mods[] = {
-        { "drivers/usb/common/usb-common.ko",   "usb_common" },
-        { "drivers/usb/core/usbcore.ko",      "usbcore" },
-        { "drivers/usb/host/xhci-hcd.ko",     "xhci_hcd" },
-        { "drivers/usb/host/xhci-pci.ko",     "xhci_pci" },
-        { "drivers/hid/hid.ko",               "hid" },
-        { "drivers/hid/usbhid/usbhid.ko",     "usbhid" },
-        { "drivers/input/evdev.ko",           "evdev" },
-        { "drivers/input/misc/uinput.ko",     "uinput" },
-        { NULL, NULL }
-    };
-    int ok = 0, total = 0;
-    for (int i = 0; mods[i].file; i++) {
-        char path[256];
-        snprintf(path, sizeof(path), "/lib/modules/%s/kernel/%s", u.release, mods[i].file);
-        if (access(path, R_OK) != 0) continue;
-        total++;
-        char sysp[96];
-        snprintf(sysp, sizeof(sysp), "/sys/module/%s", mods[i].name);
-        if (access(sysp, F_OK) == 0) { ok++; continue; }        /* 已是内建或已加载 */
-        char cmd[400];
-        snprintf(cmd, sizeof(cmd), "insmod %s > /tmp/.mod 2>&1", path);
-        system(cmd);
-        if (access(sysp, F_OK) == 0) {
-            ok++;
-            logline("module %s ok", mods[i].name);
-        } else {
-            FILE *mf = fopen("/tmp/.mod", "r");
-            char ml[200] = "?";
-            if (mf) { if (!fgets(ml, sizeof(ml), mf)) ml[0] = 0; fclose(mf); }
-            logline("module %s FAILED: %s", mods[i].name, ml);
-            unlink("/tmp/.mod");
+    char p[256];
+    snprintf(p, sizeof(p), "/lib/modules/%s/modules.dep", u.release);
+    FILE *f = fopen(p, "r");
+    if (!f) { logline("modules.dep 不存在（%s）", p); return; }
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    if (n <= 0) { fclose(f); return; }
+    g_dep = malloc((size_t)n + 1);
+    if (g_dep && fread(g_dep, 1, (size_t)n, f) == (size_t)n) g_dep[n] = 0;
+    else { free(g_dep); g_dep = NULL; }
+    fclose(f);
+}
+
+static int mod_is_loaded(const char *file)
+{
+    const char *base = strrchr(file, '/');
+    base = base ? base + 1 : file;
+    char name[64];
+    snprintf(name, sizeof(name), "%s", base);
+    char *dot = strstr(name, ".ko");
+    if (dot) dot[0] = 0;
+    /* 模块名里的 '-' 在 /sys/module 下是 '_' */
+    for (char *c = name; *c; c++) if (*c == '-') *c = '_';
+    char sysp[128];
+    snprintf(sysp, sizeof(sysp), "/sys/module/%s", name);
+    return access(sysp, F_OK) == 0;
+}
+
+/* file 形如 "drivers/block/virtio_blk.ko"；返回 1=可用（已加载或加载成功） */
+static int load_module(const char *file, int depth)
+{
+    if (depth > 6) return 0;
+    if (mod_is_loaded(file)) return 1;
+    struct utsname u;
+    if (uname(&u) != 0) return 0;
+    char path[256];
+    snprintf(path, sizeof(path), "/lib/modules/%s/kernel/%s", u.release, file);
+    if (access(path, R_OK) != 0) return 0;          /* 镜像里没这个模块：交给上层报缺 */
+
+    dep_load();
+    if (g_dep) {
+        char key[300];
+        snprintf(key, sizeof(key), "kernel/%s:", file);
+        char *line = strstr(g_dep, key);
+        if (line) {
+            char *nl = strchr(line, '\n');
+            char buf[1024];
+            size_t ln = nl ? (size_t)(nl - line) : strlen(line);
+            if (ln >= sizeof(buf)) ln = sizeof(buf) - 1;
+            memcpy(buf, line, ln); buf[ln] = 0;
+            char *save = NULL;
+            for (char *tok = strtok_r(buf, " \t", &save); tok; tok = strtok_r(NULL, " \t", &save)) {
+                if (strstr(tok, "kernel/") == tok) {
+                    char rel[256];
+                    snprintf(rel, sizeof(rel), "%s", tok + 7);   /* 去掉 "kernel/" */
+                    load_module(rel, depth + 1);
+                }
+            }
         }
+    }
+    if (mod_is_loaded(file)) return 1;
+    char cmd[420];
+    snprintf(cmd, sizeof(cmd), "insmod %s >/tmp/.mod 2>&1", path);
+    system(cmd);
+    if (mod_is_loaded(file)) return 1;
+    FILE *mf = fopen("/tmp/.mod", "r");
+    char ml[200] = "?";
+    if (mf) { if (!fgets(ml, sizeof(ml), mf)) ml[0] = 0; fclose(mf); ml[strcspn(ml, "\n")] = 0; }
+    unlink("/tmp/.mod");
+    logline("module %s FAILED: %.160s", file, ml);
+    return 0;
+}
+
+static void load_kernel_modules(void)
+{
+    static const char *want[] = {
+        "drivers/input/evdev.ko", "drivers/input/misc/uinput.ko",
+        "drivers/hid/hid.ko", "drivers/hid/usbhid/usbhid.ko",
+        "drivers/usb/host/xhci-hcd.ko", "drivers/usb/host/xhci-pci.ko",
+        "drivers/usb/host/ehci-hcd.ko", "drivers/usb/host/ehci-pci.ko",
+        /* 存储：装机器要看见 SATA/NVMe 盘与 virtio 盘 */
+        "drivers/ata/libata.ko", "drivers/ata/libahci.ko", "drivers/ata/ahci.ko",
+        "drivers/virtio/virtio_pci.ko", "drivers/block/virtio_blk.ko",
+        "drivers/nvme/host/nvme-core.ko", "drivers/nvme/host/nvme.ko",
+        /* 安装介质：光驱 + iso9660 */
+        "drivers/scsi/sr_mod.ko", "fs/isofs/isofs.ko",
+        /* 磁盘上的 squashfs 根（后续版本用） */
+        "fs/squashfs/squashfs.ko", "drivers/block/loop.ko",
+        NULL
+    };
+    int total = 0, ok = 0;
+    for (int i = 0; want[i]; i++) {
+        struct utsname u;
+        if (uname(&u) != 0) return;
+        char path[256];
+        snprintf(path, sizeof(path), "/lib/modules/%s/kernel/%s", u.release, want[i]);
+        if (access(path, R_OK) != 0 && !mod_is_loaded(want[i])) continue;
+        total++;
+        if (load_module(want[i], 0)) { ok++; logline("module %s ok", want[i]); }
+        else                          logline("module %s 不可用", want[i]);
     }
     if (total) logline("modules %d/%d loaded", ok, total);
     else       logline("modules none in image（PS/2 & VESA 仍可用）");
@@ -691,6 +767,130 @@ int main(int argc, char **argv)
     }
 
     load_kernel_modules();
+
+    /* ---- 装机模式：AGO_INSTALL=<目标盘|auto>，资产从安装介质读 ----
+     * 真机上就是菜单里选 "Install AgentOS to disk"。介质既可以是光驱（/dev/sr0），
+     * 也可以是 dd 了本 ISO 的 U 盘（iso9660 挂在 /dev/sdb 上一样能读），所以先"找介质"，
+     * 再挑目标盘——顺序反过来会把 U 盘当成安装目标。 */
+    if (getenv("AGO_INSTALL")) {
+        char *tgt = NULL;
+        char medium[96] = "";
+        char assets[512] = "/install/boot/install";
+        int mounted = 0;
+
+        mkdir("/install", 0755);
+        /* 先把"这台机器到底有哪些块设备"打进日志：装机失败时第一现场就在这里 */
+        {
+            DIR *bd0 = opendir("/sys/block");
+            struct dirent *be0;
+            while (bd0 && (be0 = readdir(bd0))) {
+                if (be0->d_name[0] == '.') continue;
+                char szp[160], devp[96]; long long secs = 0;
+                snprintf(szp, sizeof(szp), "/sys/block/%s/size", be0->d_name);
+                FILE *sf = fopen(szp, "r"); if (sf) { if (fscanf(sf, "%lld", &secs) != 1) secs = 0; fclose(sf); }
+                snprintf(devp, sizeof(devp), "/dev/%s", be0->d_name);
+                logline("装机: 块设备 %-10s %6lld MB  节点%s", be0->d_name, secs * 512 / 1048576,
+                        access(devp, F_OK) == 0 ? "有" : "无");
+            }
+            if (bd0) closedir(bd0);
+        }
+        const char *src = getenv("AGO_INSTALL_SRC");   /* 可选：强制指定介质 */
+        if (src && !strncmp(src, "/dev/", 5)) {
+            if (mount(src, "/install", "iso9660", MS_RDONLY, NULL) == 0) {
+                char f[128]; snprintf(f, sizeof(f), "/install/boot/install/p1.img");
+                if (access(f, R_OK) == 0) { mounted = 1; snprintf(medium, sizeof(medium), "%s", src); }
+                else { umount("/install"); logline("装机: %s 上没有安装资产", src); }
+            } else logline("装机: 挂载指定介质 %s 失败 (%s)", src, strerror(errno));
+        }
+        if (!mounted) {
+            DIR *bd = opendir("/sys/block");
+            struct dirent *be;
+            while (bd && (be = readdir(bd)) && !mounted) {
+                const char *n = be->d_name;
+                if (n[0] == '.' || !strncmp(n, "lo", 2) || !strncmp(n, "ram", 3)) continue;
+                char dev[96], f[160];
+                /* 整盘（sb）与第一分区（sb1）都试：dd 出来的 U 盘两种布局都常见 */
+                for (int k = 0; k < 2 && !mounted; k++) {
+                    snprintf(dev, sizeof(dev), "/dev/%s%s", n, k ? "1" : "");
+                    if (k && access(dev, F_OK) != 0) continue;
+                    errno = 0;
+                    if (mount(dev, "/install", "iso9660", MS_RDONLY, NULL) != 0) {
+                        logline("装机: 挂 %s 失败 errno=%d (%s)", dev, errno, strerror(errno));
+                        continue;
+                    }
+                    snprintf(f, sizeof(f), "/install/boot/install/p1.img");
+                    if (access(f, R_OK) == 0) { mounted = 1; snprintf(medium, sizeof(medium), "%s", dev); }
+                    else umount("/install");
+                }
+            }
+            if (bd) closedir(bd);
+        }
+        if (!mounted) {
+            /* 取证：直接读 /dev/sr0 第 16 扇区（ISO9660 PVD 应含 "CD001"），
+             * 分清是"块设备打不开"还是"isofs 挂不上"——errno=19 两者都可能。 */
+            int f = open("/dev/sr0", O_RDONLY);
+            if (f >= 0) {
+                char buf[2048];
+                ssize_t r = pread(f, buf, sizeof(buf), 16 * 2048);
+                logline("装机: 读 /dev/sr0@16 扇区 = %zd，标识 %.5s", r, r == 2048 ? buf + 1 : "(短读)");
+                close(f);
+            } else logline("装机: 打不开 /dev/sr0 (%s)", strerror(errno));
+        }
+        if (mounted) logline("装机: 介质 = %s（iso9660）", medium);
+        else         logline("装机: 没找到带安装资产的介质（试过全部块设备）");
+
+        char *arg = getenv("AGO_INSTALL");
+        char auto_dev[64] = "";
+        if (!strcmp(arg, "auto")) {
+            /* 目标盘：第一个 ≥100MB 的真硬盘，且不是刚挂上的介质 */
+            DIR *bd = opendir("/sys/block");
+            struct dirent *be;
+            while (bd && (be = readdir(bd))) {
+                const char *n = be->d_name;
+                if (!strncmp(n, "lo", 2) || strstr(n, "rom") || !strncmp(n, "ram", 3)) continue;
+                if (strncmp(n, "vd", 2) && strncmp(n, "sd", 2) && strncmp(n, "nvme", 4) && strncmp(n, "hd", 2)) continue;
+                char dev[96], szp[160];
+                snprintf(dev, sizeof(dev), "/dev/%s", n);
+                if (medium[0] && !strcmp(dev, medium)) continue;
+                snprintf(szp, sizeof(szp), "/sys/block/%s/size", n);
+                FILE *sf = fopen(szp, "r"); long long secs = 0;
+                if (sf) { if (fscanf(sf, "%lld", &secs) != 1) secs = 0; fclose(sf); }
+                if (secs < 200000) continue;
+                snprintf(auto_dev, sizeof(auto_dev), "%s", dev);
+                logline("装机: auto 选中 %s（%lld MB）", auto_dev, secs * 512 / 1048576);
+                break;
+            }
+            if (bd) closedir(bd);
+            tgt = auto_dev[0] ? auto_dev : NULL;
+            if (!tgt) logline("装机: auto 没找到可用硬盘");
+        } else {
+            tgt = arg;
+        }
+
+        logline("装机: 目标 %s，资产 %s", tgt ? tgt : "(无)", assets);
+        int rc = tgt ? install_to_disk(tgt, assets) : -1;
+        logline("装机: %s (rc=%d)", rc == 0 ? "成功" : "失败", rc);
+        if (rc == 0) {
+            sync(); sync();
+            DIR *bd = opendir("/sys/block");
+            struct dirent *be; int n1 = 0;
+            while (bd && (be = readdir(bd))) {
+                if (be->d_name[0] == '.') continue;
+                if (strstr(be->d_name, "1") == NULL && strncmp(be->d_name, "vd", 2) && strncmp(be->d_name, "sd", 2)) continue;
+                char p[96]; snprintf(p, sizeof(p), "/dev/%s1", be->d_name);
+                if (access(p, F_OK) == 0) { logline("装机: 新分区就绪 %s", p); n1++; }
+            }
+            if (bd) closedir(bd);
+            if (!n1) logline("装机: 内核没看到新分区（BLKRRPART 可能被占用）");
+        }
+        if (!getenv("AGO_INSTALL_REBOOT") || strcmp(getenv("AGO_INSTALL_REBOOT"), "0") != 0) {
+            logline("装机: 重启进磁盘");
+            if (mounted) umount("/install");
+            sync();
+            reboot(RB_AUTOBOOT);
+            sleep(3);
+        }
+    }
 
     /* 验证用：先造虚拟键盘并按键，事件由内核投递给 evdev */
     const char *vk = getenv("AGO_VKBD");

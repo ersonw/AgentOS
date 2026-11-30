@@ -64,15 +64,55 @@ sudo cp -L /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$TINY/lib/" 2>/dev/null |
 KREL=${KREL:-6.1.0-50-amd64}
 KMOD=${KMOD:-/home/user/agentos/rootfs/lib/modules}
 if [ -d "$KMOD/$KREL" ]; then
-  echo "装内核模块（evdev / usbhid / xhci）"
-  for f in drivers/input/evdev.ko drivers/input/misc/uinput.ko drivers/hid/hid.ko drivers/hid/usbhid/usbhid.ko \
-           drivers/usb/core/usbcore.ko drivers/usb/common/usb-common.ko \
-           drivers/usb/host/xhci-hcd.ko drivers/usb/host/xhci-pci.ko \
-           drivers/usb/host/ehci-hcd.ko drivers/usb/host/ehci-pci.ko; do
+  echo "装内核模块（依赖按 modules.dep 闭合，不靠手写顺序）"
+  # 需要的模块（顶层），依赖闭包由 python 读 modules.dep 算出来，缺一个 insmod 就 unknown symbol
+  MODLIST=$(python3 - "$KMOD/$KREL/modules.dep" <<'PYEOF'
+import sys
+want = """drivers/input/evdev
+drivers/input/misc/uinput
+drivers/hid/hid
+drivers/hid/usbhid/usbhid
+drivers/usb/host/xhci-hcd
+drivers/usb/host/xhci-pci
+drivers/usb/host/ehci-hcd
+drivers/usb/host/ehci-pci
+drivers/ata/libata
+drivers/ata/libahci
+drivers/ata/ahci
+drivers/virtio/virtio_pci
+drivers/virtio/virtio_pci_modern_dev
+drivers/virtio/virtio_pci_legacy_dev
+drivers/block/virtio_blk
+drivers/nvme/host/nvme-core
+drivers/nvme/host/nvme
+drivers/scsi/sr_mod
+drivers/cdrom/cdrom
+fs/isofs/isofs
+fs/squashfs/squashfs
+drivers/block/loop""".split()
+deps = {}
+for line in open(sys.argv[1]):
+    left, _, right = line.partition(':')
+    deps[left.strip()] = right.split()
+seen, out = set(), []
+def walk(m):
+    if m in seen: return
+    seen.add(m)
+    for d in deps.get(m, []):
+        walk(d)
+    out.append(m)
+for w in want:
+    walk('kernel/' + w + '.ko')
+print('\n'.join(o[len('kernel/'):] for o in out))
+PYEOF
+)
+  for f in $MODLIST; do
     src="$KMOD/$KREL/kernel/$f"
     if [ -f "$src" ]; then
       sudo mkdir -p "$TINY/lib/modules/$KREL/kernel/$(dirname "$f")"
       sudo cp -L "$src" "$TINY/lib/modules/$KREL/kernel/$f"
+    else
+      echo "  ! 源里没有 $f（跳过）"
     fi
   done
   sudo cp -L "$KMOD/$KREL/modules.dep" "$TINY/lib/modules/$KREL/" 2>/dev/null || true
