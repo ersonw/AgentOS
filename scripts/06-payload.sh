@@ -57,6 +57,23 @@ for so in "$OUT/bin"/libggml-cpu*.so* "$OUT/bin"/libggml-base*.so*; do
 done
 cp -f "$OUT/bin/libggml.so"* "$OUT/lib/backends/base/" 2>/dev/null || true
 
+# 2a) AVX2 / AVX-512 的 libggml-cpu：03-engine.sh 编好的变体，以前根本没进 payload，
+#     于是 hw_pick_backend 在真机上永远落到 base（槽点：好 CPU 跑基线速度）。
+#     每个变体目录自带一份，RPATH 一律 $ORIGIN，GGML_BACKEND_PATH 指过去就能独立解析。
+pack_variant() {
+    local name=$1 srcdir=$2
+    local so="$srcdir/libggml-cpu.so.1.1.1"
+    if [ ! -f "$so" ]; then echo "!! 缺 $so，跳过 $name 变体"; return 0; fi
+    mkdir -p "$OUT/lib/backends/$name"
+    cp -f "$srcdir"/libggml-cpu.so* "$OUT/lib/backends/$name"/
+    for f in "$OUT/lib/backends/$name"/*.so*; do
+        patchelf --set-rpath '$ORIGIN' "$f" 2>/dev/null || true
+    done
+    echo "-- 变体 $name: $(basename "$(readlink -f "$OUT/lib/backends/$name/libggml-cpu.so.1.1.1")") $(stat -c%s "$OUT/lib/backends/$name/libggml-cpu.so.1.1.1") B"
+}
+pack_variant avx2   "${VARIANT_AVX2:-/home/user/agentos/llama.cpp/build-avx2/bin}"
+pack_variant avx512 "${VARIANT_AVX512:-/home/user/agentos/llama.cpp/build-avx512/bin}"
+
 # 2b) TLS 下载工具：https 上的 GGUF（HF 等）只能靠有 TLS 栈的客户端拉。
 #     镜像自带的 busybox 1.30.1 wget 实测在 guest 里必 SIGSEGV（账本 E65），
 #     这里 vendor 一份静态 musl curl（自带 OpenSSL），并附带 Mozilla CA 包。

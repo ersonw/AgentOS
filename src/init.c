@@ -1298,6 +1298,20 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
         int pn = pe ? atoi(pe) : 18765;
         logline("engine ready pid=%d port=%d backend=%s", g_ep.pid, pn,
                 getenv("GGML_BACKEND_PATH") ? getenv("GGML_BACKEND_PATH") : "-");
+        /* 真凭实据：从引擎进程自己的 /proc/<pid>/maps 里读出它实际加载的 libggml-cpu。
+         * 光设 GGML_BACKEND_PATH 是没用的 —— payload 的 libggml.so 是 link-time NEEDED
+         * 依赖 libggml-cpu.so.1，动态链接器只认 LD_LIBRARY_PATH/RPATH 的目录顺序。 */
+        char mp[64]; snprintf(mp, sizeof(mp), "/proc/%d/maps", (int)g_ep.pid);
+        FILE *mf = fopen(mp, "r");
+        if (mf) { char ln[512], found[300] = "-";
+            while (fgets(ln, sizeof(ln), mf)) {
+                char *q = strstr(ln, "libggml-cpu.so.1");
+                if (q) { char *sp = q; while (sp > ln && sp[-1] != ' ') sp--;
+                    char *e = ln + strlen(ln); while (e > ln && (e[-1] == '\n' || e[-1] == ' ')) e--;
+                    if (*sp) { snprintf(found, sizeof(found), "%.*s", (int)(e - sp), sp); break; } } }
+            fclose(mf);
+            logline("engine 实载 libggml-cpu: %s", found);
+        }
       } }
     g_ep_ready = 1;
 
