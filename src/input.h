@@ -21,6 +21,30 @@ int  input_rescan_keyboards(kbd_t *arr, int *count, int max);
 /* 把所有 /dev/input/event* 的名字与"是否键盘"打一行日志（取证用） */
 void input_log_devices(void);
 
+/* ---- 鼠标 / 触摸（evdev）---- */
+#define MOUSE_MAX 2
+
+typedef struct {
+    int  fd;
+    char name[64];
+    char path[64];
+    int  isabs;            /* 1 = 绝对坐标（usb-tablet/触摸屏），0 = 相对（usb-mouse） */
+    int  minx, maxx, miny, maxy;   /* 绝对值设备的物理量程（EVIOCGABS） */
+} mouse_t;
+
+typedef struct {
+    int dx, dy;            /* 相对位移累计 */
+    int ax, ay, have_abs;  /* 绝对坐标（原始量程） */
+    int left;              /* 左键按下（1 = 本次有按下事件） */
+} mouse_ev_t;
+
+/* 打开所有"是鼠标/触摸"的结点；返回个数，每个新打开的打一行日志 */
+int  input_bind_mice(mouse_t *arr, int max);
+/* 热插拔补扫，策略同键盘 */
+int  input_rescan_mice(mouse_t *arr, int *count, int max);
+/* 取一个鼠标的累计事件；返回 1 = 有事件（*ev 已填） */
+int  input_poll_mouse(mouse_t *m, mouse_ev_t *ev);
+
 int           input_poll_key(kbd_t *kb);                          /* 返回 KEY_* 或 0 */
 unsigned char input_key_char(int code);                           /* 键码 -> ASCII 或 0 */
 int           input_char_key(char c);                             /* ASCII -> 键码 或 0 */

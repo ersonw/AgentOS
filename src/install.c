@@ -127,9 +127,21 @@ int install_to_disk(const char *dev, const char *assets)
         close(fd); return -2;
     }
 
+    /* p3 = 装完 p2 之后剩下的全部空间（对齐 1MB，末尾留 1MB 给云平台）。
+     * 装机时只写"空分区 + 标记扇区"，真正的 ext4 在首次启动时用 mke2fs 建，
+     * 因为 500GB 的盘在安装器里造不出同尺寸镜像（也浪费时间）。 */
+    unsigned p3start = 0, p3sec = 0;
+    if (cap) {
+        long long tail = (long long)cap / SECTOR - 2048;      /* 末尾留 1MB */
+        if (tail - (long long)need / SECTOR >= 2048) {        /* 剩余 >= 1MB 才建 */
+            p3start = p2start + p2sec;
+            p3sec = (unsigned)(tail - (long long)p3start + 1);
+        }
+    }
+
     long long t0 = now_ms();
 
-    /* ---- 1. MBR：boot.img + 两条分区项 ---- */
+    /* ---- 1. MBR：boot.img + 三条分区项 ---- */
     unsigned char mbr[SECTOR];
     int f = open(bp, O_RDONLY);
     if (f < 0 || read(f, mbr, SECTOR) != (ssize_t)SECTOR) {
@@ -151,6 +163,15 @@ int install_to_disk(const char *dev, const char *assets)
     lba2chs(p2start + p2sec - 1, e2 + 5);
     memcpy(e2 + 8, &p2start, 4);
     memcpy(e2 + 12, &p2sec, 4);
+    if (p3sec) {
+        unsigned char *e3 = e + 32;
+        e3[0] = 0x00;
+        lba2chs(p3start, e3 + 1);
+        e3[4] = 0x83;                             /* Linux：ext4 数据分区 */
+        lba2chs(p3start + p3sec - 1, e3 + 5);
+        memcpy(e3 + 8, &p3start, 4);
+        memcpy(e3 + 12, &p3sec, 4);
+    }
     mbr[510] = 0x55; mbr[511] = 0xAA;
     if (write_full(fd, mbr, SECTOR, 0) != 0) {
         fprintf(stderr, "install: 写 MBR 失败: %s\n", strerror(errno)); close(fd); return -3;
@@ -169,6 +190,18 @@ int install_to_disk(const char *dev, const char *assets)
         if (r != 0) { fprintf(stderr, "install: 写 core.img 失败\n"); close(fd); return -3; }
     }
     fprintf(stderr, "install: MBR + core.img(%lld B) 就位\n", cisz);
+
+    /* ---- 2.5 p3 标记扇区：首次启动只看这个魔数才敢格式化 ---- */
+    if (p3sec) {
+        unsigned char mk[SECTOR];
+        memset(mk, 0, sizeof(mk));
+        memcpy(mk, "AGENTOS-DATA-P3", 15);
+        if (write_full(fd, mk, SECTOR, (long long)p3start * SECTOR) != 0) {
+            fprintf(stderr, "install: 写 p3 标记失败\n"); close(fd); return -3;
+        }
+        fprintf(stderr, "install: p3 数据分区 LBA %u 起，%u 扇区（%.1f GB，ext4 首次启动格式化）\n",
+                p3start, p3sec, (double)p3sec * SECTOR / 1e9);
+    }
 
     /* ---- 3. p1（启动分区）与 p2（squashfs 根）逐块铺开 ---- */
     if (copy_at(fd, p1, (long long)PART_START * SECTOR, "p1", t0) < 0) { close(fd); return -3; }
@@ -206,6 +239,12 @@ int install_to_disk(const char *dev, const char *assets)
                 fprintf(stderr, "install: 校验失败：p2 首扇区不是 squashfs（%02x %02x %02x %02x）\n",
                         chk[0], chk[1], chk[2], chk[3]); bad = 1;
             } else fprintf(stderr, "install: p2 首扇区 squashfs 魔数 ok（%c%c%c%c）\n", chk[0], chk[1], chk[2], chk[3]);
+        }
+        if (p3sec) {
+            if (pread(fd, chk, SECTOR, (long long)p3start * SECTOR) != (ssize_t)SECTOR) bad = 1;
+            else if (memcmp(chk, "AGENTOS-DATA-P3", 15) != 0) {
+                fprintf(stderr, "install: 校验失败：p3 标记扇区不对\n"); bad = 1;
+            } else fprintf(stderr, "install: p3 标记扇区回读 ok（%u 扇区）\n", p3sec);
         }
         if (pread(fd, chk, SECTOR, SECTOR) != (ssize_t)SECTOR) bad = 1;
         else fprintf(stderr, "install: core.img 首扇区回读 ok（%02x）\n", chk[0]);

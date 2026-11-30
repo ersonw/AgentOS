@@ -140,6 +140,127 @@ int input_poll_key(kbd_t *kb)
     return v;
 }
 
+/* ================= 鼠标 / 触摸 ================= */
+
+static int has_rel(int fd, int code)
+{
+    unsigned char bits[(REL_MAX + 7) / 8] = {0};
+    if (ioctl(fd, EVIOCGBIT(EV_REL, sizeof(bits)), bits) < 0) return 0;
+    return (bits[code / 8] >> (code % 8)) & 1;
+}
+
+static int has_abs(int fd, int code)
+{
+    unsigned char bits[(ABS_MAX + 7) / 8] = {0};
+    if (ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(bits)), bits) < 0) return 0;
+    return (bits[code / 8] >> (code % 8)) & 1;
+}
+
+/* 是真鼠标：要么有相对 X/Y 且能按键，要么有绝对 X/Y（触摸屏/数位板） */
+static int is_mouse(int fd)
+{
+    if (is_keyboard(fd)) return 0;                 /* 键盘不抢 */
+    if (has_rel(fd, REL_X) && has_rel(fd, REL_Y)) return 1;
+    if (has_abs(fd, ABS_X) && has_abs(fd, ABS_Y) && has_key(fd, BTN_LEFT)) return 1;
+    if (has_abs(fd, ABS_MT_POSITION_X) && has_abs(fd, ABS_MT_POSITION_Y)) return 1;
+    return 0;
+}
+
+static int mouse_try_open(mouse_t *m, const char *path, int quiet)
+{
+    memset(m, 0, sizeof(*m));
+    m->fd = -1;
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) { if (!quiet) logline("mouse: %s 打不开 errno=%d", path, errno); return -1; }
+    char name[80] = "?";
+    ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
+    if (!is_mouse(fd)) {
+        if (!quiet) logline("mouse: %s [%s] 不是鼠标（无 REL_X/Y 也无 ABS_X/Y），跳过", path, name);
+        close(fd);
+        return -1;
+    }
+    m->fd = fd;
+    m->isabs = has_abs(fd, ABS_X) || has_abs(fd, ABS_MT_POSITION_X);
+    if (m->isabs) {
+        struct input_absinfo ai;
+        int ax = has_abs(fd, ABS_X) ? ABS_X : ABS_MT_POSITION_X;
+        int ay = has_abs(fd, ABS_Y) ? ABS_Y : ABS_MT_POSITION_Y;
+        m->minx = m->miny = 0; m->maxx = m->maxy = 32767;
+        if (ioctl(fd, EVIOCGABS(ax), &ai) == 0) { m->minx = ai.minimum; m->maxx = ai.maximum; }
+        if (ioctl(fd, EVIOCGABS(ay), &ai) == 0) { m->miny = ai.minimum; m->maxy = ai.maximum; }
+    }
+    snprintf(m->name, sizeof(m->name), "%s", name);
+    snprintf(m->path, sizeof(m->path), "%s", path);
+    return 0;
+}
+
+static int mpath_busy(mouse_t *arr, int count, const char *path)
+{
+    for (int i = 0; i < count; i++) if (!strcmp(arr[i].path, path)) return 1;
+    return 0;
+}
+
+int input_bind_mice(mouse_t *arr, int max)
+{
+    for (int i = 0; i < max; i++) { memset(&arr[i], 0, sizeof(arr[i])); arr[i].fd = -1; }
+    glob_t g;
+    int count = 0;
+    if (glob("/dev/input/event*", 0, NULL, &g) != 0) return 0;
+    for (size_t i = 0; i < g.gl_pathc && count < max; i++) {
+        if (mouse_try_open(&arr[count], g.gl_pathv[i], 0) == 0) {
+            logline("mouse[%d] ok [%s] %s %s range=%d..%d/%d..%d", count, arr[count].name,
+                    arr[count].path, arr[count].isabs ? "绝对" : "相对",
+                    arr[count].minx, arr[count].maxx, arr[count].miny, arr[count].maxy);
+            count++;
+        }
+    }
+    globfree(&g);
+    return count;
+}
+
+int input_rescan_mice(mouse_t *arr, int *count, int max)
+{
+    if (*count >= max) return 0;
+    glob_t g;
+    int added = 0;
+    if (glob("/dev/input/event*", 0, NULL, &g) != 0) return 0;
+    for (size_t i = 0; i < g.gl_pathc && *count < max; i++) {
+        const char *p = g.gl_pathv[i];
+        if (mpath_busy(arr, *count, p)) continue;
+        if (mouse_try_open(&arr[*count], p, 1) == 0) {
+            logline("mouse[%d] 热插拔接入 [%s] %s %s", *count, arr[*count].name,
+                    arr[*count].path, arr[*count].isabs ? "绝对" : "相对");
+            (*count)++; added++;
+        }
+    }
+    globfree(&g);
+    return added;
+}
+
+int input_poll_mouse(mouse_t *m, mouse_ev_t *ev)
+{
+    if (m->fd < 0) return 0;
+    memset(ev, 0, sizeof(*ev));
+    struct input_event e[16];
+    ssize_t r = read(m->fd, e, sizeof(e));
+    if (r <= 0) return 0;
+    int any = 0;
+    for (size_t i = 0; i < (size_t)r / sizeof(e[0]); i++) {
+        if (e[i].type == EV_REL) {
+            if (e[i].code == REL_X) { ev->dx += e[i].value; any = 1; }
+            if (e[i].code == REL_Y) { ev->dy += e[i].value; any = 1; }
+        } else if (e[i].type == EV_ABS) {
+            if (e[i].code == ABS_X || e[i].code == ABS_MT_POSITION_X) { ev->ax = e[i].value; ev->have_abs = 1; any = 1; }
+            if (e[i].code == ABS_Y || e[i].code == ABS_MT_POSITION_Y) { ev->ay = e[i].value; ev->have_abs = 1; any = 1; }
+        } else if (e[i].type == EV_KEY && e[i].code == BTN_LEFT && e[i].value == 1) {
+            ev->left = 1; any = 1;
+        } else if (e[i].type == EV_KEY && e[i].code == BTN_TOUCH && e[i].value == 1) {
+            ev->left = 1; any = 1;              /* 触摸屏"按下"等价于左键 */
+        }
+    }
+    return any;
+}
+
 /* evdev 字母键码（注意不连续：A=30、B=48、Q=16、W=17、Z=44） */
 static const int kc_letter[26] = {
     30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,

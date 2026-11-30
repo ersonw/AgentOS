@@ -70,6 +70,13 @@ fs/fat/vfat
 fs/nls/nls_utf8
 fs/nls/nls_cp437
 fs/squashfs/squashfs
+lib/libcrc32c
+crypto/crc32c_generic
+crypto/crc32_generic
+arch/x86/crypto/crc32c-intel
+fs/mbcache
+fs/jbd2/jbd2
+fs/ext4/ext4
 drivers/block/loop""".split()
 deps = {}
 for line in open(sys.argv[1]):

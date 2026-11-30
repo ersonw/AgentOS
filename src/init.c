@@ -203,6 +203,8 @@ static void switch_to_real_root(char **argv)
     if (getenv("AGO_SWITCHED_ROOT")) return;          /* 已经切过：别再套娃 */
     char dev[128] = "";
     if (find_root_dev(dev, sizeof(dev)) != 0) return;  /* 没有磁盘系统：live 盘正常继续 */
+    if (!getenv("AGO_DATAPART_GROW") || strcmp(getenv("AGO_DATAPART_GROW"), "0"))
+        datapart_pregrow(dev);                          /* 盘变大就先扩分区（此刻还没挂任何分区） */
     if (mkdir("/newroot", 0755) != 0 && errno != EEXIST) {
         logline("switch_root: mkdir /newroot 失败 errno=%d", errno);
         return;
@@ -542,6 +544,11 @@ static void load_kernel_modules(void)
          * 内核 CONFIG_NLS_DEFAULT="utf8" 而 CONFIG_NLS_UTF8=m：nls_utf8 没加载时
          * vfat 的 mount 直接 EINVAL（本轮实测 errno=22），不是分区坏了 */
         "fs/fat/fat.ko", "fs/fat/vfat.ko", "fs/nls/nls_utf8.ko", "fs/nls/nls_cp437.ko",
+        /* ext4 开了 metadata_csum，没有 crc32c 驱动会报
+         * "EXT4-fs: Cannot load crc32c driver" 而挂载失败（本轮实测） */
+        "lib/libcrc32c.ko", "crypto/crc32c_generic.ko", "crypto/crc32_generic.ko",
+        "arch/x86/crypto/crc32c-intel.ko",
+        "fs/mbcache.ko", "fs/jbd2/jbd2.ko", "fs/ext4/ext4.ko",
         /* 6.1 里 hid.ko 只是核心，真正把 USB HID 键鼠绑成 input 设备的是 hid-generic.ko：
          * 少了它，usb-kbd 插着也看不到 /dev/input/event*（本轮实测就是这个） */
         "drivers/hid/hid.ko", "drivers/hid/hid-generic.ko", "drivers/hid/usbhid/usbhid.ko",
@@ -1108,6 +1115,10 @@ int main(int argc, char **argv)
     audit_init(&ag.audit);
     /* 审计链落盘：/var/agent 在数据分区上就持久，否则退回内存 */
     {
+        char rd[128];
+        if (find_root_dev(rd, sizeof(rd)) == 0) datapart_setup(rd);
+    }
+    {
         const char *logp = "/var/agent/audit.log";
         if (access("/var/agent", F_OK) != 0) mkdir("/var/agent", 0755);
         if (audit_open_log(logp) == 0) logline("audit: 落盘 %s", logp);
@@ -1168,6 +1179,14 @@ int main(int argc, char **argv)
         logline("keys replay done hist=%d", ui.hist.n);
     }
 
+
+    /* ---- 鼠标：多鼠标/触摸屏，光标是软件光标（12x16，save-under 还原） ---- */
+    static mouse_t mice[MOUSE_MAX];
+    int nmouse = input_bind_mice(mice, MOUSE_MAX);
+    if (nmouse > 0) {
+        cursor_init(&fb, fb.w / 2, fb.h / 2);
+        logline("mouse ok %d 个指针设备，光标已显示", nmouse);
+    } else logline("mouse none（无指针设备：只用键盘）");
     /* ---- 真·对话框事件循环：键盘 → 输入法 → 引擎 → 渲染 ---- */
     if (nkbd > 0 && have_font) {
         ui_set_status(&ui, "就绪 - 回车发送 %s", bwhy);
@@ -1177,6 +1196,34 @@ int main(int argc, char **argv)
         unsigned long long tick = 0;
         for (;;) {
             int code = 0, src = -1;
+            /* 鼠标：移动光标 + 点「发送」按钮等价回车；点了别的地方就只记一行日志 */
+            if (nmouse > 0) {
+                for (int i = 0; i < nmouse; i++) {
+                    mouse_ev_t me;
+                    if (!input_poll_mouse(&mice[i], &me)) continue;
+                    if (me.dx || me.dy) cursor_move(&fb, cursor_x() + me.dx, cursor_y() + me.dy);
+                    if (me.have_abs) {
+                        const mouse_t *m = &mice[i];
+                        int mx = m->maxx > m->minx ? (me.ax - m->minx) * fb.w / (m->maxx - m->minx) : 0;
+                        int my = m->maxy > m->miny ? (me.ay - m->miny) * fb.h / (m->maxy - m->miny) : 0;
+                        cursor_move(&fb, mx, my);
+                    }
+                    if (me.left) {
+                        int hit = ui_send_button_hit(&fb, cursor_x() + 2, cursor_y() + 6);
+                        logline("mouse click at %d,%d dev=%d[%s] => %s", cursor_x(), cursor_y(), i,
+                                mice[i].name, hit ? "发送按钮" : "他处");
+                        if (hit) { code = KEY_ENTER; src = -1; break; }
+                    }
+                }
+                if ((tick % 660) == 0) {
+                    int madded;
+                    while ((madded = input_rescan_mice(mice, &nmouse, MOUSE_MAX)) > 0) {
+                        ui_set_status(&ui, "就绪 - 已接入 %d 指针设备", nmouse);
+                        ui_render(&fb, &tx, &ui);
+                        cursor_init(&fb, cursor_x(), cursor_y());
+                    }
+                }
+            }
             for (int i = 0; i < nkbd; i++) {
                 int c = input_poll_key(&kbs[i]);
                 if (c) { code = c; src = i; break; }   /* 多键盘：谁先给就算谁的，按键序不乱 */
@@ -1195,7 +1242,10 @@ int main(int argc, char **argv)
             if (getenv("AGO_KBD_DEBUG")) logline("key code=%d ascii=%d dev=%d[%s] pinyin=\"%s\"",
                                                  code, (int)input_key_char(code), src,
                                                  src >= 0 ? kbs[src].name : "?", ui.pinyin);
+            /* 整帧重绘会把光标盖掉：先还原底图，画完再贴回去 */
+            if (nmouse > 0) cursor_hide();
             key_dispatch(code, &ui, &ime, &fb, &tx, have_font, have_ime, &ascii_mode);
+            if (nmouse > 0) cursor_show();
         }
     }
 

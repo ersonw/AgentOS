@@ -16,6 +16,11 @@ SRC=${SRC_ENGINE:-/home/user/agentos/llama.cpp/build-base/bin}
 OUT=${1:-$ROOT/build/payload}
 
 echo "== 组装 payload =="
+# e2fsprogs：数据分区 p3 的「首次格式化」和「云主机扩容后原地长大」都要用到。
+# 不能依赖目标机装没装 e2fsprogs，所以连库一起带进来（glibc 由 payload/bin 的库提供）。
+E2SBIN=""
+for c in /usr/sbin/mke2fs /usr/sbin/resize2fs; do [ -x "$c" ] && E2SBIN="$E2SBIN $c"; done
+if [ -z "$E2SBIN" ]; then echo "!! 缺 mke2fs/resize2fs（apt install e2fsprogs），数据分区将无法创建/扩容"; fi
 mkdir -p "$OUT/bin" "$OUT/lib/backends/base" "$OUT/share"
 
 # payload/bin 就是安装后的 /opt/agentos/bin，必须放最新 PID1，
@@ -72,6 +77,20 @@ cat > "$OUT/lib/backends/manifest.json" <<JSON
   "engine": "llama-server /v1/chat/completions"
 }
 JSON
+
+# 1c) e2fsprogs 进 payload/sbin，并补齐它们自己的 .so（只补 payload/bin 里还没有的）
+mkdir -p "$OUT/sbin"
+for c in mke2fs resize2fs; do
+    src="/usr/sbin/$c"
+    [ -x "$src" ] || { echo "!! 缺 $src"; continue; }
+    cp -f "$src" "$OUT/sbin/$c"
+    patchelf --set-rpath '$ORIGIN/../bin' "$OUT/sbin/$c" 2>/dev/null || true
+    ldd "$src" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | while read -r lib; do
+        b=$(basename "$lib")
+        [ -e "$OUT/bin/$b" ] || cp -f "$lib" "$OUT/bin/$b"
+    done
+done
+ls -1 "$OUT/sbin" 2>/dev/null | tr '\n' ' '; echo
 
 echo "-- payload: $(du -sh "$OUT" | cut -f1)  $(find "$OUT" -type f | wc -l) 个文件"
 ls -1 "$OUT/bin" | head -8

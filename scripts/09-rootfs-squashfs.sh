@@ -26,6 +26,8 @@ sudo mkdir -p "$ROOT"/{bin,dev,proc,sys,tmp,etc,var/agent,opt/agentos/{bin,share
 sudo cp -a "$PAYLOAD/bin/." "$ROOT/opt/agentos/bin/"
 sudo cp -a "$PAYLOAD/share/." "$ROOT/opt/agentos/share/"
 sudo cp -a "$PAYLOAD/lib/." "$ROOT/opt/agentos/lib/" 2>/dev/null || true
+# e2fsprogs（mke2fs/resize2fs）：数据分区首次格式化与云主机扩容都要用
+[ -d "$PAYLOAD/sbin" ] && sudo cp -a "$PAYLOAD/sbin" "$ROOT/opt/agentos/" || echo "!! payload 里没有 sbin"
 
 echo "[2/4] PID1 与 busybox"
 sudo install -m 755 "$SRC/build/agent-init-static" "$ROOT/opt/agentos/bin/agent-init"

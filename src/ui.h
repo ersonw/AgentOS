@@ -43,5 +43,8 @@ void ui_set_status(ui_state_t *s, const char *fmt, ...);
 
 /* 渲染整帧到 fb（含状态栏、历史、输入区、候选条） */
 void ui_render(fb_t *fb, text_t *t, ui_state_t *s);
+/* 「发送」按钮矩形（与 draw_input 里的绘制保持同源）；返回 1 表示 (x,y) 命中 */
+void ui_send_button_rect(const fb_t *fb, int *bx, int *by, int *bw, int *bh);
+int  ui_send_button_hit(const fb_t *fb, int x, int y);
 
 #endif

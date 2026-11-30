@@ -1,0 +1,233 @@
+/* datapart.c — 数据分区（p3）的建立、挂载与扩容
+ *
+ * 为什么要单独一个分区：squashfs 根是只读的，审计/会话/模型缓存都要一块能写、
+ * 且能跟着磁盘长大的地方。p1 是 64MB 的 FAT32（放引导文件和一份兜底审计），
+ * p3 则是「装完盘剩下的全部空间」，装的是 ext4 —— 只有 ext4 能在云主机热扩容后
+ * 用 resize2fs 原地长大，FAT32 做不到。
+ *
+ * 装机时安装器会在 p3 的第一个扇区写 MAGIC；这里只在看到 MAGIC 且分区还没有
+ * 文件系统时才格式化，绝不去碰别人的分区（避免把用户已有数据格式化）。
+ */
+#define _GNU_SOURCE
+#include "agentos.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <sys/sysmacros.h>
+#include <sys/mount.h>
+#include <linux/fs.h>
+
+#define SECTOR        512
+#define MAGIC         "AGENTOS-DATA-P3"
+#define MKE2FS        "/opt/agentos/sbin/mke2fs"
+#define RESIZE2FS     "/opt/agentos/sbin/resize2fs"
+#define MNT           "/var/agent"
+
+static int run(char *const argv[], const char *what)
+{
+    pid_t pid = fork();
+    if (pid < 0) { logline("datapart: fork %s 失败 errno=%d", what, errno); return -1; }
+    if (pid == 0) { execv(argv[0], argv); _exit(127); }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+/* /dev/sda2 -> 盘 /dev/sda、分区名 sda；返回 0 = 识别成功 */
+static int split_dev(const char *rootdev, char *disk, size_t dcap, char *name, size_t ncap)
+{
+    snprintf(disk, dcap, "%s", rootdev);
+    size_t l = strlen(disk);
+    if (!l || disk[l-1] < '0' || disk[l-1] > '9') return -1;
+    disk[l-1] = 0;                                    /* /dev/sda */
+    const char *base = strrchr(disk, '/');
+    snprintf(name, ncap, "%s", base ? base + 1 : disk);
+    return 0;
+}
+
+static long long disk_sectors(const char *name)
+{
+    char p[128], buf[64] = {0};
+    snprintf(p, sizeof(p), "/sys/block/%s/size", name);
+    FILE *f = fopen(p, "r");
+    if (!f) return -1;
+    if (fscanf(f, "%63s", buf) != 1) { fclose(f); return -1; }
+    fclose(f);
+    return atoll(buf);
+}
+
+/* 读 MBR 第 idx 个分区项（0..3）：start/len（扇区） */
+static int mbr_get(const char *diskdev, int idx, unsigned *start, unsigned *len)
+{
+    int fd = open(diskdev, O_RDONLY);
+    if (fd < 0) return -1;
+    unsigned char m[SECTOR];
+    int ok = (pread(fd, m, SECTOR, 0) == (ssize_t)SECTOR) && m[510] == 0x55 && m[511] == 0xAA;
+    if (ok) {
+        memcpy(start, m + 446 + 16 * idx + 8, 4);
+        memcpy(len,   m + 446 + 16 * idx + 12, 4);
+    }
+    close(fd);
+    return ok ? 0 : -1;
+}
+
+/* 把第 idx 项长度改成 len（只改长度，起点与类型不动） */
+static int mbr_set_len(const char *diskdev, int idx, unsigned len)
+{
+    int fd = open(diskdev, O_RDWR);
+    if (fd < 0) return -1;
+    unsigned char m[SECTOR];
+    int ok = (pread(fd, m, SECTOR, 0) == (ssize_t)SECTOR) && m[510] == 0x55 && m[511] == 0xAA;
+    if (ok) {
+        memcpy(m + 446 + 16 * idx + 12, &len, 4);
+        ok = (pwrite(fd, m, SECTOR, 0) == (ssize_t)SECTOR);
+        fsync(fd);
+    }
+    close(fd);
+    return ok ? 0 : -1;
+}
+
+static int p3_has_magic(const char *p3)
+{
+    int fd = open(p3, O_RDONLY);
+    if (fd < 0) return 0;
+    unsigned char s[SECTOR];
+    int ok = pread(fd, s, SECTOR, 0) == (ssize_t)SECTOR && memcmp(s, MAGIC, strlen(MAGIC)) == 0;
+    close(fd);
+    return ok;
+}
+
+static int p3_has_ext(const char *p3)
+{
+    int fd = open(p3, O_RDONLY);
+    if (fd < 0) { logline("datapart: open %s 失败 errno=%d", p3, errno); return 0; }
+    unsigned char s[2048];
+    ssize_t rd = pread(fd, s, sizeof(s), 0);
+    int n = rd > (ssize_t)SECTOR ? 1 : 0;
+
+    int ok = 0;
+    if (n) {
+        /* ext 超级块在偏移 1024，魔数 0x53EF 于 +0x38 */
+        /* 小端读出来是 0xEF53（字节序 53 ef），不是 0x53EF —— 写反过一次，
+         * 表现是"盘上明明是 ext4，却判定无文件系统" （本轮实测） */
+        unsigned short m = *(unsigned short *)(s + 1024 + 0x38);
+        ok = (m == 0xEF53);
+    }
+    close(fd);
+    return ok;
+}
+
+/* 第一阶段（initramfs，还没挂任何分区）：如果磁盘比 MBR 里记录的 p3 大，
+ * 就先改分区表项并让内核重读。放在这里的原因很实在：BLKRRPART 在分区已挂载时
+ * 会失败（EBUSY），分区大小就不变，后面的 resize2fs 会"成功但什么也没做"（本轮实测）。 */
+void datapart_pregrow(const char *rootdev)
+{
+    char disk[64], name[32], p3[64];
+    if (split_dev(rootdev, disk, sizeof(disk), name, sizeof(name)) != 0) return;
+    snprintf(p3, sizeof(p3), "%s3", disk);
+    if (access(p3, F_OK) != 0) return;
+    unsigned st = 0, len = 0;
+    if (mbr_get(disk, 2, &st, &len) != 0) return;
+    long long total = disk_sectors(name);
+    if (total <= 0) return;
+    long long want_last = total - 2048;
+    long long have_last = (long long)st + (long long)len - 1;
+    if (want_last - have_last < 2048) return;                 /* 没变大 */
+    unsigned newlen = (unsigned)(want_last - (long long)st + 1);
+    if (mbr_set_len(disk, 2, newlen) != 0) return;
+    int dfd = open(disk, O_RDONLY);
+    if (dfd >= 0) { ioctl(dfd, BLKRRPART, 0); close(dfd); }
+    logline("datapart: 预扩容：磁盘 %lld 扇区，p3 由 %u 扩到 %u 扇区（内核已重读分区）",
+            total, len, newlen);
+}
+
+void datapart_setup(const char *rootdev)
+{
+    char disk[64], name[32], p3[64];
+    if (split_dev(rootdev, disk, sizeof(disk), name, sizeof(name)) != 0) {
+        logline("datapart: 根设备名怪 %s，跳过", rootdev);
+        return;
+    }
+    snprintf(p3, sizeof(p3), "%s3", disk);
+
+    mkdir("/var", 0755);
+    mkdir(MNT, 0755);
+    if (access(p3, F_OK) != 0) {
+        logline("datapart: %s 不存在（单分区盘/旧盘），退回 p1 上的审计", p3);
+        return;
+    }
+
+    /* p1 的 vfat 可能已经挂在 /var/agent：先卸下来，优先用 p3 */
+    if (access(MNT "/audit.log", F_OK) == 0 || access(MNT, F_OK) == 0) umount(MNT);
+
+    if (!p3_has_ext(p3)) {
+        if (!p3_has_magic(p3)) {
+            logline("datapart: %s 没有 AGENTOS 标记（不是我们建的分区），不格式化也不挂载", p3);
+            return;
+        }
+        logline("datapart: %s 是安装器预置的空数据分区，格式化 ext4", p3);
+        char *av[] = { (char *)MKE2FS, (char *)"-t", (char *)"ext4", (char *)"-q", (char *)"-F",
+                       (char *)"-L", (char *)"agentdata", p3, NULL };
+        int rc = run(av, "mke2fs");
+        if (rc != 0) { logline("datapart: mke2fs 失败 rc=%d（%s 存在？）", rc, MKE2FS); }
+    }
+
+    {
+        struct stat st;
+        int sr = stat(p3, &st);
+        logline("datapart: stat(%s)=%d mode=%o blk=%d rdev=%u:%u", p3, sr,
+                sr == 0 ? (unsigned)(st.st_mode & 07777) : 0, sr == 0 ? S_ISBLK(st.st_mode) : -1,
+                sr == 0 ? (unsigned)major(st.st_rdev) : 0, sr == 0 ? (unsigned)minor(st.st_rdev) : 0);
+    }
+    /* noatime 是 mount(2) 的 flag，不是 ext4 认识的 data 字符串：
+     * 塞进 data 会被 ext4 判成 "Unknown parameter 'noatime'" 直接 EINVAL（本轮实测） */
+    int mrc = mount(p3, MNT, "ext4", MS_NOATIME, NULL);
+    if (mrc != 0) {
+        int e1 = errno;
+        mrc = mount(p3, MNT, "ext4", 0, "rw");            /* 再试一次不带任何 flag */
+        if (mrc != 0)
+        {
+            logline("datapart: ext4 挂载 %s 失败 errno=%d (%s) / retry errno=%d (%s)，退回内存",
+                    p3, e1, strerror(e1), errno, strerror(errno));
+            system("dmesg | tail -8 > /tmp/klog 2>&1");
+            FILE *kf = fopen("/tmp/klog", "r");
+            char kl[256];
+            if (kf) { while (fgets(kl, sizeof(kl), kf)) { kl[strcspn(kl, "\n")] = 0; logline("klog: %s", kl); } fclose(kf); }
+        }
+        return;
+    }
+    logline("datapart: 数据分区 %s 已挂到 %s（ext4 可写）", p3, MNT);
+
+    /* ---- 扩容（第二阶段）：分区已经在上一步被内核重读成新大小，
+     * 这里只负责让文件系统也长到分区末尾。判据是硬数字：分区字节数 > 文件系统字节数。 ---- */
+    long long total = disk_sectors(name);
+    unsigned st = 0, len = 0;
+    if (total <= 0 || mbr_get(disk, 2, &st, &len) != 0) return;
+    unsigned char sb[2048];
+    int fdx = open(p3, O_RDONLY);
+    if (fdx < 0) return;
+    int rd = (int)pread(fdx, sb, sizeof(sb), 0);
+    close(fdx);
+    if (rd < 2048) return;
+    unsigned long long fs_blocks = *(unsigned *)(sb + 1024 + 4);
+    unsigned fs_bs = *(unsigned *)(sb + 1024 + 24);      /* s_log_block_size 实为 log2-10 */
+    unsigned long long fs_bytes = fs_blocks * ((unsigned long long)1024 << fs_bs);
+    unsigned long long part_bytes = (unsigned long long)len * SECTOR;
+    if (part_bytes <= fs_bytes + 1048576ULL) {
+        logline("datapart: 文件系统已占满 p3（%.1f GB / 分区 %.1f GB），无需扩容",
+                (double)fs_bytes / 1e9, (double)part_bytes / 1e9);
+        return;
+    }
+    logline("datapart: p3 分区 %.1f GB 大于文件系统 %.1f GB，resize2fs 原地长大",
+            (double)part_bytes / 1e9, (double)fs_bytes / 1e9);
+    char *av[] = { (char *)RESIZE2FS, p3, NULL };
+    int rc = run(av, "resize2fs");
+    logline("datapart: resize2fs rc=%d（0=已扩到新分区末尾）", rc);
+}

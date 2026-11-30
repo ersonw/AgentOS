@@ -5,7 +5,7 @@ CFLAGS  ?= -O2 -Wall -Wextra -std=c99
 CPPFLAGS ?= -D_GNU_SOURCE
 LDFLAGS ?=
 
-SRC := src/fb.c src/font.c src/ui.c src/ime.c src/audit.c src/agent.c src/hw.c src/input.c src/log.c src/engine.c src/install.c
+SRC := src/fb.c src/font.c src/ui.c src/ime.c src/audit.c src/agent.c src/hw.c src/input.c src/log.c src/cursor.c src/datapart.c src/engine.c src/install.c
 HDR := src/agentos.h src/ui.h src/engine.h src/hw.h src/input.h src/install.h
 BUILD := build
 

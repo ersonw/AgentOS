@@ -97,6 +97,26 @@ static void draw_history(fb_t *fb, text_t *t, ui_state_t *s, int y0, int h)
     }
 }
 
+#define BTN_W 84
+#define BTN_H 28
+
+/* 「发送」按钮的矩形：右下角，鼠标点击等价于回车。
+ * 绘制与命中判定必须共用这一处几何，否则点不中（真机调试时很难发现）。 */
+void ui_send_button_rect(const fb_t *fb, int *bx, int *by, int *bw, int *bh)
+{
+    int y0 = fb->h - INPUT_H;
+    *bx = fb->w - PAD - BTN_W - 10;
+    *by = y0 + INPUT_H - 10 - BTN_H - 8;
+    *bw = BTN_W; *bh = BTN_H;
+}
+
+int ui_send_button_hit(const fb_t *fb, int x, int y)
+{
+    int bx, by, bw, bh;
+    ui_send_button_rect(fb, &bx, &by, &bw, &bh);
+    return x >= bx && x < bx + bw && y >= by && y < by + bh;
+}
+
 static void draw_input(fb_t *fb, text_t *t, ui_state_t *s, int y0)
 {
     text_t a = *t; a.fg = C_TEXT;
@@ -120,6 +140,17 @@ static void draw_input(fb_t *fb, text_t *t, ui_state_t *s, int y0)
         x += text_draw(fb, &a, x, y, s->pinyin);
     }
     if (!s->busy) fb_fill(fb, x + 1, y - 1, 2, t->latin->cell_h + 2, C_ACCENT);
+
+    {
+        int bx, by, bw, bh;
+        ui_send_button_rect(fb, &bx, &by, &bw, &bh);
+        text_t b = a;
+        b.fg = s->busy ? C_WARN : C_OK;
+        fb_fill(fb, bx, by, bw, bh, C_BORDER);
+        fb_box(fb, bx, by, bw, bh, b.fg);
+        int tw = text_width(&b, "发送");
+        text_draw(fb, &b, bx + (bw - tw) / 2, by + (bh - t->latin->cell_h) / 2, "发送");
+    }
 
     /* 候选行 */
     if (s->ncand > 0) {

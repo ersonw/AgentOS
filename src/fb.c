@@ -105,6 +105,12 @@ static uint32_t px_get(const fb_t *fb, int x, int y)
     }
 }
 
+uint32_t fb_get(const fb_t *fb, int x, int y)
+{
+    if (x < 0 || y < 0 || x >= fb->w || y >= fb->h) return 0;
+    return px_get(fb, x, y);
+}
+
 void fb_px(fb_t *fb, int x, int y, uint32_t c)
 {
     if (x < 0 || y < 0 || x >= fb->w || y >= fb->h) return;

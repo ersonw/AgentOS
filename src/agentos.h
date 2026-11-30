@@ -38,11 +38,24 @@ int  fb_open_mem(fb_t *fb, int w, int h);       /* 测试/离屏 */
 void fb_close(fb_t *fb);
 void fb_clear(fb_t *fb, uint32_t color);
 void fb_fill(fb_t *fb, int x, int y, int w, int h, uint32_t color);
+uint32_t fb_get(const fb_t *fb, int x, int y);
 void fb_px(fb_t *fb, int x, int y, uint32_t color);
 void fb_hline(fb_t *fb, int x, int y, int w, uint32_t color);
 void fb_vline(fb_t *fb, int x, int y, int h, uint32_t color);
 void fb_box(fb_t *fb, int x, int y, int w, int h, uint32_t color);
 int  fb_write_ppm(const fb_t *fb, const char *path, int scale);
+
+/* ---------- 数据分区 ---------- */
+void datapart_pregrow(const char *rootdev);  /* 第一阶段：只改 MBR 让内核重读分区（此时盘还没挂） */
+void datapart_setup(const char *rootdev);   /* 建/挂/扩 /var/agent（ext4 p3） */
+
+/* ---------- 软件光标 ---------- */
+void cursor_init(fb_t *fb, int x, int y);
+void cursor_hide(void);
+void cursor_show(void);
+void cursor_move(fb_t *fb, int x, int y);
+int  cursor_x(void);
+int  cursor_y(void);
 
 /* ---------- 位图字体 ----------
  * 文件格式 AGF1：
