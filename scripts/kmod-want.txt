@@ -62,3 +62,8 @@ drivers/platform/x86/wmi
 drivers/acpi/video
 drivers/gpu/drm/drm_buddy
 drivers/gpu/drm/i915/i915
+drivers/gpu/drm/scheduler/gpu-sched
+drivers/gpu/drm/amd/amdgpu/amdgpu
+drivers/acpi/button
+drivers/platform/x86/mxm-wmi
+drivers/gpu/drm/nouveau/nouveau
