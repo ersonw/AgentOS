@@ -1,3 +1,5 @@
+drivers/input/evdev
+drivers/input/mousedev
 drivers/input/misc/uinput
 drivers/hid/hid
 drivers/hid/hid-generic

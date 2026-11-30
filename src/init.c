@@ -975,6 +975,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 char full[600]; snprintf(full, sizeof(full), "%s 2>&1", a);
                 FILE *fp = popen(full, "re");
                 static char out[6000];
+                static char keep[5001];
                 size_t got = 0;
                 if (fp) {
                     got = fread(out, 1, sizeof(out) - 1, fp);
@@ -982,6 +983,17 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                     pclose(fp);
                 }
                 logline("sh: 执行 %.120s → %zu 字节", a, got);
+                if (got) {   /* 输出也落串口：UI 只在屏幕上，远端点不了只能猜 */
+                    size_t k = 0;
+                    for (size_t i = 0; i < got && k < sizeof(keep) - 1; i++) {
+                        char c = out[i];
+                        if (c == '\n') { keep[k++] = '|'; continue; }
+                        if (c < 32) continue;
+                        keep[k++] = c;
+                    }
+                    keep[k] = 0;
+                    logline("sh: 输出 %s", keep);
+                }
                 if (!got) ui_hist_add(s, "AI> （无输出）", C_DIM);
                 else {
                     int shown = 0;
@@ -1317,6 +1329,17 @@ static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *t
                          int have_font, int have_ime, int *ascii_mode)
 {
     if (code == KEY_ENTER || code == KEY_KPENTER) {
+        /* 真机实测（USB 键盘 nihao+Enter）：原来直接 submit，input 还是空的，
+         * 屏幕上只有拼音闪烁、什么都不发 —— 因为 commit 只挂在"空格/数字键"上。
+         * 回车必须先把候选上屏（首选），再发送；这才是任何输入法的行为。 */
+        if (s->pinyin[0]) {
+            const char *r = s->ncand ? ime_top(im) : s->pinyin;
+            if (r && *r) push_utf8(s, r);
+            s->pinyin[0] = 0;
+            ime_reset(im);
+            ime_sync(s, im);
+            logline("ENTER 先上屏 -> input=\"%s\"", s->input);
+        }
         logline("ENTER input=\"%s\" pinyin=\"%s\"", s->input, s->pinyin);
         submit_turn(s, fb, tx, have_font);
         return;
@@ -1851,6 +1874,10 @@ int main(int argc, char **argv)
         logline("mouse ok %d 个指针设备，光标已显示", nmouse);
     } else logline("mouse none（无指针设备：只用键盘）");
     /* ---- 真·对话框事件循环：键盘 → 输入法 → 引擎 → 渲染 ---- */
+    /* 真机型实探：i8042 键盘在内核里 ~1.2 s 才枚举完，USB 键盘在 ~2.9 s，
+     * 而 PID1 在 ~1 s 就探完了 —— 原来只探一次，于是"键盘永远不存在"。
+     * 所以 idle 分支每 2 s 再扫一遍，一旦扫到就跳回这里接管键盘。 */
+kbd_mode:
     if (nkbd > 0 && have_font) {
         ui_set_status(&ui, "就绪 - 回车发送 %s", bwhy);
         ui_render(&fb, &tx, &ui);
@@ -1921,6 +1948,17 @@ int main(int argc, char **argv)
     if (!is_pid1) return 0;          /* 测试模式下跑完演示就退出，别吊着 */
     for (;;) {
         if (sched_next_in(time(NULL)) >= 0) sched_tick(&ui, &fb, &tx, have_font);
+        static int rescans;
+        if ((rescans++ % 2) == 0 && nkbd < KBD_MAX) {
+            int added = input_rescan_keyboards(kbs, &nkbd, KBD_MAX);
+            if (added > 0) {
+                logline("kbd 后接：扫到 %d 个键盘，切回键盘模式", nkbd);
+                sched_tick(&ui, &fb, &tx, have_font);
+                goto kbd_mode;
+            }
+            int madded = input_rescan_mice(mice, &nmouse, MOUSE_MAX);
+            if (madded > 0) { cursor_init(&fb, fb.w / 2, fb.h / 2); logline("mouse 后接 %d 个", nmouse); }
+        }
         sleep(1);
     }
     return 0;
