@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# 12-arm64-image.sh — 用交叉编译产物造 ARM64 的 p2（squashfs 真根）+ 引导 initrd
+#
+# 输入（全部真实文件，缺哪个就报哪个，不做兜底猜测）：
+#   /home/user/agentos/arm64/k/boot/vmlinuz-6.1.0-50-arm64       Debian arm64 内核（Image 形态）
+#   /home/user/agentos/arm64/k/lib/modules/6.1.0-50-arm64        同名内核的完整模块树
+#   /home/user/agentos/arm64/bb/bin/busybox                      静态 aarch64 busybox
+#   build-arm64/agent-init-static                                make init CC=aarch64-linux-gnu-gcc
+#   llama.cpp/build-arm64/bin                                    cmake 交叉编译的 llama-server + .so
+# 产出：
+#   build/install-arm64/p2.img                                   squashfs 根（按 1MB 对齐，安装器可直接写）
+#   build/install-arm64/initramfs-root.cpio.zst                  引导 initrd（模块按 modules.dep 闭合）
+set -euo pipefail
+SRC=$(cd "$(dirname "$0")/.." && pwd)
+AGO=/home/user/agentos/arm64
+KREL=${KREL:-6.1.0-50-arm64}
+PAYLOAD=${PAYLOAD:-/tmp/ago-payload-arm64}
+OUTDIR=${OUTDIR:-$SRC/build/install-arm64}
+SYSROOT=${SYSROOT:-/usr/aarch64-linux-gnu}
+LLBUILD=${LLBUILD:-/home/user/agentos/llama.cpp/build-arm64}
+
+for f in "$AGO/k/boot/vmlinuz-$KREL" "$AGO/bb/bin/busybox" "$SRC/build-arm64/agent-init-static" "$LLBUILD/bin/llama-server"; do
+  [ -e "$f" ] || { echo "缺 $f"; exit 1; }
+done
+file "$AGO/bb/bin/busybox" | grep -q aarch64 || { echo "busybox 不是 aarch64"; exit 1; }
+file "$SRC/build-arm64/agent-init-static" | grep -q aarch64 || { echo "agent-init 不是 aarch64"; exit 1; }
+file "$LLBUILD/bin/llama-server" | grep -q aarch64 || { echo "llama-server 不是 aarch64"; exit 1; }
+
+echo "[1/3] 交叉 payload"
+rm -rf "$PAYLOAD"; mkdir -p "$PAYLOAD"/{bin,share,lib}
+cp -a "$LLBUILD/bin/." "$PAYLOAD/bin/"
+# 引擎的 .so 必须在同目录（llama-server 的 rpath 是 $ORIGIN）
+cp -a "$SRC/font/latin8x16.fnt" "$SRC/font/cjk16.fnt" "$SRC/font/pinyin.tsv" "$SRC/font/charfreq.tsv" "$PAYLOAD/share/" 2>/dev/null || true
+ls "$PAYLOAD/bin" | head -5
+du -sh "$PAYLOAD"
+
+echo "[2/3] squashfs 根（p2）"
+PAYLOAD="$PAYLOAD" SYSROOT="$SYSROOT" \
+AGENT_INIT="$SRC/build-arm64/agent-init-static" BB="$AGO/bb/bin/busybox" \
+ROOT=/tmp/ago-root-arm64 OUT="$OUTDIR/p2.img" bash "$SRC/scripts/09-rootfs-squashfs.sh"
+
+echo "[3/3] 引导 initrd"
+EXPECT_ARCH=aarch64 KREL="$KREL" KMOD="$AGO/k/lib/modules" \
+KMOD_WANT="$SRC/scripts/kmod-want-arm64.txt" \
+AGENT_INIT="$SRC/build-arm64/agent-init-static" BB="$AGO/bb/bin/busybox" \
+FW=/nonexistent TINY=/tmp/ago-initrd-arm64 OUT="$OUTDIR/initramfs-root.cpio.zst" \
+bash "$SRC/scripts/05c-root-initrd.sh"
+
+ls -lh "$OUTDIR" | tail -3

@@ -20,7 +20,8 @@ OUT=${OUT:-$SRC/build/install/initramfs-root.cpio.$INITRD_EXT}
 KREL=${KREL:-6.1.0-50-amd64}
 KMOD=${KMOD:-/home/user/agentos/rootfs/lib/modules}
 
-[ -x "$SRC/build/agent-init-static" ] || { echo "缺 build/agent-init-static（先 make init）"; exit 1; }
+AGENT_INIT=${AGENT_INIT:-$SRC/build/agent-init-static}
+[ -x "$AGENT_INIT" ] || { echo "缺 $AGENT_INIT（先 make init）"; exit 1; }
 # 架构守卫：交叉编译产物留在同一路径，混进 initrd 后内核 exec 直接 ENOEXEC 掉进 busybox shell
 # （本轮实测：aarch64 init 塞进 x86 initrd → 启动停在 "/ #"）。这里按 file 的 machine 字段核对。
 EXPECT_ARCH=${EXPECT_ARCH:-$(uname -m)}
@@ -29,13 +30,13 @@ case "$EXPECT_ARCH" in
   aarch64|arm64) PAT="aarch64";;
   *) PAT="$EXPECT_ARCH";;
 esac
-file "$SRC/build/agent-init-static" | grep -q "$PAT" || {
-  echo "init 架构不符：期望 $EXPECT_ARCH，实际 $(file -b "$SRC/build/agent-init-static" | cut -d, -f2)"
+file "$AGENT_INIT" | grep -q "$PAT" || {
+  echo "init 架构不符：期望 $EXPECT_ARCH，实际 $(file -b "$AGENT_INIT" | cut -d, -f2)"
   echo "  重新编译：make init CC=gcc（x86_64）或 make init CC=aarch64-linux-gnu-gcc"
   exit 1; }
 
 echo "[1/4] busybox（静态）"
-BB=/home/user/agentos/busybox-static
+BB=${BB:-/home/user/agentos/busybox-static}
 [ -x "$BB" ] && file "$BB" | grep -q statically || { echo "缺静态 busybox"; exit 1; }
 
 echo "[2/4] 骨架 + PID1"
@@ -46,8 +47,8 @@ for a in sh ls cat mount umount mkdir ps dmesg sleep echo insmod lsmod reboot po
   sudo ln -sf /bin/busybox "$TINY/bin/$a"
 done
 # /init 就是 agent-init 本尊：它负责挂 squashfs 根并 chroot exec 磁盘上的自己
-sudo install -m 755 "$SRC/build/agent-init-static" "$TINY/init"
-cmp -s "$SRC/build/agent-init-static" "$TINY/init" || { echo "init 与 build 产物不一致"; exit 1; }
+sudo install -m 755 "$AGENT_INIT" "$TINY/init"
+cmp -s "$AGENT_INIT" "$TINY/init" || { echo "init 与 build 产物不一致"; exit 1; }
 
 echo "[3/4] 内核模块（依赖按 modules.dep 闭合）"
 MODLIST=$(SRC_DIR="$SRC" python3 - "$KMOD/$KREL/modules.dep" <<'PYEOF'
@@ -99,15 +100,16 @@ done
 # GPU 固件：amdgpu/i915/nouveau 在 initramfs 阶段就 insmod，缺 /lib/firmware 里的 blob 时
 # 内核只能报 "Direct firmware load failed" 然后放弃 modeset（真机上就等于没有 fb0、没有 UI）。
 # 固件按 /sbin/modinfo -F firmware 声明的名字收集（scripts/05d-firmware.sh），按选定的家族裁剪。
-if [ -d "$SRC/build/firmware" ]; then
-    n=$(find "$SRC/build/firmware" -type f | wc -l)
+FW=${FW:-$SRC/build/firmware}
+if [ -d "$FW" ]; then
+    n=$(find "$FW" -type f | wc -l)
     if [ "$n" -gt 0 ]; then
         sudo mkdir -p "$TINY/lib/firmware"
-        sudo cp -a "$SRC/build/firmware/." "$TINY/lib/firmware/"
+        sudo cp -a "$FW/." "$TINY/lib/firmware/"
         echo "  固件 $n 个 / $(du -sh "$TINY/lib/firmware" | cut -f1) 已入 initramfs"
     fi
 else
-    echo "  ! build/firmware 不存在（先跑 scripts/05d-firmware.sh），GPU 真机 modeset 会失败"
+    echo "  ! $FW 不存在（x86 先跑 scripts/05d-firmware.sh），GPU 真机 modeset 会失败"
 fi
 echo "  字体 $(sudo ls "$TINY/opt/agentos/share" | wc -l) 个已入 initramfs"
 echo "  模块 $(sudo find "$TINY/lib/modules" -name '*.ko' | wc -l) 个"

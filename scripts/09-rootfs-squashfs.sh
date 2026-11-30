@@ -38,8 +38,8 @@ echo "[2/4] PID1 与 busybox"
 sudo install -m 755 "$SRC/build/agent-init-static" "$ROOT/opt/agentos/bin/agent-init"
 # /init 必须是普通文件，不能是符号链接：switch_root 前的 access("/newroot/init") 会把
 # 绝对符号链接按"当前 initramfs 根"解析，指向 /opt/... 的链在这里永远是 ENOENT。
-sudo install -m 755 "$SRC/build/agent-init-static" "$ROOT/init"
-BB=/home/user/agentos/busybox-static
+sudo install -m 755 "${AGENT_INIT:-$SRC/build/agent-init-static}" "$ROOT/init"
+BB=${BB:-/home/user/agentos/busybox-static}
 [ -x "$BB" ] && file "$BB" | grep -q statically || { echo "缺静态 busybox"; exit 1; }
 sudo cp "$BB" "$ROOT/bin/busybox"; sudo chmod 755 "$ROOT/bin/busybox"
 # busybox 里有的常用 applet 全建软链：AI 想"用命令干活"（cat 读文件、sed 改行、
@@ -69,11 +69,40 @@ if [ -f "$PAYLOAD/share/ca-certificates.crt" ]; then
 fi
 
 echo "[3/4] glibc（llama-server 是动态链接，init 自己是静态的）"
+if [ -n "${SYSROOT:-}" ]; then
+  # 交叉编译的产物不能 ldd（本机 loader 不认识 aarch64），按 DT_NEEDED 从 sysroot 里取
+  get_needed() { readelf -d "$1" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'; }
+  sudo mkdir -p "$ROOT/lib"
+  # 只拷 llama-server 自己的 NEEDED 不够：它的 impl .so 还要 libstdc++/libgcc_s/libm，
+  # 漏一层就是 exec 直接 status=127（实测 arm64 首次启动就这么挂的）。
+  # 用 BFS 把 NEEDED 闭包走完
+  pending=$(for f in "$PAYLOAD"/bin/*; do get_needed "$f"; done | sort -u)
+  done_list=" "
+  while [ -n "$pending" ]; do
+    next=""
+    for n in $pending; do
+      case "$done_list" in *" $n "*) continue ;; esac
+      done_list="$done_list$n "
+      hit=$(find "$SYSROOT/lib" "$SYSROOT/usr/lib" /usr/lib/gcc-cross/*/*/ -maxdepth 3 -name "$n" -print -quit 2>/dev/null || true)
+      if [ -n "$hit" ]; then
+        sudo cp -L "$hit" "$ROOT/lib/$n"
+        for m in $(get_needed "$hit"); do
+          case "$done_list" in *" $m "*) ;; *) next="$next $m";; esac
+        done
+      fi
+    done
+    pending="$next"
+  done
+  # 动态链接器：aarch64 的 ld-linux-aarch64.so.1 必须落在 /lib 下
+  LDR=$(find "$SYSROOT/lib" -maxdepth 1 -name 'ld-linux-aarch64.so.1' -print -quit)
+  [ -n "$LDR" ] && sudo cp -L "$LDR" "$ROOT/lib/ld-linux-aarch64.so.1"
+else
 for so in $(ldd "$PAYLOAD/bin/llama-server" 2>/dev/null | grep -oE '/[^ ()]+' | sort -u || true); do
   [ -e "$so" ] || continue
   sudo mkdir -p "$ROOT$(dirname "$so")"
   sudo cp -L "$so" "$ROOT$so"
 done
+fi
 sudo mkdir -p "$ROOT/lib64"
 sudo cp -L /lib64/ld-linux-x86-64.so.2 "$ROOT/lib64/" 2>/dev/null || \
 sudo cp -L /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$ROOT/lib/" 2>/dev/null || true
