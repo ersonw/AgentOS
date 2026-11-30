@@ -256,7 +256,10 @@ static void switch_to_real_root(char **argv)
         if (dl && d1[dl-1] >= '0' && d1[dl-1] <= '9') d1[dl-1] = '1';
         mkdir("/var", 0755); mkdir("/var/agent", 0755);
         int mrc = -1;
-        if (access(d3, F_OK) == 0) mrc = mount(d3, "/var/agent", "ext4", 0, "rw,noatime");
+        /* mount(2) 的 data 串不接受 "rw"/"noatime" 这类挂载选项名（那是 mount(8) 的语法），
+         * ext4 会把它们当未知参数直接 EINVAL —— 本轮实测 p3 已格式化也一直 errno=22。
+         * 正确做法：标志位走 flags（MS_NOATIME），data 传 NULL（与 datapart.c 一致）。 */
+        if (access(d3, F_OK) == 0) mrc = mount(d3, "/var/agent", "ext4", MS_NOATIME, NULL);
         if (mrc == 0) {
             logline("switch_root: 数据分区 %s 已挂到 /var/agent（ext4 可写）", d3);
         } else {
@@ -597,8 +600,11 @@ static void load_kernel_modules(void)
         "fs/fat/fat.ko", "fs/fat/vfat.ko", "fs/nls/nls_utf8.ko", "fs/nls/nls_cp437.ko",
         /* ext4 开了 metadata_csum，没有 crc32c 驱动会报
          * "EXT4-fs: Cannot load crc32c driver" 而挂载失败（本轮实测） */
-        "lib/libcrc32c.ko", "crypto/crc32c_generic.ko", "crypto/crc32_generic.ko",
-        "arch/x86/crypto/crc32c-intel.ko",
+        /* 顺序有讲究：crc32c 的两条"提供者"必须先注册，libcrc32c 再去拿 shash。
+         * 之前 libcrc32c 排在最前面，insmod 报 unknown symbol（本轮实测），
+         * ext4 的 metadata_csum 就只能靠后面加载的 crc32c-intel 顶上。 */
+        "crypto/crc32c_generic.ko", "crypto/crc32_generic.ko",
+        "arch/x86/crypto/crc32c-intel.ko", "lib/libcrc32c.ko",
         "fs/mbcache.ko", "fs/jbd2/jbd2.ko", "fs/ext4/ext4.ko",
         /* 6.1 里 hid.ko 只是核心，真正把 USB HID 键鼠绑成 input 设备的是 hid-generic.ko：
          * 少了它，usb-kbd 插着也看不到 /dev/input/event*（本轮实测就是这个） */
