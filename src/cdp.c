@@ -35,16 +35,32 @@ static int req(const char *method, const char *path, char *body, size_t cap)
     snprintf(rq, sizeof(rq), "%s %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
              method, path, g_host, g_port);
     if (write(fd, rq, strlen(rq)) != (ssize_t)strlen(rq)) { close(fd); return -1; }
-    /* 读全部响应，跳过头 */
-    char raw[16384]; int used = 0;
+    /* 读响应：**不能死等到 8s 上限**。第三十三轮实测每条 /cdp 命令 8s，
+     * 根因就在这里 —— 对端（CEF/中继）不关连接，read 永远不返回 0，循环跑满 8000ms。
+     * 正确做法：按 Content-Length 收满就停；没有该头时，250ms 没新数据就认为 body 结束。 */
+    char raw[16384]; int used = 0, hdr_off = -1;
+    long cl = -1;
     struct pollfd p = { .fd = fd, .events = POLLIN };
     long spent = 0;
     while (spent < 8000) {
-        int pr = poll(&p, 1, 100); spent += 100;
-        if (pr <= 0) continue;
+        int pr = poll(&p, 1, 50); spent += 50;
+        if (pr <= 0) {
+            /* 头已拿到、且没有 Content-Length：连续 250ms 无数据即视为读完 */
+            if (hdr_off >= 0 && cl < 0 && spent % 250 == 0) break;
+            continue;
+        }
         ssize_t n = read(fd, raw + used, sizeof(raw) - used - 1);
         if (n <= 0) break;
         used += (int)n;
+        if (hdr_off < 0) {
+            char *b = strstr(raw, "\r\n\r\n");
+            if (b) {
+                hdr_off = (int)(b - raw) + 4;
+                const char *q = strstr(raw, "Content-Length:");
+                if (q && (q - raw) < hdr_off) cl = atol(q + 15);
+            }
+        }
+        if (hdr_off >= 0 && cl >= 0 && used - hdr_off >= cl) break;   /* 收满即停 */
         if (used > (int)sizeof(raw) - 2) break;
     }
     close(fd);
