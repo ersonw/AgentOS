@@ -240,6 +240,27 @@ static void switch_to_real_root(char **argv)
     mount("tmpfs", "/tmp", "tmpfs", 0, "size=256M");
     mkdir("/dev/shm", 0755);
     mount("tmpfs", "/dev/shm", "tmpfs", 0, "size=64M");
+    /* 数据分区 = 根分区所在盘的 1 号分区（就是装引导的那个 FAT32）。
+     * 它是整盘上唯一可写的地方：squashfs 根只读，/tmp 是内存。
+     * 挂不上不算失败（U 盘 live 模式没有 p1），审计退回内存。 */
+    {
+        char data[128];
+        snprintf(data, sizeof(data), "%s", dev);
+        size_t dl = strlen(data);
+        if (dl && data[dl-1] >= '0' && data[dl-1] <= '9') data[dl-1] = '1';
+        mkdir("/var", 0755); mkdir("/var/agent", 0755);
+        int mrc = -1;
+        if (access(data, F_OK) == 0) {
+            mrc = mount(data, "/var/agent", "vfat", 0, "iocharset=utf8");
+            if (mrc != 0) { logline("switch_root: vfat(ioutf8) 失败 errno=%d，再试默认字符集", errno);
+                            mrc = mount(data, "/var/agent", "vfat", 0, NULL); }
+        }
+        if (mrc == 0)
+            logline("switch_root: 数据分区 %s 已挂到 /var/agent（可写，审计/状态落这里）", data);
+        else
+            logline("switch_root: 数据分区 %s 挂载失败 errno=%d (%s)，审计退回内存",
+                    data, errno, strerror(errno));
+    }
     setenv("AGO_SWITCHED_ROOT", "1", 1);
     logline("switch_root: 完成，exec 磁盘上的 /init");
     execv("/init", argv);
@@ -517,6 +538,10 @@ static void load_kernel_modules(void)
 {
     static const char *want[] = {
         "drivers/input/evdev.ko", "drivers/input/misc/uinput.ko",
+        /* FAT32 数据分区（/var/agent 落盘）。
+         * 内核 CONFIG_NLS_DEFAULT="utf8" 而 CONFIG_NLS_UTF8=m：nls_utf8 没加载时
+         * vfat 的 mount 直接 EINVAL（本轮实测 errno=22），不是分区坏了 */
+        "fs/fat/fat.ko", "fs/fat/vfat.ko", "fs/nls/nls_utf8.ko", "fs/nls/nls_cp437.ko",
         /* 6.1 里 hid.ko 只是核心，真正把 USB HID 键鼠绑成 input 设备的是 hid-generic.ko：
          * 少了它，usb-kbd 插着也看不到 /dev/input/event*（本轮实测就是这个） */
         "drivers/hid/hid.ko", "drivers/hid/hid-generic.ko", "drivers/hid/usbhid/usbhid.ko",
@@ -1081,6 +1106,13 @@ int main(int argc, char **argv)
     agent_t ag; memset(&ag, 0, sizeof(ag));
     ag.cap_mask = CAP_FS_R | CAP_FS_W | CAP_SPAWN | CAP_HALT;
     audit_init(&ag.audit);
+    /* 审计链落盘：/var/agent 在数据分区上就持久，否则退回内存 */
+    {
+        const char *logp = "/var/agent/audit.log";
+        if (access("/var/agent", F_OK) != 0) mkdir("/var/agent", 0755);
+        if (audit_open_log(logp) == 0) logline("audit: 落盘 %s", logp);
+        else                           logline("audit: %s 打不开 errno=%d，仅内存", logp, errno);
+    }
 
     logline("enter agent loop");
     for (ag.step = 0; ag.step < 3; ag.step++) {

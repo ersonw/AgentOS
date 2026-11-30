@@ -22,7 +22,7 @@ command -v mksquashfs >/dev/null || { echo "缺 mksquashfs（apt install squashf
 
 echo "[1/4] 搭根树"
 sudo rm -rf "$ROOT"
-sudo mkdir -p "$ROOT"/{bin,dev,proc,sys,tmp,etc,opt/agentos/{bin,share,lib/backends},models}
+sudo mkdir -p "$ROOT"/{bin,dev,proc,sys,tmp,etc,var/agent,opt/agentos/{bin,share,lib/backends},models}
 sudo cp -a "$PAYLOAD/bin/." "$ROOT/opt/agentos/bin/"
 sudo cp -a "$PAYLOAD/share/." "$ROOT/opt/agentos/share/"
 sudo cp -a "$PAYLOAD/lib/." "$ROOT/opt/agentos/lib/" 2>/dev/null || true

@@ -65,6 +65,10 @@ drivers/nvme/host/nvme
 drivers/scsi/sr_mod
 drivers/cdrom/cdrom
 fs/isofs/isofs
+fs/fat/fat
+fs/fat/vfat
+fs/nls/nls_utf8
+fs/nls/nls_cp437
 fs/squashfs/squashfs
 drivers/block/loop""".split()
 deps = {}

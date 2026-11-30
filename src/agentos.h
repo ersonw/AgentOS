@@ -105,6 +105,7 @@ typedef struct { uint64_t tick; uint32_t op_hash; uint32_t prev; } audit_ent_t;
 typedef struct { audit_ent_t ring[4096]; uint32_t head, tail; uint32_t chain; } audit_t;
 
 void audit_init(audit_t *a);
+int  audit_open_log(const char *path);   /* 0=落盘成功，-1=打开失败（仅内存） */
 uint32_t audit_append(audit_t *a, uint64_t tick, const char *op);
 uint32_t audit_hash(const char *s);
 
