@@ -18,6 +18,10 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#include <termios.h>
+#include <netdb.h>
 
 #define BUSYBOX "/bin/busybox"
 
@@ -142,4 +146,126 @@ int net_up(char *ifname, size_t ifcap, char *ip, size_t ipcap)
     }
 
     return iface_ipv4(ifname, ip, ipcap);
+}
+
+/* 在伪终端里跑一条 shell 命令，输出收进 logfile。
+ * 为什么需要：镜像自带的 busybox 1.30.1 的 wget 一旦 stdout 不是 tty 就 SIGSEGV
+ * （实测 `busybox wget URL > /tmp/o` 必 139，接在 pty 上就正常）。
+ * 这里自己开 pty，不依赖宿主的 script(1)，保证 /pull 在任何机器上都能下载。 */
+int net_run_pty(const char *shcmd, const char *logfile)
+{
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0) return -1;
+    if (grantpt(master) != 0 || unlockpt(master) != 0) { close(master); return -1; }
+    char *slavename = ptsname(master);
+    if (!slavename) { close(master); return -1; }
+    int slave = open(slavename, O_RDWR | O_NOCTTY);
+    if (slave < 0) { close(master); return -1; }
+
+    pid_t pid = fork();
+    if (pid < 0) { close(master); close(slave); return -1; }
+    if (pid == 0) {
+        setsid();
+        dup2(slave, 0); dup2(slave, 1); dup2(slave, 2);
+        if (slave > 2) close(slave);
+        close(master);
+        execl("/bin/busybox", "busybox", "sh", "-c", shcmd, (char *)NULL);
+        _exit(127);
+    }
+    close(slave);
+
+    FILE *lf = logfile ? fopen(logfile, "w") : NULL;
+    char buf[512];
+    ssize_t n;
+    while ((n = read(master, buf, sizeof(buf))) > 0) {
+        if (lf) fwrite(buf, 1, (size_t)n, lf);
+    }
+    if (lf) fclose(lf);
+    close(master);
+
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+/* 最小 HTTP/1.1 GET（只做 http://，不碰 TLS）。
+ * 为什么要自己写：镜像自带 busybox 1.30.1 的 wget 在这台 QEMU guest 里下任何文件都 SIGSEGV
+ * （宿主同参数不崩，属于该 applet 的 UB）。下载是 /pull 的核心功能，不能押在一个会崩的程序上。 */
+static int parse_url(const char *url, char *host, size_t hcap, int *port, char *path, size_t pcap)
+{
+    if (strncmp(url, "http://", 7) != 0) return 0;   /* https 不在这里处理 */
+    const char *h = url + 7;
+    const char *slash = strchr(h, '/');
+    const char *colon = strchr(h, ':');
+    size_t hl;
+    if (colon && (!slash || colon < slash)) {
+        hl = (size_t)(colon - h);
+        *port = atoi(colon + 1);
+    } else {
+        hl = slash ? (size_t)(slash - h) : strlen(h);
+        *port = 80;
+    }
+    if (hl >= hcap) return 0;
+    memcpy(host, h, hl); host[hl] = 0;
+    snprintf(path, pcap, "%s", slash ? slash : "/");
+    return host[0] ? 1 : 0;
+}
+
+/* 返回写入字节数；-1 = 不支持或失败（调用方如实上报，不假装成功） */
+long net_http_get(const char *url, const char *dst)
+{
+    char host[128], path[512];
+    int port = 80;
+    if (!parse_url(url, host, sizeof(host), &port, path, sizeof(path))) return -1;
+
+    struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((unsigned short)port);
+    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) {
+        struct hostent *he = gethostbyname(host);   /* 域名走 busybox/glibc 的解析器 */
+        if (!he || !he->h_addr_list[0]) return -1;
+        memcpy(&sa.sin_addr, he->h_addr_list[0], sizeof(sa.sin_addr));
+    }
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    struct timeval tv = { 20, 0 };
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) { close(s); return -1; }
+
+    char req[900];
+    snprintf(req, sizeof(req),
+             "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: AgentOS/pull\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+             path, host);
+    size_t rl = strlen(req), off = 0;
+    while (off < rl) {
+        ssize_t w = write(s, req + off, rl - off);
+        if (w <= 0) { close(s); return -1; }
+        off += (size_t)w;
+    }
+
+    /* 先把响应头读完（到空行为止），再决定怎么取 body */
+    char hdr[4096]; size_t hn = 0; int eoh = -1;
+    while (hn < sizeof(hdr) - 1) {
+        ssize_t r = read(s, hdr + hn, sizeof(hdr) - 1 - hn);
+        if (r <= 0) break;
+        hn += (size_t)r;
+        hdr[hn] = 0;
+        char *p = strstr(hdr, "\r\n\r\n");
+        if (p) { eoh = (int)(p - hdr) + 4; break; }
+    }
+    if (eoh < 0) { close(s); return -1; }
+    if (strncmp(hdr, "HTTP/1.", 7) != 0 || hdr[9] != '2') { close(s); return -1; }  /* 非 2xx 视为失败 */
+
+    long total = 0;
+    FILE *f = fopen(dst, "wb");
+    if (!f) { close(s); return -1; }
+    if ((size_t)eoh < hn) { fwrite(hdr + eoh, 1, hn - (size_t)eoh, f); total += (long)(hn - (size_t)eoh); }
+    char buf[65536]; ssize_t r;
+    while ((r = read(s, buf, sizeof(buf))) > 0) {
+        fwrite(buf, 1, (size_t)r, f);
+        total += r;
+    }
+    fclose(f); close(s);
+    return total > 0 ? total : -1;
 }

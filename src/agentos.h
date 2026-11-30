@@ -52,6 +52,8 @@ void datapart_setup(const char *rootdev);
 /* 网络：挑真实存在的网口并跑 DHCP（见 src/net.c） */
 int       net_pick_iface(char *out, size_t cap);
 int       net_up(char *ifname, size_t ifcap, char *ip, size_t ipcap);   /* 返回 1=拿到 IPv4 */
+int       net_run_pty(const char *shcmd, const char *logfile);           /* pty 里跑命令（wget 需要 tty） */
+long      net_http_get(const char *url, const char *dst);                   /* 内置 http:// 下载，返回字节数 */
 
 /* ---------- 软件光标 ---------- */
 void cursor_init(fb_t *fb, int x, int y);

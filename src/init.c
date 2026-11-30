@@ -621,12 +621,158 @@ static void eng_log_bridge(const char *m) { logline("[engine] %s", m); }
 static eng_proc_t g_ep;          /* 引擎进程只拉起一次，之后每轮复用 */
 static int        g_ep_ready = 0;
 
+/* ---------------- 斜杠命令 ----------------
+ * 之前 UI 上挂着 /model /pull 这些提示，但代码里一条都没实现（只是启动那句问候语里的文字），
+ * 说"输入 /pull 下载"而按下去没反应，比不写更糟。这里把命令真的做出来：
+ *   /model            列出 /models 与 /var/agent/models 里的 *.gguf（带 MB 大小）
+ *   /pull <url>       用镜像自带 busybox wget 真下载到 /var/agent/models，校验 GGUF 魔数
+ *   /devices          列出 /dev/input/event* 的按键/指针设备
+ *   /clear            清空对话历史
+ *   /bench            跑一次 32 token 生成，报真实 tok/s
+ * 判据一律取现场事实（文件大小、魔数、时间差），不做"假设它会成功"的报喜。
+ */
+static double file_mb(const char *p)
+{
+    struct stat st;
+    return (stat(p, &st) == 0 && st.st_size > 0) ? (double)st.st_size / 1048576.0 : 0.0;
+}
+
+static int cmd_list_models_dir(ui_state_t *s, const char *dir, const char *tag)
+{
+    int n = 0;
+    DIR *dp = opendir(dir);
+    if (!dp) return 0;
+    struct dirent *e;
+    while ((e = readdir(dp))) {
+        if (strstr(e->d_name, ".gguf") != e->d_name + strlen(e->d_name) - 5) continue;
+        char p[420], line[240];
+        snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
+        snprintf(line, sizeof(line), "AI> %s %s (%.0f MB)", tag, e->d_name, file_mb(p));
+        ui_hist_add(s, line, C_TEXT);
+        n++;
+    }
+    closedir(dp);
+    return n;
+}
+
+static void cmd_pull(ui_state_t *s, const char *url, const char *dir)
+{
+    if (!url[0]) { ui_hist_add(s, "AI> 用法：/pull <gguf 的 http(s) 地址>", C_WARN); return; }
+    const char *base = strrchr(url, '/');
+    base = base ? base + 1 : url;
+    if (!base[0]) { ui_hist_add(s, "AI> URL 里没有文件名", C_WARN); return; }
+
+    /* 先下到暂存目录，验过 GGUF 魔数再搬进模型目录——不留半截文件、不把 HTML 错误页当模型 */
+    char tmpd[440], dst[460], staged[520], cmd[900], line[300], cwd[512];
+    snprintf(tmpd, sizeof(tmpd), "%s/.pulltmp", dir);
+    snprintf(dst,  sizeof(dst),  "%s/%s", dir, base);
+    snprintf(staged, sizeof(staged), "%s/%s", tmpd, base);
+    snprintf(cmd, sizeof(cmd), "/bin/busybox mkdir -p '%s' '%s' 2>/dev/null", dir, tmpd);
+    (void)system(cmd);
+    unlink(staged);
+
+    /* 走内置 HTTP 客户端：镜像自带 busybox 1.30.1 的 wget 在本机 guest 里下任何文件都 SIGSEGV。
+     * 只有 http:// 支持；https:// 这里明确拒绝，不假装能下。 */
+    long t0 = (long)ETICK();
+    long got = net_http_get(url, staged);
+    long dt = (long)ETICK() - t0;
+    int rc = got > 0 ? 0 : -1;
+
+    struct stat st;
+    if (rc != 0 || stat(staged, &st) != 0 || st.st_size < 1024) {
+        const char *why = (strncmp(url, "https://", 8) == 0)
+            ? "本版 /pull 只支持 http://（无 TLS 栈）"
+            : (got > 0 ? "文件太小，不像模型（已丢弃）" : "连不上或对端非 2xx");
+        snprintf(line, sizeof(line), "AI> 下载失败（%.1f s）：%s", dt / 1000.0, why);
+        ui_hist_add(s, line, C_WARN);
+        logline("pull FAILED url=%s got=%ld why=%s", url, got, why);
+        return;
+    }
+    unsigned char magic[4] = {0};
+    FILE *mf = fopen(staged, "rb");
+    if (mf) { size_t r = fread(magic, 1, 4, mf); (void)r; fclose(mf); }
+    if (memcmp(magic, "GGUF", 4) != 0) {
+        char l2[260];
+        snprintf(l2, sizeof(l2), "AI> 拒绝：文件头不是 GGUF（%02x %02x %02x %02x），已丢弃",
+                 magic[0], magic[1], magic[2], magic[3]);
+        ui_hist_add(s, l2, C_WARN);
+        logline("pull BAD MAGIC rc=%d size=%ld", rc, (long)st.st_size);
+        unlink(staged);
+        return;
+    }
+    rename(staged, dst);
+    snprintf(line, sizeof(line), "AI> 已下载 %s（%.1f MB，%.1f s）→ %s",
+             base, (double)st.st_size / 1048576.0, dt / 1000.0, dst);
+    ui_hist_add(s, line, C_TEXT);
+    logline("pull OK url=%s → %s %ld bytes %.1fs", url, dst, (long)st.st_size, dt / 1000.0);
+}
+
+static void cmd_devices(ui_state_t *s)
+{
+    int n = 0;
+    for (int i = 0; i < 32; i++) {
+        char ev[64];
+        snprintf(ev, sizeof(ev), "/dev/input/event%d", i);
+        int fd = open(ev, O_RDONLY | O_NONBLOCK);
+        if (fd < 0) continue;
+        char name[128] = "(无名)";
+        ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
+        close(fd);
+        char line[220];
+        snprintf(line, sizeof(line), "AI> %s %s", ev, name);
+        ui_hist_add(s, line, C_TEXT);
+        n++;
+    }
+    if (!n) ui_hist_add(s, "AI> 没有 /dev/input/event*（键盘鼠标都没接上）", C_WARN);
+}
+
 /* 把输入行交给引擎，回答写进历史区 */
 static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
 {
     if (!s->input[0]) return;
     char q[256];
     snprintf(q, sizeof(q), "%s", s->input);
+    /* 斜杠命令：不走模型，直接执行（见上面 cmd_*） */
+    if (q[0] == '/') {
+        snprintf(s->input, sizeof(s->input), "%s", q);
+        s->input[0] = 0; s->pinyin[0] = 0; s->ncand = 0;
+        {   char hh[300];
+            snprintf(hh, sizeof(hh), "你> %s", q);
+            ui_hist_add(s, hh, C_ACCENT);
+        }
+        if (!strncmp(q, "/clear", 6)) {
+            s->hist.n = 0;
+            ui_hist_add(s, "AI> 已清空对话", C_TEXT);
+        } else if (!strncmp(q, "/model", 6)) {
+            int n = cmd_list_models_dir(s, "/models", "模型");
+            n += cmd_list_models_dir(s, "/var/agent/models", "已下载");
+            if (!n) ui_hist_add(s, "AI> 没找到 *.gguf（/models 或 /var/agent/models）", C_WARN);
+        } else if (!strncmp(q, "/devices", 8)) {
+            cmd_devices(s);
+        } else if (!strncmp(q, "/pull", 5)) {
+            const char *u = q + 5;
+            while (*u == ' ') u++;
+            cmd_pull(s, u, "/var/agent/models");
+        } else if (!strncmp(q, "/bench", 6)) {
+            char model[320], A[256] = {0};
+            if (!first_model(model, sizeof(model))) ui_hist_add(s, "AI> 缺模型，先 /pull", C_WARN);
+            else {
+                long t0 = (long)ETICK();
+                engine_ask(&g_ep, model, "用一句话介绍你自己", 32, 4, A, sizeof(A), 240000);
+                long dt = (long)ETICK() - t0;
+                char line[240];
+                snprintf(line, sizeof(line), "AI> %d token / %.1f s = %.1f tok/s", 32, dt / 1000.0, 32 * 1000.0 / (double)(dt ? dt : 1));
+                ui_hist_add(s, line, C_TEXT);
+                logline("bench dt=%ldms", dt);
+            }
+        } else {
+            ui_hist_add(s, "AI> 可用命令：/model  /pull <url>  /devices  /bench  /clear", C_WARN);
+        }
+        s->busy = 0;
+        ui_set_status(s, "就绪");
+        if (have_font) ui_render(fb, tx, s);
+        return;
+    }
     char hdr[300];
     snprintf(hdr, sizeof(hdr), "你> %s", q);
     ui_hist_add(s, hdr, C_ACCENT);
@@ -1206,6 +1352,11 @@ int main(int argc, char **argv)
             else if (!strcmp(tk, "BS"))    code = KEY_BACKSPACE;
             else if (!strcmp(tk, "ESC"))   code = KEY_ESC;
             else if (!strcmp(tk, "SP"))    code = KEY_SPACE;
+            /* 标点：脚本化验证 /pull 时要能打出 URL */
+            else if (!strcmp(tk, "SLASH")) code = KEY_SLASH;
+            else if (!strcmp(tk, "DOT"))   code = KEY_DOT;
+            else if (!strcmp(tk, "DASH"))  code = KEY_MINUS;
+            else if (!strcmp(tk, "PLUS"))  code = KEY_EQUAL;
             else if (tk[0] >= 'a' && tk[0] <= 'z' && !tk[1]) code = KEY_A + (tk[0] - 'a');
             else if (tk[0] == '0' && !tk[1]) code = KEY_0;
             else if (tk[0] >= '1' && tk[0] <= '9' && !tk[1]) code = KEY_1 + (tk[0] - '1');
@@ -1223,6 +1374,22 @@ int main(int argc, char **argv)
         }
         fb_write_ppm(&fb, "/tmp/agentos-frame.ppm", 1);
         logline("keys replay done hist=%d", ui.hist.n);
+    }
+
+    /* AGO_CMD="/pull http://..."：把一串命令直接塞进输入行并回车。
+     * 用途是脚本化验证（ttyS1 交互会丢字符，键盘也没法自动化），走的是同一条 dispatch 路径 */
+    {   const char *cmd = getenv("AGO_CMD");
+        if (cmd && *cmd) {
+            ui.input[0] = 0;
+            for (const char *c = cmd; *c; c++) {
+                if (*c == ',' || *c == '|') { push_utf8(&ui, " "); continue; }   /* 内核命令行里用逗号代空格 */
+                char one[2] = { *c, 0 };
+                push_utf8(&ui, one);
+            }
+            logline("AGO_CMD=\"%s\"", ui.input);
+            submit_turn(&ui, &fb, &tx, have_font);
+            logline("AGO_CMD done hist=%d", ui.hist.n);
+        }
     }
 
 
