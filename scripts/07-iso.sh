@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# 07-iso.sh — 打「一张盘能开机」的混合启动 ISO（BIOS + UEFI 双启动）
+#
+# 为什么先做 ISO 而不是安装器：真机装机的第一步永远是"从介质启动"。
+# 之前只有 -kernel/-initrd 直启，物理机上根本没有这条路；
+# 用 grub-mkrescue 生成的 hybrid 镜像才能塞进 U 盘、放进光驱，
+# 也能直接被 QEMU 的 SeaBIOS 和 OVMF 分别加载——这是"能在所有物理机上跑"的前置条件。
+set -euo pipefail
+SRC=$(cd "$(dirname "$0")/.." && pwd)
+KERNEL=${KERNEL:-/home/user/agentos/rootfs/boot/vmlinuz-6.1.0-50-amd64}
+INITRD=${INITRD:-/home/user/agentos/agentos-tiny.cpio.gz}
+OUT=${OUT:-$SRC/build/agentos-live.iso}
+WORK=/tmp/ago-iso
+
+[ -f "$KERNEL" ] || { echo "缺内核 $KERNEL"; exit 1; }
+[ -f "$INITRD" ] || { echo "缺 initramfs $INITRD"; exit 1; }
+command -v grub-mkrescue >/dev/null || { echo "缺 grub-mkrescue（apt install grub-pc-bin grub-efi-amd64-bin xorriso mtools）"; exit 1; }
+
+echo "[1/4] 准备 iso 树"
+rm -rf "$WORK"; mkdir -p "$WORK/iso/boot/agentos" "$WORK/iso/boot/grub"
+cp "$KERNEL" "$WORK/iso/boot/agentos/vmlinuz"
+cp "$INITRD" "$WORK/iso/boot/agentos/initramfs.cpio.gz"
+
+# 两台机器内核命令行可以不一样，所以做成菜单：
+#   默认项 = 串口 + fb 控制台（物理机接显示器/串口都能看）
+#   安全项 = 强制 base 后端（老 CPU 或 GPU 后端崩了时的救命入口）
+cat > "$WORK/iso/boot/grub/grub.cfg" <<'EOF'
+set timeout=5
+set default=0
+# 无显示器的机器/服务器靠串口看菜单；有显卡的机器仍然吃 console 输出
+serial --unit=0 --speed=115200
+terminal_input console serial
+terminal_output console serial
+
+# 注意：菜单文字一律用 ASCII。grub-mkrescue 默认不带 CJK 字库（unicode.pf2 里没有
+# 中文字形），中文菜单在真机上会显示成 "??????"——本轮在 BIOS 启动里实际见到过。
+#
+# gfxpayload 用 GRUB 自己的写法，取代已废弃的 vga=0x318（GRUB 会在屏幕上提示
+# "vga=0x318 is deprecated"），仍然保证内核拿到 1024x768 真 framebuffer。
+
+menuentry "AgentOS (standard boot)" {
+    set gfxpayload=1024x768x24
+    linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet
+    initrd /boot/agentos/initramfs.cpio.gz
+}
+menuentry "AgentOS (safe: force CPU baseline backend)" {
+    set gfxpayload=1024x768x24
+    linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet GGML_BACKEND_PATH=/opt/agentos/lib/backends/base
+    initrd /boot/agentos/initramfs.cpio.gz
+}
+menuentry "AgentOS (debug: serial shell + verbose engine)" {
+    set gfxpayload=1024x768x24
+    linux /boot/agentos/vmlinuz console=ttyS0,115200 AGO_SHELL=1 AGO_ENGINE_LOG=console AGO_ENGINE_WAIT=1800000
+    initrd /boot/agentos/initramfs.cpio.gz
+}
+menuentry "AgentOS (demo: auto-type nihao and ask)" {
+    set gfxpayload=1024x768x24
+    linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_SKIP_PROBE=1 AGO_VKBD=nihao,spc,enter AGO_ENGINE_WAIT=1800000
+    initrd /boot/agentos/initramfs.cpio.gz
+}
+EOF
+
+echo "[2/4] grub-mkrescue（BIOS eltorito + x86_64-efi 同时打进去）"
+grub-mkrescue -o "$OUT" "$WORK/iso" 2>&1 | tail -3
+
+echo "[3/4] 校验双启动结构"
+xorriso -indev "$OUT" -report_el_torito as_mkisofs 2>/dev/null | grep -E "bios|efi" | head -4 || true
+ls -lh "$OUT" | awk '{print "  ISO", $5}'
+
+echo "[4/4] 完成：$OUT"
