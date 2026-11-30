@@ -242,26 +242,34 @@ static void switch_to_real_root(char **argv)
     mount("tmpfs", "/tmp", "tmpfs", 0, "size=256M");
     mkdir("/dev/shm", 0755);
     mount("tmpfs", "/dev/shm", "tmpfs", 0, "size=64M");
-    /* 数据分区 = 根分区所在盘的 1 号分区（就是装引导的那个 FAT32）。
-     * 它是整盘上唯一可写的地方：squashfs 根只读，/tmp 是内存。
-     * 挂不上不算失败（U 盘 live 模式没有 p1），审计退回内存。 */
+    /* 数据分区必须是 p3（安装器预留的 ext4），不是 p1 —— p1 是 FAT32 引导分区，
+     * 把它当 /var/agent 会让审计链写进启动盘里（本轮实测：装机盘的 p1 就被挂成了
+     * 数据分区，随后磁盘侧 datapart 再把 vda3 覆盖挂上去，vfat 一直叠在下面）。
+     * 顺序：先试 p3 ext4；没格式化成功（首次装机是空的）就只是建目录，交给磁盘侧
+     * 的 datapart 格式化后再挂；容器/老盘没有 p3 时才退回 p1 的 FAT32。 */
     {
-        char data[128];
-        snprintf(data, sizeof(data), "%s", dev);
-        size_t dl = strlen(data);
-        if (dl && data[dl-1] >= '0' && data[dl-1] <= '9') data[dl-1] = '1';
+        char d3[128], d1[128];
+        snprintf(d3, sizeof(d3), "%s", dev);
+        size_t dl = strlen(d3);
+        if (dl && d3[dl-1] >= '0' && d3[dl-1] <= '9') d3[dl-1] = '3';
+        snprintf(d1, sizeof(d1), "%s", dev);
+        if (dl && d1[dl-1] >= '0' && d1[dl-1] <= '9') d1[dl-1] = '1';
         mkdir("/var", 0755); mkdir("/var/agent", 0755);
         int mrc = -1;
-        if (access(data, F_OK) == 0) {
-            mrc = mount(data, "/var/agent", "vfat", 0, "iocharset=utf8");
-            if (mrc != 0) { logline("switch_root: vfat(ioutf8) 失败 errno=%d，再试默认字符集", errno);
-                            mrc = mount(data, "/var/agent", "vfat", 0, NULL); }
+        if (access(d3, F_OK) == 0) mrc = mount(d3, "/var/agent", "ext4", 0, "rw,noatime");
+        if (mrc == 0) {
+            logline("switch_root: 数据分区 %s 已挂到 /var/agent（ext4 可写）", d3);
+        } else {
+            logline("switch_root: p3 %s 暂不可挂 errno=%d（首次装机未格式化，交给 datapart）", d3, errno);
+            /* 有 p3 就不再退到 p1：p1 是引导分区，往里写会污染启动盘。
+             * 只有整盘没有 p3（容器/老镜像）才把 p1 的 FAT32 当数据落点。 */
+            if (access(d3, F_OK) != 0 && access(d1, F_OK) == 0 && mrc != 0) {
+                mrc = mount(d1, "/var/agent", "vfat", 0, "iocharset=utf8");
+                if (mrc != 0) { mrc = mount(d1, "/var/agent", "vfat", 0, NULL); }
+                if (mrc == 0) logline("switch_root: 退回 %s(FAT32) 当 /var/agent（审计非持久警告）", d1);
+                else logline("switch_root: %s 也挂不上 errno=%d，审计退回内存", d1, errno);
+            }
         }
-        if (mrc == 0)
-            logline("switch_root: 数据分区 %s 已挂到 /var/agent（可写，审计/状态落这里）", data);
-        else
-            logline("switch_root: 数据分区 %s 挂载失败 errno=%d (%s)，审计退回内存",
-                    data, errno, strerror(errno));
     }
     setenv("AGO_SWITCHED_ROOT", "1", 1);
     logline("switch_root: 完成，exec 磁盘上的 /init");
