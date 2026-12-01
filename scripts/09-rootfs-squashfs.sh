@@ -153,8 +153,12 @@ rm -f "$OUT"
 sudo mksquashfs "$ROOT" "$OUT" -noappend -comp gzip -b 131072 -no-progress >/dev/null
 sudo chown "$(id -u):$(id -g)" "$OUT"
 # 装配校验：镜像里必须有 PID1、引擎、公钥，缺任何一个都当场失败，别等到开机才发现
+# 清单先落到文件里：`unsquashfs -l | grep -q` 在 set -o pipefail 下会被 SIGPIPE 判成失败
+# （grep -q 命中即退出 → 上游 SIGPIPE → 整条管道非 0），实测会让"装配校验"误报缺 agent-init。
+SLIST=/tmp/.ago-sqlist
+unsquashfs -l "$OUT" > "$SLIST"
 for chk in opt/agentos/bin/agent-init opt/agentos/bin/llama-server root/.ssh/authorized_keys; do
-  unsquashfs -l "$OUT" | grep -q "squashfs-root/$chk" || { echo "!! p2.img 缺 /$chk（mksquashfs 权限问题？）" >&2; exit 1; }
+  grep -q "squashfs-root/$chk" "$SLIST" || { echo "!! p2.img 缺 /$chk（mksquashfs 权限问题？）" >&2; exit 1; }
 done
 echo "  装配校验 ok：/init、llama-server、/root/.ssh/authorized_keys 都在镜像里"
 # 补齐到 1MB 整数倍：squashfs 只按 bytes_used 读数据，尾部填充无副作用；

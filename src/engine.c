@@ -622,14 +622,41 @@ engine_up:
      * 长度按 prompt 实际字节申请（转义最多把 1 字节变 6 字节），不再砍在半截 JSON 上。 */
     size_t pcap = strlen(prompt) * 6 + 8;
     char *pesc = malloc(pcap);
-    char *body = malloc(pcap + 1024);
+    char *body = malloc(pcap + 2048);
     char req[4096];
     if (!pesc || !body) { free(pesc); free(body); snprintf(out, cap, "(内存不足，请求发不出去)"); return 0; }
     json_escape(pesc, pcap, prompt);
-    snprintf(body, pcap + 1024,
-             "{\"model\":\"local\",\"temperature\":0.7,\"top_p\":0.9,\"max_tokens\":%d,"
-             "\"messages\":[{\"role\":\"system\",\"content\":\"你是 AgentOS 的内置助手，回答必须简短、口语化，不要 markdown。\"},"
-             "{\"role\":\"user\",\"content\":\"%s\"}]}", n_predict, pesc);
+    /* 第八十二轮：系统提示里带上本机真实事实。原来提示只有一句"简短口语化"，
+     * 模型被问"这台机器几个核"只能猜——实测 1.5B 答 1、0.5B 也答 1，都是编的。
+     * 事实由 PID1 自己读，不靠模型记忆；并明说"不确定就说不知道"，压住编造面。 */
+    {
+        long ncores = sysconf(_SC_NPROCESSORS_ONLN);
+        long memmb = 0;
+        FILE *mf = fopen("/proc/meminfo", "r");
+        if (mf) {
+            char l[128];
+            while (fgets(l, sizeof(l), mf)) {
+                if (!strncmp(l, "MemTotal:", 9)) { memmb = atol(l + 9) / 1024; break; }
+            }
+            fclose(mf);
+        }
+        const char *mb = model && model[0] ? strrchr(model, '/') : NULL;
+        mb = mb ? mb + 1 : (model ? model : "");
+        char sysraw[420];
+        /* 提示词要短到"几个 token"级别：实测 TCG 纯 CPU 上 prompt eval 是 1.8 s/token
+         * （105 token 要 188 s），系统提示每多 10 个 token 就多 18 s 等待。
+         * 所以这里只放事实，不放解释；风格约束压成一句英文。 */
+        snprintf(sysraw, sizeof(sysraw),
+                 "Facts: %ld CPU cores, %ld MB RAM. Answer in one short plain sentence; say unknown if unsure.",
+                 ncores > 0 ? ncores : 1, memmb);
+        (void)mb;
+        char sysesc[900];
+        json_escape(sysesc, sizeof(sysesc), sysraw);
+        snprintf(body, pcap + 2048,
+                 "{\"model\":\"local\",\"temperature\":0.7,\"top_p\":0.9,\"max_tokens\":%d,"
+                 "\"messages\":[{\"role\":\"system\",\"content\":\"%s\"},"
+                 "{\"role\":\"user\",\"content\":\"%s\"}]}", n_predict, sysesc, pesc);
+    }
     int blen = (int)strlen(body);
     free(pesc);
 
