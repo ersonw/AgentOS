@@ -21,6 +21,8 @@
 #include <sys/mount.h>
 #include <sys/sysmacros.h>   /* makedev：live 根要自己 mknod /dev/loop0 */
 #include <sys/stat.h>
+#include <sys/statvfs.h>   /* 第八十轮：/pull 下载前查剩余空间 */
+#include <strings.h>       /* strncasecmp：解析 HEAD 的 Content-Length */
 #include <sys/wait.h>
 #include <time.h>
 #include <stdarg.h>
@@ -1060,6 +1062,40 @@ static void cmd_pull(ui_state_t *s, const char *url, const char *dir)
     long got = 0;
     int rc = -1;
     const char *curl = "/opt/agentos/bin/curl";
+    /* 第八十轮：大模型会真把盘塞满（/var/agent 只有 1.85 GB，/tmp 只有 256 MB），
+     * 下到一半 ENOSPC 会留半截文件并让引擎/任务一起受影响。先 HEAD 问大小，
+     * 剩余空间不够（预留 64 MB）就直接拒绝并报数字，别等到写满才失败。 */
+    long want = 0;
+    if (access(curl, X_OK) == 0) {
+        snprintf(cmd, sizeof(cmd), "%s -fsSI --max-time 10 -o /tmp/.pullhead '%s' 2>/dev/null", curl, url);
+        if (system(cmd) == 0) {
+            FILE *hf = fopen("/tmp/.pullhead", "r");
+            if (hf) {
+                char hl[400];
+                while (fgets(hl, sizeof(hl), hf)) {
+                    if (!strncasecmp(hl, "content-length:", 15)) {
+                        want = atol(hl + 15);
+                        break;
+                    }
+                }
+                fclose(hf);
+            }
+        }
+    }
+    if (want > 0) {
+        struct statvfs vfs;
+        unsigned long long avail = 0;
+        if (statvfs(dirbuf, &vfs) == 0)
+            avail = (unsigned long long)vfs.f_bavail * (unsigned long long)vfs.f_frsize;
+        if (avail && avail < (unsigned long long)want + (64ULL << 20)) {
+            snprintf(line, sizeof(line), "AI> 空间不足：要 %.1f MB，%s 只剩 %.1f MB（去掉 -- 换成小一号的量化）",
+                     (double)want / 1048576.0, dirbuf, (double)avail / 1048576.0);
+            ui_hist_add(s, line, C_WARN);
+            logline("pull SPACE REFUSE url=%s want=%ld avail=%llu dir=%s", url, want, avail, dirbuf);
+            return;
+        }
+        logline("pull precheck size=%ld avail_ok dir=%s", want, dirbuf);
+    }
     if (access(curl, X_OK) == 0) {
         snprintf(cmd, sizeof(cmd), "%s -fsSL --connect-timeout 20 -o '%s' '%s' 2>/tmp/.pull", curl, staged, url);
         rc = system(cmd);
@@ -1528,7 +1564,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
         } else if (!strncmp(q, "/sh", 3)) {
             const char *a = q + 3;
             while (*a == ' ') a++;
-            if (!*a) ui_hist_add(s, "AI> 用法：/sh <shell 命令>（cat/sed/echo/grep/curl/wget... 都在）", C_WARN);
+            if (!*a) ui_hist_add(s, "AI> 用法：/sh <shell 命令>（cat/sed/echo/grep 都在；https 请用 /opt/agentos/bin/curl，guest 的 wget 不校验证书）", C_WARN);
             else {
                 /* 第六十四轮：改用 tool_sh（fork+exec+超时+输出上限），不再 popen：
                  * popen 在 PID1 里跑等于把 SIGCHLD 回收和 stdio 都搅在一起，也没有超时，
