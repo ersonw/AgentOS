@@ -12,8 +12,11 @@
 #include <string.h>
 #include <unistd.h>
 #include <stdio.h>
+#include <signal.h>
 
 eng_proc_t g_ep;                 /* 全局引擎句柄：子 agent 与父 UI 共用一个已就绪的引擎 */
+int g_engine_in_child = 0;       /* 第六十三轮：子进程置 1，engine 的重启分支据此改走"请求父进程" */
+static int g_child_id = 0;       /* 子进程里自己的任务号（写给 restart.req 用） */
 
 static task_t g_tasks[TASK_MAX];
 static int    g_nt = 0;
@@ -49,6 +52,8 @@ static const char *task_dir(int id, char *buf, size_t cap)
     return buf;
 }
 
+int task_count(void) { return g_nt; }
+
 int task_running(void)
 {
     int n = 0;
@@ -72,6 +77,8 @@ int task_spawn(const char *prompt, const char *model, int threads, long wait_ms)
         /* ---- 子 agent ---- */
         char *A = calloc(1, 2048);
         if (!A) _exit(30);
+        g_engine_in_child = 1;       /* 第六十三轮：别在子进程里 engine_stop 父进程在用的引擎 */
+    g_child_id = id;
         int n = engine_ask(&g_ep, model ? model : "", prompt, 96, threads,
                            A, 2048, wait_ms);
         char path[128];
@@ -89,16 +96,24 @@ int task_spawn(const char *prompt, const char *model, int threads, long wait_ms)
                     getenv("GGML_BACKEND_PATH") ? getenv("GGML_BACKEND_PATH") : "-");
             fclose(f);
         }
-        logline("子 agent t%d 结束 bytes=%d", id, n);
+        int req = 0;
+        {   char rp[128];
+            snprintf(rp, sizeof(rp), "%s/restart.req", dir);
+            req = access(rp, F_OK) == 0;
+        }
+        logline("子 agent t%d 结束 bytes=%d restart_req=%d", id, n, req);
         free(A);
-        _exit(n > 0 ? 0 : 1);
+        _exit(req ? 3 : (n > 0 ? 0 : 1));   /* 3 = 请父进程重启引擎后重跑 */
     }
 
     /* ---- 父：登记 ---- */
     task_t *t = &g_tasks[g_nt++];
     memset(t, 0, sizeof(*t));
     t->id = id; t->pid = pid; t->state = 0; t->t0 = (long)ETICK();
+    t->threads = threads; t->wait_ms = wait_ms; t->tries = 1;
     snprintf(t->prompt, sizeof(t->prompt), "%s", prompt);
+    snprintf(t->model, sizeof(t->model), "%s", model ? model : "");
+    task_save();
     logline("子 agent t%d 起 pid=%d prompt=\"%.60s\"（在跑 %d 个）", id, (int)pid, prompt, task_running());
     return id;
 }
@@ -115,7 +130,7 @@ void task_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
 
         t->t1 = (long)ETICK();
         int ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
-        t->state = ok ? 1 : 2;
+        int need_restart = WIFEXITED(st) && WEXITSTATUS(st) == 3;
         char dir[96], path[128];
         task_dir(t->id, dir, sizeof(dir));
         snprintf(path, sizeof(path), "%s/out.txt", dir);
@@ -126,15 +141,59 @@ void task_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
             t->bytes = (int)n;
             fclose(f);
         }
+        if (need_restart) {
+            /* 第六十三轮：子 agent 撞到"变体装载超时"，它只写了 restart.req，
+             * 真正停/起引擎由父进程做（否则父子抢同一个 engine pid）。 */
+            char dir0[96], rp[128];
+            task_dir(t->id, dir0, sizeof(dir0));
+            snprintf(rp, sizeof(rp), "%s/restart.req", dir0);
+            t->restart_req = 1; t->state = 2;
+            logline("子任务 t%d 请求换基线重启引擎（restart.req 命中）", t->id);
+            ui_hist_add(s, "AI> 子 agent 报告引擎装载卡住，正在换基线重启引擎…", C_WARN);
+            if (t->tries >= 2) {
+                /* 已经重试过一次还卡在同一处：别再无限循环，明确失败让用户看见 */
+                t->state = 2;
+                snprintf(t->out, sizeof(t->out), "(变体后端装载两次都超时，已放弃；/task retry %d 可再试)", t->id);
+                ui_hist_add(s, "AI> 子任务连续两次卡在引擎装载，已放弃（可 /task retry 再试）", C_WARN);
+                logline("子任务 t%d 重试次数用尽，放弃", t->id);
+                task_save();
+                changed = 1;
+                continue;
+            }
+            engine_force_base_cpu();     /* 父进程自己的环境也要切，否则重起的子 agent 又撞同堵墙 */
+            engine_stop(&g_ep);
+            memset(&g_ep, 0, sizeof(g_ep)); g_ep.master = -1;
+            if (engine_start(&g_ep, t->model, t->threads, 120000) == 0) {
+                char line[300];
+                int nid = task_spawn(t->prompt, t->model, t->threads, t->wait_ms);
+                if (nid > 0) {
+                    g_tasks[g_nt - 1].tries = t->tries + 1;
+                    snprintf(line, sizeof(line), "AI> 引擎已换基线，原任务重起为 t%d（第 %d 次尝试）", nid, t->tries + 1);
+                } else snprintf(line, sizeof(line), "AI> 引擎已换基线，但任务重起失败 rc=%d", nid);
+                ui_hist_add(s, line, C_TEXT);
+                logline("%s", line + 4);
+            } else {
+                snprintf(t->out, sizeof(t->out), "(换基线后引擎仍起不来 status=%d)", g_eng_status);
+                ui_hist_add(s, "AI> 换基线后引擎仍起不来，任务放弃", C_WARN);
+            }
+            task_save();
+            changed = 1;
+            continue;
+        }
+        t->state = ok ? 1 : 2;
+        t->signo = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
         if (!ok && !t->out[0])
-            snprintf(t->out, sizeof(t->out), "(子 agent 异常退出 status=%d，日志见 /var/agent/tasks/t%d/out.txt)", st, t->id);
+            snprintf(t->out, sizeof(t->out), "(子 agent 异常退出 status=%d%s，日志见 %s/t%d/out.txt)",
+                     st, t->signo ? " 被信号打断" : "", task_base(), t->id);
 
         char line[720];
         snprintf(line, sizeof(line), "AI> [子任务 t%d] 完成 %ld ms，%d 字节：%.500s",
                  t->id, t->t1 - t->t0, t->bytes, t->out);
         for (char *q = line; *q; q++) if (*q == '\n') *q = ' ';
         ui_hist_add(s, line, t->state == 1 ? C_TEXT : C_WARN);
-        logline("子任务 t%d 回收 state=%d dt=%ldms bytes=%d", t->id, t->state, t->t1 - t->t0, t->bytes);
+        logline("子任务 t%d 回收 state=%d dt=%ldms bytes=%d signo=%d", t->id, t->state,
+                t->t1 - t->t0, t->bytes, t->signo);
+        task_save();
         changed = 1;
     }
     if (changed) {
@@ -148,9 +207,124 @@ int task_list(char *buf, size_t cap)
     size_t o = 0; o += snprintf(buf + o, cap - o, "子 agent 任务：%d 个（在跑 %d）\n", g_nt, task_running());
     for (int i = 0; i < g_nt && o < cap; i++) {
         task_t *t = &g_tasks[i];
-        const char *st = t->state == 0 ? "运行中" : (t->state == 1 ? "完成" : "失败");
-        o += snprintf(buf + o, cap - o, "  t%d %s pid=%d %ld ms %d 字节 — %.60s\n",
-                      t->id, st, (int)t->pid, (t->state ? t->t1 - t->t0 : 0), t->bytes, t->prompt);
+        const char *st = t->state == 0 ? "运行中" : (t->state == 1 ? "完成" : (t->state == 3 ? "已取消" : "失败"));
+        o += snprintf(buf + o, cap - o, "  t%d %s pid=%d %ld ms %d 字节 第%d次 — %.60s\n",
+                      t->id, st, (int)t->pid, (t->state ? t->t1 - t->t0 : 0), t->bytes, t->tries, t->prompt);
     }
     return (int)o;
+}
+
+/* ---------- 第六十三轮：取消 / 重试 / 持久化 / 子进程侧重启请求 ---------- */
+
+int task_stop(int id, ui_state_t *s)
+{
+    for (int i = 0; i < g_nt; i++) {
+        task_t *t = &g_tasks[i];
+        if (t->id != id) continue;
+        if (t->state != 0) return -2;
+        if (kill(t->pid, SIGKILL) != 0 && errno != ESRCH) {
+            logline("/task stop t%d kill 失败 errno=%d", id, errno);
+            return -3;
+        }
+        int st = 0;
+        waitpid(t->pid, &st, 0);          /* 阻塞回收：刚杀掉，必然立刻返回 */
+        t->t1 = (long)ETICK();
+        t->state = 3;
+        t->signo = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
+        char dir[96], path[128];
+        task_dir(t->id, dir, sizeof(dir));
+        snprintf(path, sizeof(path), "%s/out.txt", dir);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            size_t n = fread(t->out, 1, sizeof(t->out) - 1, f);
+            t->out[n] = 0; t->bytes = (int)n; fclose(f);
+        }
+        logline("子任务 t%d 已取消 dt=%ldms 已产出 %d 字节 signo=%d", id, t->t1 - t->t0,
+                t->bytes, t->signo);
+        if (s) {
+            char line[400];
+            snprintf(line, sizeof(line), "AI> [子任务 t%d] 已取消（跑了 %ld ms，已产出 %d 字节）",
+                     id, t->t1 - t->t0, t->bytes);
+            ui_hist_add(s, line, C_WARN);
+        }
+        task_save();
+        return 0;
+    }
+    return -1;
+}
+
+int task_retry(int id, ui_state_t *s)
+{
+    for (int i = 0; i < g_nt; i++) {
+        task_t *t = &g_tasks[i];
+        if (t->id != id) continue;
+        if (t->state == 0) return -4;     /* 还在跑，先 stop */
+        int nid = task_spawn(t->prompt, t->model, t->threads, t->wait_ms);
+        if (nid > 0) g_tasks[g_nt - 1].tries = t->tries + 1;
+        if (s && nid > 0) {
+            char line[300];
+            snprintf(line, sizeof(line), "AI> [子任务 t%d] 按原 prompt 重起为 t%d（第 %d 次）",
+                     id, nid, t->tries + 1);
+            ui_hist_add(s, line, C_ACCENT);
+        }
+        return nid;
+    }
+    return -1;
+}
+
+void task_save(void)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "%s/registry.txt", task_base());
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "# v1 nt=%d\n", g_nt);
+    for (int i = 0; i < g_nt; i++) {
+        task_t *t = &g_tasks[i];
+        char pr[128];
+        snprintf(pr, sizeof(pr), "%s", t->prompt);
+        for (char *q = pr; *q; q++) if (*q == '\n' || *q == '\t') *q = ' ';
+        fprintf(f, "%d\t%d\t%d\t%ld\t%d\t%s\n", t->id, t->state, t->tries,
+                t->state ? t->t1 - t->t0 : 0, t->bytes, pr);
+    }
+    fclose(f);
+}
+
+int task_dump_prev(char *buf, size_t cap)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "%s/registry.txt", task_base());
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    size_t o = 0;
+    char ln[256];
+    while (fgets(ln, sizeof(ln), f) && o < cap) {
+        if (ln[0] == '#') continue;
+        int id, st, tries, bytes; long dt;
+        char pr[128] = "";
+        if (sscanf(ln, "%d\t%d\t%d\t%ld\t%d\t%127[^\n]", &id, &st, &tries, &dt, &bytes, pr) < 5) continue;
+        const char *sst = st == 0 ? "中断(上次运行未回收)" : (st == 1 ? "完成" : (st == 3 ? "已取消" : "失败"));
+        o += snprintf(buf + o, cap - o, "  上次 t%d %s %ld ms %d 字节 第%d次 — %.60s\n",
+                      id, sst, dt, bytes, tries, pr);
+    }
+    fclose(f);
+    return (int)o;
+}
+
+const char *task_child_reqpath(void)
+{
+    static char rp[128];
+    snprintf(rp, sizeof(rp), "%s/t%d/restart.req", task_base(), g_child_id);
+    return rp;
+}
+
+int task_child_write_req(void)
+{
+    const char *p = task_child_reqpath();
+    FILE *f = fopen(p, "w");
+    if (!f) { logline("!! 子进程写不了 restart.req（%s）", p); return -1; }
+    fputs("want=base\n", f);
+    fclose(f);
+    logline("子 agent 写下 restart.req（%s），由父进程执行换基线重启", p);
+    return 0;
 }

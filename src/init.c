@@ -1473,8 +1473,9 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 }
             } else ui_hist_add(s, "AI> 还没装任何应用（/git 拉源码，/gh 装 release）", C_WARN);
         } else if (!strncmp(q, "/tasks", 6)) {
-            char buf[1024];
+            char buf[2048];
             int n = task_list(buf, sizeof(buf));
+            if (task_count() == 0) n += task_dump_prev(buf + n, sizeof(buf) - n);   /* 只有内存里没任务（刚重启）才显示上轮快照，否则会与实时列表重复 */
             char *ln = buf;
             while (ln && *ln) {
                 char *nl = strchr(ln, '\n');
@@ -1486,6 +1487,35 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
         } else if (!strncmp(q, "/task ", 6) || !strcmp(q, "/task")) {
             const char *p = q + 5;
             while (*p == ' ') p++;
+            /* 第六十三轮：/task stop tN、/task retry tN */
+            if (!strncmp(p, "stop ", 5)) {
+                const char *np = p + 5; while (*np == ' ' || *np == 't') np++;   /* "stop t1" / "stop 1" 都认 */
+                int id = atoi(np);
+                int rc = task_stop(id, s);
+                char line[240];
+                if (rc == 0) snprintf(line, sizeof(line), "AI> 已请求取消 t%d", id);
+                else if (rc == -1) snprintf(line, sizeof(line), "AI> 没有 t%d 这个任务（/tasks 看列表）", id);
+                else if (rc == -2) snprintf(line, sizeof(line), "AI> t%d 已经结束了，不用取消", id);
+                else snprintf(line, sizeof(line), "AI> t%d 取消失败 rc=%d", id, rc);
+                if (rc != 0) ui_hist_add(s, line, C_WARN);
+                else { /* task_stop 自己已经贴了一行进度，这里只补一句确认 */ ui_hist_add(s, line, C_TEXT); }
+            } else if (!strncmp(p, "retry ", 6)) {
+                const char *np = p + 6; while (*np == ' ' || *np == 't') np++;
+                int id = atoi(np);
+                if (!g_ep_ready) {
+                    char model[320];
+                    if (first_model(model, sizeof(model))) {
+                        long ncpu = sysconf(_SC_NPROCESSORS_ONLN); if (ncpu < 1) ncpu = 1; if (ncpu > 8) ncpu = 8;
+                        if (engine_start(&g_ep, model, (int)ncpu, 120000) == 0) g_ep_ready = 1;
+                    }
+                }
+                int nid = task_retry(id, s);
+                char line[240];
+                if (nid > 0) snprintf(line, sizeof(line), "AI> t%d 已重起为 t%d（在跑 %d 个）", id, nid, task_running());
+                else if (nid == -4) snprintf(line, sizeof(line), "AI> t%d 还在跑，先 /task stop %d", id, id);
+                else snprintf(line, sizeof(line), "AI> 重试失败 rc=%d", nid);
+                if (nid != -1) ui_hist_add(s, line, nid > 0 ? C_ACCENT : C_WARN);
+            } else
             if (!*p) ui_hist_add(s, "AI> 用法：/task <一句话任务>（起一个子 agent，结果自动贴回来）", C_WARN);
             else {
                 char model[320];
@@ -1775,8 +1805,32 @@ static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *t
             push_utf8(s, " ");
         }
     } else {
-        char one[2] = { (char)ch, 0 };
-        push_utf8(s, one);
+        /* 第六十三轮：拼音还没上屏时先把它落定，再接当前字符。
+         * 实测缺陷（r63-a.log）：ASCII 模式下打 "/task stop t1"，字母 t 留在拼音缓冲里、
+         * 数字 1 直接按 icur 插进 input，回车时拼音才"上屏"—— 结果 input 变成
+         * "/task stop 1t"，命令解析成 prompt="stop 1t"，/task stop 永远打不中。
+         * 标准输入法的行为：输入非字母键先结束当前组字；有候选且按 1-9 则选候选。 */
+        int picked = 0;
+        if (s->pinyin[0]) {
+            if (s->ncand && ch >= '1' && ch <= '9') {
+                const char *r = ime_pick(im, ch - '1');
+                if (r && *r) {
+                    push_utf8(s, r);
+                    picked = 1;
+                    if (getenv("AGO_KBD_DEBUG")) logline("cand 数字选 %c -> %s", ch, r);
+                }
+            }
+            if (!picked) {
+                const char *r = s->ncand ? ime_top(im) : s->pinyin;
+                if (r && *r) push_utf8(s, r);
+            }
+            s->pinyin[0] = 0; s->ncand = 0;
+            ime_reset(im); ime_sync(s, im);
+        }
+        if (!picked) {
+            char one[2] = { (char)ch, 0 };
+            push_utf8(s, one);
+        }
     }
     if (have_font) ui_render(fb, tx, s);
 }

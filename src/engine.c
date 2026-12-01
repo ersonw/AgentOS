@@ -9,6 +9,7 @@
  */
 #include "agentos.h"
 #include "engine.h"
+#include "tasks.h"   /* 第六十三轮：g_engine_in_child / task_child_write_req */
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -456,6 +457,14 @@ retry:
                 if (used >= lim && fallback_to_base_cpu()) {
                     logline("变体后端装载 %ld s 仍未 ready → 停掉换基线重起（AGO_LOAD_STALL_MS=%ld）",
                             used / 1000, lim);
+                    /* 第六十三轮：在子 agent 进程里绝不能自己 engine_stop ——
+                     * 引擎进程的 pid 登记（/tmp/.engine.pid）属父进程，子进程停掉它等于
+                     * 把父 UI 正在等的那台服务一起杀掉。改为写请求文件，父循环负责重启。 */
+                    if (g_engine_in_child) {
+                        task_child_write_req();
+                        snprintf(out, cap, "(变体装载超时，已请父进程换基线重启)");
+                        return -2;
+                    }
                     engine_stop(ep);
                     memset(ep, 0, sizeof(*ep)); ep->master = -1;
                     if (engine_start(ep, model ? model : "", threads, boot_wait) == 0) {
@@ -493,6 +502,10 @@ retry:
     }
     return (int)l;
 }
+
+/* 第六十三轮：父进程替子 agent 换基线时也要改自己的环境变量，
+ * 否则父进程还是 fake/avx2 路径，重起出来的子 agent 又撞同一堵墙（实测 t1→t2→t3 无限循环）。 */
+int engine_force_base_cpu(void) { return fallback_to_base_cpu(); }
 
 int engine_read(eng_proc_t *ep, char *out, size_t cap) { (void)ep; (void)out; (void)cap; return -1; }
 int engine_reap(eng_proc_t *ep) { (void)ep; return g_eng_status; }

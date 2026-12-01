@@ -19,6 +19,12 @@ typedef struct {
     int  bytes;
     char prompt[128];
     char out[600];
+    char model[320];         /* 第六十三轮：重试要能按原样再起一个子 agent */
+    int  threads;
+    long wait_ms;
+    int  tries;              /* 第几次尝试（1 起），引擎换基线重试后 +1 */
+    int  restart_req;        /* 子进程请求父进程重启引擎（父循环负责真正重启） */
+    int  signo;              /* 取消/被信号杀掉时记录 */
 } task_t;
 
 /* 起一个子 agent；成功返回任务号（>0），失败返回负值 */
@@ -27,6 +33,20 @@ int  task_spawn(const char *prompt, const char *model, int threads, long wait_ms
 void task_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font);
 /* 生成列表文本（/tasks 用）；返回写入字节数 */
 int  task_list(char *buf, size_t cap);
+/* 注册表里登记过多少个任务（含已完成） */
+int  task_count(void);
 /* 正在跑的任务数 */
 int  task_running(void);
+
+/* 第六十三轮：取消 / 重试 / 注册表持久化 / 子进程侧的引擎重启请求
+ * 子 agent 走到"变体装载超时→换基线"分支时不能自己 engine_stop（会杀掉父进程在用的引擎），
+ * 改为写 restart.req，由父循环执行 engine_stop + engine_start 后再把原任务重起一次。 */
+int  task_stop(int id, ui_state_t *s);      /* 0 成功，-1 没有这个任务，-2 已完成，-3 kill 失败 */
+int  task_retry(int id, ui_state_t *s);     /* 把失败/取消的任务按原 prompt 再起一个，返回新 id 或负值 */
+void task_save(void);                       /* 把注册表写 <base>/registry.txt（跨重启可读） */
+int  task_dump_prev(char *buf, size_t cap); /* 上一次运行的注册表快照（重启后 /tasks 里可见） */
+/* 子进程侧：标记"我在子进程里"，engine 走重启分支时会改用写请求文件而不是 engine_stop */
+extern int g_engine_in_child;
+const char *task_child_reqpath(void);       /* 子进程里返回 <base>/tN/restart.req 的路径 */
+int  task_child_write_req(void);            /* 写 restart.req；成功 0 */
 #endif

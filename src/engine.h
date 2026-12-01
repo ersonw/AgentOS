@@ -18,5 +18,8 @@ int  engine_stop (eng_proc_t *ep);
 /* 让引擎日志走调用方的日志通道（真机上 PID1 的 stderr 不可见，日志会凭空消失） */
 void engine_set_logger(void (*fn)(const char *));
 
+/* 第六十三轮：把 GGML_BACKEND_PATH 强制切到 CPU 基线（父进程代为重启时用） */
+int  engine_force_base_cpu(void);
+
 extern int g_eng_status, g_eng_raw;
 #endif
