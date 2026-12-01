@@ -393,6 +393,53 @@ static int backend_fallback_cpu(eng_proc_t *ep)
     return 1;
 }
 
+/* ---- 后台探测（第五十五轮）----
+ * E163 把探测挪到后端装配之后是对的，但那 5 s 直接压在开机主路径上：
+ * interactive ready 从 5.4 s 变成 9.2 s。开机要的是"立刻能用"，探测只是"后端能不能出词"的
+ * 健康结论，晚一点知道没关系 —— 于是 fork 一个子进程去探，结论写 /tmp/.probe，
+ * 主循环空闲时读回来更新状态栏。实测（TCG）对话框 5.4 s 就出来，探测结论 ~10 s 到。 */
+static int probe_backends(char *summary, size_t cap);   /* 定义在下面，这里先声明 */
+#define PROBE_RESULT "/tmp/.probe"
+static pid_t g_probe_pid;
+static int g_probe_seen;
+
+static void probe_deferred_start(void)
+{
+    char model[320];
+    if (!first_model(model, sizeof(model))) return;
+    if (getenv("AGO_SKIP_PROBE")) return;
+    unlink(PROBE_RESULT);
+    pid_t pid = fork();
+    if (pid == 0) {
+        char sum[512] = {0};
+        int n = probe_backends(sum, sizeof(sum));
+        FILE *f = fopen(PROBE_RESULT, "w");
+        if (f) { fprintf(f, "%d %s\n", n > 0 ? 1 : 0, sum); fclose(f); }
+        _exit(0);
+    }
+    g_probe_pid = pid;
+    if (pid > 0) logline("probe: 后台探测已启动 pid=%d（不再占开机时间）", (int)pid);
+}
+
+/* 主循环定期调用：子进程写好结论就收回来 */
+static int probe_collect(ui_state_t *ui, fb_t *fb, text_t *tx, int have_font)
+{
+    if (g_probe_seen) return 1;
+    FILE *f = fopen(PROBE_RESULT, "r");
+    if (!f) return 0;
+    int ok = 0; char sum[512] = {0};
+    int r = fscanf(f, "%d %511[^\n]", &ok, sum);
+    fclose(f);
+    unlink(PROBE_RESULT);
+    g_probe_seen = 1;
+    if (r < 1) return 1;
+    logline("backends(后台) n=%d [%s]", ok, sum);
+    snprintf(ui->backend, sizeof(ui->backend), "%s", sum[0] ? sum : "-");
+    ui_set_status(ui, "就绪 - 后端 %s", sum[0] ? sum : "-");
+    if (have_font) ui_render(fb, tx, ui);
+    return 1;
+}
+
 static int probe_backends(char *summary, size_t cap)
 {
     char model[320];
@@ -1815,8 +1862,16 @@ int main(int argc, char **argv)
     /* 现在后端路径与库路径都已就位，才做"能不能出词"的探测。
      * 顺序反了代价很实在：实测 UEFI 冷启动时先探一次必然 engine-fail（-3 信号），
      * 白等 1.3s，还把 UI 状态栏写成 engine-fail。 */
-    nb = probe_backends(backends, sizeof(backends));
-    logline("backends n=%d [%s]", nb, backends);
+    if (getenv("AGO_PROBE_NOW")) {          /* 取证/脚本化验证：仍要同步结论 */
+        nb = probe_backends(backends, sizeof(backends));
+        logline("backends n=%d [%s]", nb, backends);
+        g_probe_seen = 1;
+    } else {
+        { int t = (int)sysconf(_SC_NPROCESSORS_ONLN); if (t < 1) t = 1;
+          snprintf(backends, sizeof(backends), "CPU x%d - 探测中（后台）", t); }
+        nb = 1;                              /* 别让 AGO_FRAME 等依赖 nb 的分支被跳过 */
+        probe_deferred_start();
+    }
     snprintf(ui.backend, sizeof(ui.backend), "%s", nb ? backends : "-");
 
     load_kernel_modules();
@@ -2215,6 +2270,7 @@ kbd_mode:
                     if (nmouse > 0) cursor_show();
                 }
                 if ((tick++ % 660) == 0) {         /* ~2 s（单轮约 3 ms） */
+                    probe_collect(&ui, &fb, &tx, have_font);
                     int added;
                     while ((added = input_rescan_keyboards(kbs, &nkbd, KBD_MAX)) > 0) {
                         ui_set_status(&ui, "就绪 - 已接入 %d 个键盘", nkbd);
@@ -2239,6 +2295,7 @@ kbd_mode:
     for (;;) {
         if (sched_next_in(time(NULL)) >= 0) sched_tick(&ui, &fb, &tx, have_font);
         static int rescans;
+        probe_collect(&ui, &fb, &tx, have_font);
         if ((rescans++ % 2) == 0 && nkbd < KBD_MAX) {
             int added = input_rescan_keyboards(kbs, &nkbd, KBD_MAX);
             if (added > 0) {
