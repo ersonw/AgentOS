@@ -1054,7 +1054,12 @@ static void cmd_pull(ui_state_t *s, const char *url, const char *dir)
         (void)system(cmd);
         logline("pull: %s 不可写，改用 %s", dir, dirbuf);
     }
-    unlink(staged);
+    /* 第八十一轮：断点续传。之前这里是 unlink(staged)——断一次网，已下的几百 MB 直接扔，
+     * 慢网/大模型上等于从头再来。现在保留暂存文件，下次 /pull 用 curl -C - 接着要。 */
+    struct stat have_st;
+    long have = 0;
+    if (stat(staged, &have_st) == 0 && S_ISREG(have_st.st_mode)) have = (long)have_st.st_size;
+    if (have > 0) logline("pull: 发现暂存 %s 已有 %ld 字节，尝试续传", staged, have);
 
     /* 下载策略：有 vendor curl 就用它（https 也能下，CA 在 /etc/ssl/certs）；
      * 没有就走内置 HTTP 客户端（只 http://）。镜像自带 busybox wget 在本 guest 必 SIGSEGV（账本 E65），不用。 */
@@ -1083,25 +1088,59 @@ static void cmd_pull(ui_state_t *s, const char *url, const char *dir)
         }
     }
     if (want > 0) {
+        long need = want - have;
+        if (need < 0) need = 0;
         struct statvfs vfs;
         unsigned long long avail = 0;
         if (statvfs(dirbuf, &vfs) == 0)
             avail = (unsigned long long)vfs.f_bavail * (unsigned long long)vfs.f_frsize;
-        if (avail && avail < (unsigned long long)want + (64ULL << 20)) {
+        if (avail && avail < (unsigned long long)need + (64ULL << 20)) {
             snprintf(line, sizeof(line), "AI> 空间不足：要 %.1f MB，%s 只剩 %.1f MB（去掉 -- 换成小一号的量化）",
                      (double)want / 1048576.0, dirbuf, (double)avail / 1048576.0);
             ui_hist_add(s, line, C_WARN);
             logline("pull SPACE REFUSE url=%s want=%ld avail=%llu dir=%s", url, want, avail, dirbuf);
             return;
         }
-        logline("pull precheck size=%ld avail_ok dir=%s", want, dirbuf);
+        logline("pull precheck size=%ld have=%ld avail_ok dir=%s", want, have, dirbuf);
     }
     if (access(curl, X_OK) == 0) {
-        snprintf(cmd, sizeof(cmd), "%s -fsSL --connect-timeout 20 -o '%s' '%s' 2>/tmp/.pull", curl, staged, url);
-        rc = system(cmd);
-        struct stat cs;
-        if (rc == 0 && stat(staged, &cs) == 0) got = (long)cs.st_size;
-        logline("pull via curl rc=%d bytes=%ld", rc, got);
+        if (have > 0 && want > 0 && have >= want) {
+            /* 早就下满了，只是上次没验成：跳过网络直接验 */
+            logline("pull: 暂存已完整（%ld/%ld），跳过下载", have, want);
+            rc = 0;
+        } else if (have > 0 && want > 0) {
+            snprintf(cmd, sizeof(cmd), "%s -fsSL -C - --connect-timeout 20 -o '%s' '%s' 2>/tmp/.pull", curl, staged, url);
+            rc = system(cmd);
+            int st_rc = WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+            struct stat cs;
+            if (stat(staged, &cs) == 0) got = (long)cs.st_size;
+            logline("pull resume via curl from=%ld rc=%d bytes=%ld", have, st_rc, got);
+            if (st_rc == 33 || st_rc == 36) {
+                /* 对端不认 Range（200 而不是 206）或给了错范围：续不了，退回整份重下 */
+                logline("pull: 对端不支持续传（curl=%d），整份重下", st_rc);
+                unlink(staged);
+                have = 0; got = 0;
+                snprintf(cmd, sizeof(cmd), "%s -fsSL --connect-timeout 20 -o '%s' '%s' 2>/tmp/.pull", curl, staged, url);
+                rc = system(cmd);
+                struct stat cs2;
+                if (rc == 0 && stat(staged, &cs2) == 0) got = (long)cs2.st_size;
+                logline("pull via curl(重下) rc=%d bytes=%ld", WEXITSTATUS(rc), got);
+            } else {
+                rc = st_rc;
+            }
+        } else {
+            if (have > 0) {
+                logline("pull: 无 Content-Length，无法判断续传边界，丢弃 %ld 字节重下", have);
+                unlink(staged); have = 0; got = 0;
+            }
+            snprintf(cmd, sizeof(cmd), "%s -fsSL --connect-timeout 20 -o '%s' '%s' 2>/tmp/.pull", curl, staged, url);
+            rc = system(cmd);
+            int st_rc = WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+            struct stat cs;
+            if (st_rc == 0 && stat(staged, &cs) == 0) got = (long)cs.st_size;
+            logline("pull via curl rc=%d bytes=%ld", st_rc, got);
+            rc = st_rc;
+        }
     } else {
         got = net_http_get(url, staged);
         rc = got > 0 ? 0 : -1;
@@ -1116,11 +1155,17 @@ static void cmd_pull(ui_state_t *s, const char *url, const char *dir)
         FILE *pf = fopen("/tmp/.pull", "r");
         if (pf) { if (!fgets(fl, sizeof(fl), pf)) fl[0] = 0; fclose(pf); }
         fl[strcspn(fl, "\n")] = 0;
-        const char *why = (got > 0) ? "文件太小，不像模型（已丢弃）"
-                                    : (fl[0] ? fl : "连不上或对端非 2xx");
-        snprintf(line, sizeof(line), "AI> 下载失败（%.1f s）：%s", dt / 1000.0, why);
+        long kept = (stat(staged, &st) == 0) ? (long)st.st_size : 0;
+        if (kept >= 1024) {
+            snprintf(line, sizeof(line), "AI> 下载中断（已保留 %.1f MB，重新 /pull 会从断点续传）：%s",
+                     (double)kept / 1048576.0, fl[0] ? fl : "网络中断");
+        } else {
+            if (kept > 0) unlink(staged);
+            snprintf(line, sizeof(line), "AI> 下载失败（%.1f s）：%s", dt / 1000.0,
+                     fl[0] ? fl : "连不上或对端非 2xx");
+        }
         ui_hist_add(s, line, C_WARN);
-        logline("pull FAILED url=%s got=%ld why=%s", url, got, why);
+        logline("pull FAILED url=%s got=%ld kept=%ld why=%s", url, got, kept, fl[0] ? fl : "no-detail");
         return;
     }
     unsigned char magic[4] = {0};
@@ -1133,6 +1178,15 @@ static void cmd_pull(ui_state_t *s, const char *url, const char *dir)
         ui_hist_add(s, l2, C_WARN);
         logline("pull BAD MAGIC rc=%d size=%ld", rc, (long)st.st_size);
         unlink(staged);
+        return;
+    }
+    /* 续传最容易出的错是「curl 说成功但文件少了尾巴」（连接提前关闭）——
+     * 有 Content-Length 就逐字节对，对不上不算成功，暂存留着下次继续。 */
+    if (want > 0 && st.st_size != want) {
+        snprintf(line, sizeof(line), "AI> 下载不完整：%ld / %ld 字节（已保留，重新 /pull 续传）",
+                 (long)st.st_size, want);
+        ui_hist_add(s, line, C_WARN);
+        logline("pull INCOMPLETE size=%ld want=%ld keep", (long)st.st_size, want);
         return;
     }
     rename(staged, dst);
