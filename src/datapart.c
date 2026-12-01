@@ -133,6 +133,18 @@ void datapart_pregrow(const char *rootdev)
     if (split_dev(rootdev, disk, sizeof(disk), name, sizeof(name)) != 0) return;
     snprintf(p3, sizeof(p3), "%s3", disk);
     if (access(p3, F_OK) != 0) return;
+    /* GPT 盘（LBA1 = "EFI PART"）不能走 MBR 改表：实测在 GPT 盘上 mbr_get(2) 读的是
+     * 保护性 MBR 的第 3 项（全零），于是"预扩容"把 p3 当成从 0 开始、扩到盘尾，
+     * 还往保护性 MBR 里写了假表项。GPT 盘的分区尺寸由内核直接给出，这里只需跳过。 */
+    {
+        int gfd = open(disk, O_RDONLY);
+        unsigned char g[8] = {0};
+        if (gfd >= 0) { pread(gfd, g, 8, 512); close(gfd); }
+        if (memcmp(g, "EFI PART", 8) == 0) {
+            logline("datapart: GPT 盘，跳过 MBR 预扩容（分区表不由 MBR 维护）");
+            return;
+        }
+    }
     unsigned st = 0, len = 0;
     if (mbr_get(disk, 2, &st, &len) != 0) return;
     long long total = disk_sectors(name);
@@ -206,27 +218,34 @@ void datapart_setup(const char *rootdev)
     logline("datapart: 数据分区 %s 已挂到 %s（ext4 可写）", p3, MNT);
 
     /* ---- 扩容（第二阶段）：分区已经在上一步被内核重读成新大小，
-     * 这里只负责让文件系统也长到分区末尾。判据是硬数字：分区字节数 > 文件系统字节数。 ---- */
-    long long total = disk_sectors(name);
-    unsigned st = 0, len = 0;
-    if (total <= 0 || mbr_get(disk, 2, &st, &len) != 0) return;
+     * 这里只负责让文件系统也长到分区末尾。
+     * 判据用 BLKGETSIZE64 读**分区设备本身**的字节数——第四十五轮实测：原来用
+     * mbr_get(disk,2,SECTOR) 读 MBR 第 3 项，在 GPT 盘（保护性 MBR 里只有 1 个 0xEE 项）
+     * 上读出来的是错的（日志报"分区 0.6 GB / 文件系统 0.1 GB"，实际两边都是 64MB），
+     * 于是每次开机都白跑一次 resize2fs；而 squashfs 里根本没带 resize2fs，rc=127。 */
     unsigned char sb[2048];
     int fdx = open(p3, O_RDONLY);
     if (fdx < 0) return;
+    unsigned long long part_bytes = 0;
     int rd = (int)pread(fdx, sb, sizeof(sb), 0);
+    ioctl(fdx, BLKGETSIZE64, &part_bytes);
     close(fdx);
-    if (rd < 2048) return;
+    if (rd < 2048 || part_bytes == 0) return;
     unsigned long long fs_blocks = *(unsigned *)(sb + 1024 + 4);
     unsigned fs_bs = *(unsigned *)(sb + 1024 + 24);      /* s_log_block_size 实为 log2-10 */
     unsigned long long fs_bytes = fs_blocks * ((unsigned long long)1024 << fs_bs);
-    unsigned long long part_bytes = (unsigned long long)len * SECTOR;
     if (part_bytes <= fs_bytes + 1048576ULL) {
-        logline("datapart: 文件系统已占满 p3（%.1f GB / 分区 %.1f GB），无需扩容",
-                (double)fs_bytes / 1e9, (double)part_bytes / 1e9);
+        logline("datapart: 文件系统已占满 p3（%.1f MB / 分区 %.1f MB），无需扩容",
+                (double)fs_bytes / 1e6, (double)part_bytes / 1e6);
         return;
     }
-    logline("datapart: p3 分区 %.1f GB 大于文件系统 %.1f GB，resize2fs 原地长大",
-            (double)part_bytes / 1e9, (double)fs_bytes / 1e9);
+    if (access(RESIZE2FS, X_OK) != 0) {
+        logline("datapart: p3 分区 %.1f MB > 文件系统 %.1f MB，但镜像里没有 %s，跳过扩容（数据仍可写）",
+                (double)part_bytes / 1e6, (double)fs_bytes / 1e6, RESIZE2FS);
+        return;
+    }
+    logline("datapart: p3 分区 %.1f MB 大于文件系统 %.1f MB，resize2fs 原地长大",
+            (double)part_bytes / 1e6, (double)fs_bytes / 1e6);
     char *av[] = { (char *)RESIZE2FS, p3, NULL };
     int rc = run(av, "resize2fs");
     logline("datapart: resize2fs rc=%d（0=已扩到新分区末尾）", rc);

@@ -60,20 +60,28 @@ EOF
 (cd "$OUT/espdir" && MTOOLS_SKIP_CHECK=1 mcopy -s -i "$OUT/esp.img" EFI "vmlinuz-$KREL" initrd.img ::/)
 MTOOLS_SKIP_CHECK=1 mdir -i "$OUT/esp.img" ::/ | tail -3
 
-echo "[3/4] 组 GPT 盘（p1 ESP + p2 squashfs）"
+echo "[3/4] 组 GPT 盘（p1 ESP + p2 squashfs + p3 审计数据盘）"
 P2SZ=$(stat -c %s "$P2")
 ESP_END=$(( 2048 + ESP_MB * 2048 ))
 # p2 从 ESP 结束后 1MB 对齐处开始（与 x86 p2 LBA 133120 的规则一致：ESP 64MB 时正好 133120s）
 P2_START=$ESP_END
 P2_END=$(( P2_START + (P2SZ + 511) / 512 ))
-DISK_SECTORS=$(( P2_END + 2048 ))
-rm -f "$OUT/agentos-arm64.img"
+# p3：64MB ext4，给 /var/agent（审计/状态持久化）。没有它 init 会把 p1 FAT32 当 /var/agent 并警告非持久
+P3_MB=${P3_MB:-64}
+P3_START=$(( P2_END + 2048 ))
+P3_END=$(( P3_START + P3_MB * 2048 ))
+DISK_SECTORS=$(( P3_END + 2048 ))
+rm -f "$OUT/p3.img" "$OUT/agentos-arm64.img"
+truncate -s "${P3_MB}M" "$OUT/p3.img"
+mkfs.ext4 -q -F -L AGENTDATA -O ^has_journal "$OUT/p3.img" >/dev/null
 truncate -s $(( DISK_SECTORS * 512 )) "$OUT/agentos-arm64.img"
 parted -s "$OUT/agentos-arm64.img" mklabel gpt \
   mkpart ESP fat32 2048s $((ESP_END - 1))s set 1 esp on \
-  mkpart root $((P2_START))s $((P2_END - 1))s
+  mkpart root $((P2_START))s $((P2_END - 1))s \
+  mkpart data $((P3_START))s $((P3_END - 1))s
 dd if="$OUT/esp.img" of="$OUT/agentos-arm64.img" bs=512 seek=2048 conv=notrunc status=none
 dd if="$P2" of="$OUT/agentos-arm64.img" bs=512 seek=$P2_START conv=notrunc status=none
+dd if="$OUT/p3.img" of="$OUT/agentos-arm64.img" bs=512 seek=$P3_START conv=notrunc status=none
 parted -s "$OUT/agentos-arm64.img" unit s print | sed -n '1,9p'
 
 echo "[4/4] 固件 pflash（2MB QEMU_EFI.fd → 64MB）"
