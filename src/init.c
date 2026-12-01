@@ -1536,10 +1536,17 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 extern tool_result_t *tool_sh(const char *cmd, char *out, size_t cap, long timeout_ms);
                 static char out[6000];
                 static char keep[5001];
-                tool_result_t *rr = tool_sh(a, out, sizeof(out), 20000);
+                /* 第七十九轮：20 s 写死太短 —— 在 guest 里 `go build`、装包、解压大文件
+                 * 都会被这条"安全超时"砍断，而且砍断后只剩一句"超时被杀"，用户以为命令错了。
+                 * 改成 AGO_SH_TIMEOUT（默认 60 s，允许 1 s～10 min），并在日志里带上预算。 */
+                long sh_to = 60000;
+                { const char *e = getenv("AGO_SH_TIMEOUT"); if (e) sh_to = atol(e); }
+                if (sh_to < 1000) sh_to = 1000;
+                if (sh_to > 600000) sh_to = 600000;
+                tool_result_t *rr = tool_sh(a, out, sizeof(out), sh_to);
                 size_t got = rr->bytes;
-                logline("sh: 执行 %.120s → %zu 字节 rc=%d %ldms%s", a, got, rr->rc, rr->ms,
-                        rr->rc == -2 ? " (超时被杀)" : "");
+                logline("sh: 执行 %.120s → %zu 字节 rc=%d %ldms (timeout=%ldms)%s", a, got, rr->rc,
+                        rr->ms, sh_to, rr->rc == -2 ? " (超时被杀)" : "");
                 if (got) {   /* 输出也落串口：UI 只在屏幕上，远端点不了只能猜 */
                     size_t k = 0;
                     for (size_t i = 0; i < got && k < sizeof(keep) - 1; i++) {

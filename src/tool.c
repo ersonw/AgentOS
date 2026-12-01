@@ -14,7 +14,7 @@
 #include <fcntl.h>
 #include <poll.h>
 
-#define TOOL_MAX_MS 120000
+#define TOOL_MAX_MS 900000
 
 static tool_result_t g_tr;
 
@@ -24,7 +24,10 @@ tool_result_t *tool_sh(const char *cmd, char *out, size_t cap, long timeout_ms)
     g_tr.rc = -1;
     if (out && cap) out[0] = 0;
     if (!cmd || !*cmd || !out || cap < 2) return &g_tr;
-    if (timeout_ms <= 0 || timeout_ms > TOOL_MAX_MS) timeout_ms = 20000;
+    /* 第七十九轮：以前超上限是"悄悄退回 20 s"——调用方日志写着 600000 ms，实际 20022 ms 就被杀，
+     * 解包 Go 工具链/编译就是这么被骗死一次。超上限按上限跑，留 20 s 只用于调用方没给预算。 */
+    if (timeout_ms <= 0) timeout_ms = 20000;
+    if (timeout_ms > TOOL_MAX_MS) timeout_ms = TOOL_MAX_MS;
 
     int p[2];
     if (pipe(p) != 0) { g_tr.rc = -3; return &g_tr; }
