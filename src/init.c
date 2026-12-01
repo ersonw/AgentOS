@@ -1166,6 +1166,59 @@ static int sched_tick(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     return fired;
 }
 
+/* 第六十六轮：答复按句子切块进历史区（原来内联在 submit_turn，现在同步/异步两条路共用） */
+static void render_answer(ui_state_t *s, const char *A)
+{
+    if (!A || !A[0]) { ui_hist_add(s, "AI> (引擎无输出)", C_WARN); return; }
+    char chunk[220]; size_t cl = 0; int first = 1;
+    for (const char *p = A; *p; p++) {
+        size_t need = 1;
+        if ((unsigned char)*p >= 0xE0) need = 3;
+        else if ((unsigned char)*p >= 0xC0) need = 2;
+        if (cl + need + 8 >= sizeof(chunk) || *p == '\n') {
+            chunk[cl] = 0;
+            char line[240];
+            snprintf(line, sizeof(line), "%s%s", first ? "AI> " : "    ", chunk);
+            if (chunk[0]) ui_hist_add(s, line, C_TEXT);
+            first = 0; cl = 0;
+            if (*p == '\n') continue;
+        }
+        memcpy(chunk + cl, p, need); cl += need; p += need - 1;
+    }
+    chunk[cl] = 0;
+    if (cl) {
+        char line[240];
+        snprintf(line, sizeof(line), "%s%s", first ? "AI> " : "    ", chunk);
+        ui_hist_add(s, line, C_TEXT);
+    }
+}
+
+/* 第六十六轮：异步问答的状态。ask 子进程在跑时 g_ask_busy=1，主循环每轮 poll 一次，
+ * 这样 UI 线程不再被 HTTP 请求钉住 —— Ctrl+C 才有机会真的把这一轮打断。 */
+static ask_job_t g_ask;
+static int  g_ask_busy = 0;
+
+/* 主循环每轮调用：子进程结束就把答复画上去，返回 1 表示本轮画过 */
+static int ask_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
+{
+    if (!g_ask_busy) return 0;
+    static char A[8192];
+    int r = engine_ask_poll(&g_ask, A, sizeof(A));
+    if (r == 0) return 0;
+    long dt = (long)ETICK() - g_ask.t0;
+    g_ask_busy = 0;
+    if (r < 0) {
+        ui_hist_add(s, "AI> 问答子进程异常（看串口 engine 行）", C_WARN);
+    } else {
+        logline("chat done bytes=%zu dt=%ldms text=%.60s", strlen(A), dt, A);
+        render_answer(s, A);
+    }
+    s->busy = 0;
+    ui_set_status(s, "就绪 - %ld ms", dt);
+    if (have_font) ui_render(fb, tx, s);
+    return 1;
+}
+
 /* 把输入行交给引擎，回答写进历史区 */
 static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
 {
@@ -1701,37 +1754,29 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     char *A = calloc(1, ACAP);
     if (!A) { s->busy = 0; return; }
     long t0 = (long)ETICK();
+    /* 第六十六轮：交互式路径改成子进程问答（UI 线程继续收键；Ctrl+C 才拦得住）。
+     * AGO_ASK_SYNC=1 或无字体（串口/CI 回放）仍旧走阻塞路径，保持脚本化行为不变。 */
+    int use_async = have_font && !getenv("AGO_ASK_SYNC");
+    if (use_async) {
+        int rc = engine_ask_start(&g_ep, model, q, 96, 4, &g_ask, wait_ms);
+        logline("ask 异步启动 q=\"%s\" wait=%ldms rc=%d", q, wait_ms, rc);
+        free(A);
+        if (rc != 0) {
+            ui_hist_add(s, "AI> 问答子进程起不来（看串口 engine 行）", C_WARN);
+            s->busy = 0; ui_set_status(s, "引擎失败");
+            if (have_font) ui_render(fb, tx, s);
+            return;
+        }
+        g_ask_busy = 1;
+        ui_set_status(s, "推理中…（Ctrl+C 中断）");
+        if (have_font) ui_render(fb, tx, s);
+        return;
+    }
     engine_ask(&g_ep, model, q, 96, 4, A, ACAP, wait_ms);
     logline("ask q=\"%s\" wait=%ldms", q, wait_ms);
     long dt = (long)ETICK() - t0;
     logline("chat done bytes=%zu dt=%ldms text=%.60s", strlen(A), dt, A);
-
-    /* 历史行有长度上限，长回答按句子切块，别让 UI 截掉后半段 */
-    if (A[0]) {
-        char chunk[220]; size_t cl = 0; int first = 1;
-        for (const char *p = A; *p; p++) {
-            size_t need = 1;
-            if ((unsigned char)*p >= 0xE0) need = 3;
-            else if ((unsigned char)*p >= 0xC0) need = 2;
-            if (cl + need + 8 >= sizeof(chunk) || *p == '\n') {
-                chunk[cl] = 0;
-                char line[240];
-                snprintf(line, sizeof(line), "%s%s", first ? "AI> " : "    ", chunk);
-                if (chunk[0]) ui_hist_add(s, line, C_TEXT);
-                first = 0; cl = 0;
-                if (*p == '\n') continue;
-            }
-            memcpy(chunk + cl, p, need); cl += need; p += need - 1;
-        }
-        chunk[cl] = 0;
-        if (cl) {
-            char line[240];
-            snprintf(line, sizeof(line), "%s%s", first ? "AI> " : "    ", chunk);
-            ui_hist_add(s, line, C_TEXT);
-        }
-    } else {
-        ui_hist_add(s, "AI> (引擎无输出)", C_WARN);
-    }
+    render_answer(s, A);
     free(A);
     s->busy = 0;
     ui_set_status(s, "就绪 - %ld ms", dt);
@@ -1763,6 +1808,12 @@ static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *t
             logline("ENTER 先上屏 -> input=\"%s\"", s->input);
         }
         logline("ENTER input=\"%s\" pinyin=\"%s\"", s->input, s->pinyin);
+        if (g_ask_busy) {                 /* 上一轮还在生成：不要叠两个 ask 子进程抢同一个引擎 */
+            ui_hist_add(s, "AI> 上一轮还在生成（Ctrl+C 可中断）", C_WARN);
+            ui_set_status(s, "推理中…（Ctrl+C 中断）");
+            if (have_font) ui_render(fb, tx, s);
+            return;
+        }
         submit_turn(s, fb, tx, have_font);
         return;
     }
@@ -1799,7 +1850,19 @@ static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *t
         case KEY_W:
         case KEY_BACKSPACE: { size_t p = word_prev(s->input, cur); memmove(s->input + p, s->input + cur, l - cur + 1); cur = p; name = "Ctrl+W(删前词)"; break; }
         case KEY_D:      if (cur < l) { size_t nx = u8_next(s->input, cur); memmove(s->input + cur, s->input + nx, l - nx + 1); } name = "Ctrl+D(删当前字)"; break;
-        case KEY_C:     s->input[0] = 0; cur = 0; name = "Ctrl+C(作废本行输入)"; s->pinyin[0] = 0; s->ncand = 0; ime_reset(im); break;
+        case KEY_C:
+            if (g_ask_busy) {                 /* 第六十六轮：真的把这一轮推理打断 */
+                engine_ask_cancel(&g_ask);
+                g_ask_busy = 0;
+                s->busy = 0;
+                ui_hist_add(s, "AI> 已中断（Ctrl+C，本轮生成作废）", C_WARN);
+                ui_set_status(s, "就绪");
+                s->input[0] = 0; cur = 0;
+                logline("Ctrl+C 中断推理（子进程已 kill）");
+                if (have_font) ui_render(fb, tx, s);
+                return;
+            }
+            s->input[0] = 0; cur = 0; name = "Ctrl+C(作废本行输入)"; s->pinyin[0] = 0; s->ncand = 0; ime_reset(im); break;
         case KEY_L:     name = "Ctrl+L(重绘)"; break;
         default:
             if (getenv("AGO_KBD_DEBUG")) logline("Ctrl 忽略键 %d（不产生字符）", code);
@@ -2595,6 +2658,7 @@ kbd_mode:
                     if (nmouse > 0) cursor_show();
                 }
                 task_poll(&ui, &fb, &tx, have_font);   /* 第六十二轮：子 agent 非阻塞回收 */
+                ask_poll_ui(&ui, &fb, &tx, have_font); /* 第六十六轮：异步问答回收（Ctrl+C 可断） */
                 if ((tick++ % 660) == 0) {         /* ~2 s（单轮约 3 ms） */
                     probe_collect(&ui, &fb, &tx, have_font);
                     int added;

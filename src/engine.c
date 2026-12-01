@@ -562,3 +562,72 @@ int engine_force_base_cpu(void) { return fallback_to_base_cpu(); }
 
 int engine_read(eng_proc_t *ep, char *out, size_t cap) { (void)ep; (void)out; (void)cap; return -1; }
 int engine_reap(eng_proc_t *ep) { (void)ep; return g_eng_status; }
+
+/* ================= 第六十六轮：可中断的问答 ================= */
+
+int engine_ask_start(eng_proc_t *ep, const char *model, const char *prompt,
+                     int n_predict, int threads, ask_job_t *job, long timeout_ms)
+{
+    if (!job) return -1;
+    memset(job, 0, sizeof(*job));
+    job->pid = -1;
+    snprintf(job->outpath, sizeof(job->outpath), "/tmp/.ask.%ld.out", (long)getpid());
+    unlink(job->outpath);
+    int fd = open(job->outpath, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    if (fd < 0) { log_eng("ask 临时文件打不开 errno=%d", errno); return -1; }
+    close(fd);
+    /* 先落盘再 fork：子进程只负责"问 + 写答复"，父进程立刻回去收键盘 */
+    pid_t pid = fork();
+    if (pid < 0) { log_eng("ask fork 失败 errno=%d", errno); unlink(job->outpath); return -1; }
+    if (pid == 0) {
+        /* 子进程：独立进程组，父进程 Ctrl+C 时能整组清干净 */
+        setpgid(0, 0);
+        char *buf = calloc(1, 8192);
+        int n = 0;
+        if (buf) n = engine_ask(ep, model, prompt, n_predict, threads, buf, 8192, timeout_ms);
+        FILE *f = fopen(job->outpath, "w");
+        if (f) {
+            if (buf) fwrite(buf, 1, (size_t)n, f);
+            fclose(f);
+        }
+        if (buf) free(buf);
+        _exit(n > 0 ? 0 : 1);
+    }
+    setpgid(pid, pid);                    /* 父子都设一次，避免竞态 */
+    job->pid = pid;
+    job->t0 = (long)ETICK();
+    log_eng("ask 子进程 pid=%d（UI 线程继续收键，Ctrl+C 可中断）", (int)pid);
+    return 0;
+}
+
+int engine_ask_poll(ask_job_t *job, char *out, size_t cap)
+{
+    if (!job || job->pid <= 0) return -1;
+    int st = 0;
+    pid_t w = waitpid(job->pid, &st, WNOHANG);
+    if (w == 0) return 0;                 /* 还在问 */
+    if (w < 0) { job->pid = -1; return -1; }
+    job->pid = -1;
+    size_t got = 0;
+    FILE *f = fopen(job->outpath, "r");
+    if (f) {
+        got = fread(out, 1, cap - 1, f);
+        fclose(f);
+    }
+    out[got] = 0;
+    unlink(job->outpath);
+    if (got == 0 && !WIFEXITED(st)) log_eng("ask 子进程异常退出 status=%d", st);
+    return 1;
+}
+
+void engine_ask_cancel(ask_job_t *job)
+{
+    if (!job || job->pid <= 0) return;
+    log_eng("ask 取消：kill(-%d) 子进程组", (int)job->pid);
+    kill(-job->pid, SIGKILL);
+    kill(job->pid, SIGKILL);
+    int st = 0;
+    waitpid(job->pid, &st, 0);
+    job->pid = -1;
+    unlink(job->outpath);
+}
