@@ -31,6 +31,32 @@ rm -rf "$PAYLOAD"; mkdir -p "$PAYLOAD"/{bin,share,lib}
 cp -a "$LLBUILD/bin/." "$PAYLOAD/bin/"
 # 引擎的 .so 必须在同目录（llama-server 的 rpath 是 $ORIGIN）
 cp -a "$SRC/font/latin8x16.fnt" "$SRC/font/cjk16.fnt" "$SRC/font/pinyin.tsv" "$SRC/font/charfreq.tsv" "$PAYLOAD/share/" 2>/dev/null || true
+
+# sshd（aarch64）：静态交叉编的 dropbear 服务端 + 构建期 ed25519 主机密钥 + authorized_keys。
+# 09-rootfs-squashfs.sh 会把 bin/ 装到 /opt/agentos/bin、share/ 装到 /opt/agentos/share，
+# 并写 /etc/passwd(root→/root)、/root/.ssh/authorized_keys、/bin/{ssh,scp,dropbear} 软链。
+SSH_SRV=${SSH_SRV:-/home/user/agentos/dropbear/build-arm64-srv/dropbear}
+SSH_KEYDIR=${SSH_KEYDIR:-/home/user/agentos/keys}
+if [ -f "$SSH_SRV" ] && [ -f "$SSH_KEYDIR/dropbear_ed25519_host_key" ] && [ -f "$SSH_KEYDIR/agentos_ed25519.pub" ]; then
+  file "$SSH_SRV" | grep -q aarch64 || { echo "!! $SSH_SRV 不是 aarch64"; exit 1; }
+  mkdir -p "$PAYLOAD/share/ssh"
+  cp -a "$SSH_SRV" "$PAYLOAD/bin/dropbear"
+  chmod 600 "$SSH_KEYDIR/dropbear_ed25519_host_key"
+  cp -a "$SSH_KEYDIR/dropbear_ed25519_host_key" "$PAYLOAD/share/ssh/dropbear_ed25519_host_key"
+  cp -a "$SSH_KEYDIR/agentos_ed25519.pub" "$PAYLOAD/share/ssh/authorized_keys"
+  echo "  sshd: dropbear $(stat -c%s "$PAYLOAD/bin/dropbear") B + hostkey $(stat -c%s "$PAYLOAD/share/ssh/dropbear_ed25519_host_key") B + authorized_keys $(stat -c%s "$PAYLOAD/share/ssh/authorized_keys") B"
+else
+  echo "!! 没有 aarch64 sshd 或密钥（$SSH_SRV），arm64 镜像将无法 SSH 登入" >&2
+fi
+
+# 客户端（dbclient/scp 改名成 ssh/scp，远端执行要用）
+CLIBUILD=${CLIBUILD:-/home/user/agentos/dropbear/build-arm64-srv}
+if [ -f "$CLIBUILD/dbclient" ] && [ -f "$CLIBUILD/scp" ]; then
+  for f in dbclient scp; do file "$CLIBUILD/$f" | grep -q aarch64 || { echo "!! $f 不是 aarch64"; exit 1; }; done
+  cp -a "$CLIBUILD/dbclient" "$PAYLOAD/bin/ssh"
+  cp -a "$CLIBUILD/scp" "$PAYLOAD/bin/scp"
+  echo "  ssh/scp 客户端：$(stat -c%s "$PAYLOAD/bin/ssh") B / $(stat -c%s "$PAYLOAD/bin/scp" 2>/dev/null || echo 0) B"
+fi
 ls "$PAYLOAD/bin" | head -5
 du -sh "$PAYLOAD"
 

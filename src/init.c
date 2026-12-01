@@ -931,6 +931,24 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font);
  *   - 授权公钥放 /root/.ssh/authorized_keys，由 09-rootfs-squashfs.sh 从 payload 拷进去
  *   - 日志写 /var/agent/sshd.log（p3 ext4 可写，重启还在，方便事后取证）
  * 不阻塞 UI：fork + setsid，PID1 继续跑自己的循环。 */
+static pid_t sshd_launch(const char *db, const char *hk, int with_s)
+{
+    pid_t p = fork();
+    if (p == 0) {
+        setsid();
+        int f = open("/var/agent/sshd.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
+        setenv("HOME", "/root", 1);
+        /* -F 前台（好让父进程判断它是否真起来了）/ -p 22 / -r 显式主机密钥。
+         * 别再传 -E：这个 dropbear 是带 syslog 编的，-E 属非法选项，
+         * 直接 "Invalid option -E" + usage 退出，端口上表现为 Connection reset（E146）。 */
+        if (with_s) execl(db, "dropbear", "-F", "-s", "-p", "22", "-r", hk, (char *)NULL);
+        else        execl(db, "dropbear", "-F",     "-p", "22", "-r", hk, (char *)NULL);
+        _exit(127);
+    }
+    return p;
+}
+
 static void sshd_spawn(void)
 {
     const char *db = "/opt/agentos/bin/dropbear";
@@ -941,19 +959,30 @@ static void sshd_spawn(void)
     if (access(hk, R_OK) != 0)  logline("sshd: 宿主密钥读不到（%s），启动会失败", hk);
     if (access(ak, R_OK) != 0)  logline("sshd: 没有 %s（只有公钥认证，没人能登进来）", ak);
     mkdir("/var/agent", 0755);
-    pid_t p = fork();
-    if (p == 0) {
-        setsid();
-        int f = open("/var/agent/sshd.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
-        if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
-        setenv("HOME", "/root", 1);
-        /* -F 前台（拿 pid 记日志）/ -s 禁密码 / -p 22 / -r 显式主机密钥。
-         * 别再传 -E：本轮实测这个 dropbear 是带 syslog 编的，-E 属非法选项，
-         * 直接 "Invalid option -E" + usage 退出，端口上表现为 Connection reset（E146）。 */
-        execl(db, "dropbear", "-F", "-s", "-p", "22", "-r", hk, (char *)NULL);
-        _exit(127);
+    pid_t p = sshd_launch(db, hk, 1);
+    /* -s（禁密码认证）只在编进了密码认证的 dropbear 里存在。arm64 那份是用交叉工具链
+     * 静态编的（交叉 sysroot 没有 libcrypt，只能用 localoptions.h 把密码认证整段编掉，
+     * 于是 dropbear 变成 "Invalid option -s" 当场退出），端口上表现为 Connection reset。
+     * 不猜哪一份支持：先带 -s 起，400ms 内自己退掉就重起一次不带 -s，并在日志里写明。
+     * 没有密码认证的二进制不带 -s 也一样安全（镜像里本来就没有 /etc/shadow）。 */
+    int tries = 0, via_no_s = 0;
+    while (p > 0 && tries < 3) {
+        int st = 0;
+        usleep(200 * 1000); tries++;
+        pid_t w = waitpid(p, &st, WNOHANG);
+        if (w == 0) break;                      /* 还活着：在监听 */
+        logline("sshd: dropbear 带 -s 起不来（status=%d），改不带 -s 重起", st);
+        p = sshd_launch(db, hk, 0);
+        via_no_s = 1;
+        if (p > 0) {
+            usleep(200 * 1000);
+            int st2 = 0;
+            if (waitpid(p, &st2, WNOHANG) == p) { logline("sshd: 不带 -s 也退出了（status=%d）", st2); p = -1; }
+            else logline("sshd: dropbear pid=%d 监听 0.0.0.0:22（该版本无密码认证，无需 -s）", (int)p);
+            break;
+        }
     }
-    logline("sshd: dropbear pid=%d 监听 0.0.0.0:22（仅公钥认证）", (int)p);
+    if (p > 0 && !via_no_s) logline("sshd: dropbear pid=%d 监听 0.0.0.0:22（仅公钥认证）", (int)p);
 }
 
 /* 定时任务到点就真的跑一轮：当成一条用户输入走同一条 dispatch，
