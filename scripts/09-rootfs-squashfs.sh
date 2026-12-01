@@ -65,12 +65,31 @@ sudo touch "$ROOT/etc/resolv.conf"
 # 实测 `ssh -V` 在 guest 里先打 "Warning: failed to identify current user. Trying anyway."
 # ——dbclient/sshd/scp 找家目录、找 ~/.ssh 都靠这张表，没有它就只能靠 -y 硬顶。
 sudo mkdir -p "$ROOT/etc"
-printf 'root:x:0:0:root:/var/agent:/bin/sh\nagent:x:1000:1000:Agent:/var/agent:/bin/sh\n' | sudo tee "$ROOT/etc/passwd" >/dev/null
+# root 的家目录必须是 /root：dropbear 按 getpwnam 的 pw_dir 找 ~/.ssh/authorized_keys，
+# 写 /var/agent 时它会去找 /var/agent/.ssh（那里没有公钥 → 登录必然失败，E147）。
+printf 'root:x:0:0:root:/root:/bin/sh\nagent:x:1000:1000:Agent:/var/agent:/bin/sh\n' | sudo tee "$ROOT/etc/passwd" >/dev/null
 printf 'root:x:0:\nagent:x:1000:\n' | sudo tee "$ROOT/etc/group" >/dev/null
 printf 'agentos\n' | sudo tee "$ROOT/etc/hostname" >/dev/null
 sudo mkdir -p "$ROOT/root" "$ROOT/var/agent"
 sudo chmod 700 "$ROOT/root"
+# /root/.ssh/authorized_keys：dropbear 只认 $HOME/.ssh/authorized_keys，而切换根之后 HOME=/root。
+# 只读 squashfs 里放好即可（不再需要运行时拷贝）：权限 600 属 root。
+if [ -f "$PAYLOAD/share/ssh/authorized_keys" ]; then
+  sudo mkdir -p "$ROOT/root/.ssh"
+  sudo install -m 600 "$PAYLOAD/share/ssh/authorized_keys" "$ROOT/root/.ssh/authorized_keys"
+  echo "  /root/.ssh/authorized_keys: $(wc -l < "$PAYLOAD/share/ssh/authorized_keys") 个公钥"
+else
+  echo "!! payload 里没有 authorized_keys，sshd 无人能登" >&2
+fi
 echo "  /etc/passwd: root(0) + agent(1000)，/etc/group 同名组"
+
+# ssh/scp 必须在 /bin 里也有名字：远端 exec 走的是 /bin/sh，PATH 只有 /bin:/sbin 时
+# 宿主 `scp -O` 会在 guest 侧找 `scp`（实测 "sh: scp: not found / lost connection"），
+# 而它们只装到了 /opt/agentos/bin（E148）。
+for a in ssh scp dropbear; do
+  [ -x "$ROOT/opt/agentos/bin/$a" ] && sudo ln -sf "/opt/agentos/bin/$a" "$ROOT/bin/$a"
+done
+echo "  /bin/ssh /bin/scp 已软链到 /opt/agentos/bin（远端 exec 能直接找到）"
 
 # curl 的默认 CA 路径是 /etc/ssl/certs/ca-certificates.crt，不放这里它会一律证书校验失败
 if [ -f "$PAYLOAD/share/ca-certificates.crt" ]; then
@@ -122,7 +141,15 @@ echo "[4/4] 模型 + mksquashfs（$(du -h "$MODEL" | cut -f1)）"
 sudo cp "$MODEL" "$ROOT/models/"
 mkdir -p "$(dirname "$OUT")"
 rm -f "$OUT"
-mksquashfs "$ROOT" "$OUT" -noappend -comp gzip -b 131072 -no-progress >/dev/null
+# 必须 sudo：/root 是 0700 root-owned，非 root 跑 mksquashfs 读不进去 —— 实测它**静默跳过**
+# 整个 /root（exit 0、无告警），装好后 sshd 只会说"没有 authorized_keys，没人能登进来"（E145）。
+sudo mksquashfs "$ROOT" "$OUT" -noappend -comp gzip -b 131072 -no-progress >/dev/null
+sudo chown "$(id -u):$(id -g)" "$OUT"
+# 装配校验：镜像里必须有 PID1、引擎、公钥，缺任何一个都当场失败，别等到开机才发现
+for chk in opt/agentos/bin/agent-init opt/agentos/bin/llama-server root/.ssh/authorized_keys; do
+  unsquashfs -l "$OUT" | grep -q "squashfs-root/$chk" || { echo "!! p2.img 缺 /$chk（mksquashfs 权限问题？）" >&2; exit 1; }
+done
+echo "  装配校验 ok：/init、llama-server、/root/.ssh/authorized_keys 都在镜像里"
 # 补齐到 1MB 整数倍：squashfs 只按 bytes_used 读数据，尾部填充无副作用；
 # 而分区大小由镜像文件长度算出来，两边都对齐 1MB 才不会出现"镜像比分区大 4KB"→mount EINVAL（账本 E51）
 SZ=$(stat -c%s "$OUT"); PAD=$(( (SZ + 1048576 - 1) / 1048576 * 1048576 ))

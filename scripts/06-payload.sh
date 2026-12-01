@@ -110,6 +110,27 @@ else
     echo "!! 缺 $SSH_BIN_DIR/dbclient，远端登录不可用" >&2
 fi
 
+# 2d) SSH 服务端 + 密钥：客户端只能往外连，外面连不进来（第四十八轮账本里记的缺口）。
+#     dropbear 服务端是静态的；主机密钥/授权公钥在构建期生成（squashfs 只读，运行时 -R 生成不了）。
+SSH_KEYDIR=${SSH_KEYDIR:-/home/user/agentos/keys}
+if [ -x "$SSH_BIN_DIR/dropbear" ]; then
+    install -m 755 "$SSH_BIN_DIR/dropbear" "$OUT/bin/dropbear"
+    mkdir -p "$OUT/share/ssh"
+    if [ -f "$SSH_KEYDIR/dropbear_ed25519_host_key" ]; then
+        install -m 600 "$SSH_KEYDIR/dropbear_ed25519_host_key" "$OUT/share/ssh/dropbear_ed25519_host_key"
+    else
+        echo "!! 缺 $SSH_KEYDIR/dropbear_ed25519_host_key（dropbearkey -t ed25519 生成），sshd 起不来" >&2
+    fi
+    if [ -f "$SSH_KEYDIR/agentos_ed25519.pub" ]; then
+        install -m 644 "$SSH_KEYDIR/agentos_ed25519.pub" "$OUT/share/ssh/authorized_keys"
+    else
+        echo "!! 缺 $SSH_KEYDIR/agentos_ed25519.pub，镜像里没有授权公钥" >&2
+    fi
+    echo "-- sshd: dropbear $(stat -c%s "$OUT/bin/dropbear") B + hostkey $(stat -c%s "$OUT/share/ssh/dropbear_ed25519_host_key" 2>/dev/null || echo 0) B + authorized_keys $(stat -c%s "$OUT/share/ssh/authorized_keys" 2>/dev/null || echo 0) B"
+else
+    echo "!! 缺 $SSH_BIN_DIR/dropbear（服务端），远端登录不可用" >&2
+fi
+
 # 3) 字体与词表
 cp -f "$ROOT"/font/*.fnt "$OUT/share/" 2>/dev/null || true
 cp -f "$ROOT"/font/pinyin.tsv "$OUT/share/" 2>/dev/null || true

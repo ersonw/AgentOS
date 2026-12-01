@@ -923,6 +923,39 @@ static void cmd_devices(ui_state_t *s)
 
 static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font);
 
+/* ---- SSH 服务端：dropbear ------------------------------------------------
+ * 前三轮只把 dbclient/scp 带进镜像，guest 能"当客户端连出去"，但外面连不进来：
+ * 运维/取证只能靠串口。这里起真服务端：
+ *   - 只用公钥（-s），不接受密码（镜像里没有 /etc/shadow，开密码等于开洞）
+ *   - 主机密钥在构建期生成并随 payload 走（squashfs 只读，运行时无法 dropbear -R 生成）
+ *   - 授权公钥放 /root/.ssh/authorized_keys，由 09-rootfs-squashfs.sh 从 payload 拷进去
+ *   - 日志写 /var/agent/sshd.log（p3 ext4 可写，重启还在，方便事后取证）
+ * 不阻塞 UI：fork + setsid，PID1 继续跑自己的循环。 */
+static void sshd_spawn(void)
+{
+    const char *db = "/opt/agentos/bin/dropbear";
+    const char *hk = "/opt/agentos/share/ssh/dropbear_ed25519_host_key";
+    const char *ak = "/root/.ssh/authorized_keys";
+    if (getenv("AGO_NO_SSHD")) { logline("sshd: AGO_NO_SSHD 已设，跳过"); return; }
+    if (access(db, X_OK) != 0) { logline("sshd: 缺 %s，远端登录不可用", db); return; }
+    if (access(hk, R_OK) != 0)  logline("sshd: 宿主密钥读不到（%s），启动会失败", hk);
+    if (access(ak, R_OK) != 0)  logline("sshd: 没有 %s（只有公钥认证，没人能登进来）", ak);
+    mkdir("/var/agent", 0755);
+    pid_t p = fork();
+    if (p == 0) {
+        setsid();
+        int f = open("/var/agent/sshd.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
+        setenv("HOME", "/root", 1);
+        /* -F 前台（拿 pid 记日志）/ -s 禁密码 / -p 22 / -r 显式主机密钥。
+         * 别再传 -E：本轮实测这个 dropbear 是带 syslog 编的，-E 属非法选项，
+         * 直接 "Invalid option -E" + usage 退出，端口上表现为 Connection reset（E146）。 */
+        execl(db, "dropbear", "-F", "-s", "-p", "22", "-r", hk, (char *)NULL);
+        _exit(127);
+    }
+    logline("sshd: dropbear pid=%d 监听 0.0.0.0:22（仅公钥认证）", (int)p);
+}
+
 /* 定时任务到点就真的跑一轮：当成一条用户输入走同一条 dispatch，
  * 这样 /timer /every 触发的东西和用户敲进去的完全一样，不存在两套语义。 */
 static int sched_tick(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
@@ -1933,6 +1966,10 @@ int main(int argc, char **argv)
         char rd[128];
         if (find_root_dev(rd, sizeof(rd)) == 0) datapart_setup(rd);
     }
+    /* SSH 服务端放在数据分区挂好之后：sshd.log 要落在 /var/agent（p3 可写、重启还在）。
+     * 早先放在 net 段（~3.3s）时 p3 还没挂（~7.1s），日志要么写只读 squashfs 失败、
+     * 要么写进内存，事后没法取证。 */
+    if (is_pid1) sshd_spawn();
     {
         const char *logp = "/var/agent/audit.log";
         if (access("/var/agent", F_OK) != 0) mkdir("/var/agent", 0755);
