@@ -385,8 +385,14 @@ static int backend_fallback_cpu(eng_proc_t *ep)
     char base[256];
     snprintf(base, sizeof(base), "%.*s/base", (int)(strstr(bp, "/backends/") - bp + 9), bp);
     if (access(base, R_OK) != 0) return 0;
-    logline("GPU 后端不可用（%s）→ 回退 CPU 基线 %s", bp, base);
+    logline("后端 %s 起不来 → 回退 CPU 基线 %s", bp, base);
     setenv("GGML_BACKEND_PATH", base, 1);
+    /* 光改 GGML_BACKEND_PATH 没用：LD_LIBRARY_PATH 里排在前面的还是原来那个目录，
+     * 链接器会照样把错变体的 libggml-cpu.so 载进来（等于没退）。两样一起改。 */
+    { char lp[512];
+      snprintf(lp, sizeof(lp), "%s:/opt/agentos/bin:/usr/lib/x86_64-linux-gnu", base);
+      setenv("LD_LIBRARY_PATH", lp, 1); }
+    logline("LD_LIBRARY_PATH=%s", getenv("LD_LIBRARY_PATH"));
     engine_reap(ep);
     memset(ep, 0, sizeof(*ep));
     ep->master = -1;
@@ -1477,7 +1483,21 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     if (ncpu > 8) ncpu = 8;   /* 0.5B 模型用不到更多线程，超过只会抢核 */
     int threads = (int)ncpu;
     logline("engine_start 调用（wait=%ld ms, threads=%d）", wait_ms, threads);
-    if (!g_ep_ready && engine_start(&g_ep, model, threads, wait_ms) != 0) {
+    int started = !g_ep_ready ? engine_start(&g_ep, model, threads, wait_ms) : 0;
+    if (started != 0) {
+        /* 第五十六轮：这条才是用户真提问的路（自己起引擎，不经过 engine_ask），
+         * 原来后端选错/库版本不对时这里只有一句"引擎启动失败"，整机等于不可用。
+         * 先退到 CPU 基线再起一次，能起来就继续，起不来才报错。 */
+        int first = engine_reap(&g_ep);
+        if (backend_fallback_cpu(&g_ep)) {
+            logline("引擎 %s 起不来（status=%d）→ 用基线重试", "首次", first);
+            g_ep_ready = 0;
+            started = engine_start(&g_ep, model, threads, wait_ms);
+            if (started == 0) logline("基线重试成功");
+            else logline("基线重试仍失败 status=%d（原 status=%d）", engine_reap(&g_ep), first);
+        }
+    }
+    if (started != 0) {
         /* 失败必须上串口：只写进 /tmp/.srv.log 的话，真机上根本看不到 */
         logline("engine start FAILED status=%d（详见 /tmp/.srv.log、/tmp/.exec_err）", engine_reap(&g_ep));
         { FILE *sf = fopen("/tmp/.srv.log", "r");

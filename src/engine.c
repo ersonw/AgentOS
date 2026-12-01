@@ -268,6 +268,25 @@ static int json_content(const char *src, char *out, size_t cap)
     return (int)o;
 }
 
+/* 第五十六轮：用户提问这条路上也要有"选错变体→退 baseline"的兜底。
+ * 之前只有开机探测（probe_backends）会退，用户真提问时如果后端 SIGILL，
+ * 只会在屏幕上留一句"引擎启动失败"，整台机器看起来就是不能用。
+ * 退的时候三样一起改：GGML_BACKEND_PATH + LD_LIBRARY_PATH（不然链接器还从原目录取库）。 */
+static int fallback_to_base_cpu(void)
+{
+    const char *bp = getenv("GGML_BACKEND_PATH");
+    if (!bp || !strstr(bp, "/backends/") || strstr(bp, "/base")) return 0;
+    char base[256];
+    snprintf(base, sizeof(base), "%.*s/base", (int)(strstr(bp, "/backends/") - bp + 9), bp);
+    if (access(base, R_OK) != 0) return 0;
+    setenv("GGML_BACKEND_PATH", base, 1);
+    char lp[512];
+    snprintf(lp, sizeof(lp), "%s:/opt/agentos/bin:/usr/lib/x86_64-linux-gnu", base);
+    setenv("LD_LIBRARY_PATH", lp, 1);
+    logline("后端 %s 起不来 → 回退 CPU 基线 %s（含 LD_LIBRARY_PATH）", bp, base);
+    return 1;
+}
+
 int engine_ask(eng_proc_t *ep, const char *model, const char *prompt,
                int n_predict, int threads, char *out, size_t cap, long timeout_ms)
 {
@@ -286,9 +305,17 @@ int engine_ask(eng_proc_t *ep, const char *model, const char *prompt,
     long boot_wait = w ? atol(w) : 20000;
     struct timespec t_all0; clock_gettime(CLOCK_MONOTONIC, &t_all0);  /* 整次调用的总预算起点 */
     if (engine_start(ep, model ? model : "", threads, boot_wait) != 0) {
-        snprintf(out, cap, "(引擎启动失败 status=%d)", g_eng_status);
+        int first_status = g_eng_status;
+        if (fallback_to_base_cpu()) {
+            memset(ep, 0, sizeof(*ep)); ep->master = -1;
+            if (engine_start(ep, model ? model : "", threads, boot_wait) == 0)
+                goto engine_up;
+            logline("回退基线仍失败 status=%d（原 status=%d）", g_eng_status, first_status);
+        }
+        snprintf(out, cap, "(引擎启动失败 status=%d)", first_status);
         return 0;
     }
+engine_up:
 
     char body[2048], req[4096];
     /* 小模型对 markdown 很敏感，指令里明确要求纯文本 */
