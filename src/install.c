@@ -90,6 +90,34 @@ static long long copy_at(int fd, const char *path, long long off, const char *wh
     return done == sz ? done : -1;
 }
 
+/* 目标盘上是否已经装过 AgentOS：p2 首扇区 "hsqs" + p3 里 ext4 超级块魔数 0xEF53（偏移 0x438）。
+ * 为什么需要：装机完成会自动重启，真机上"安装介质还插着/还在启动顺序第一位"就会再次进安装器，
+ * 旧逻辑二话不说把整块盘再擦一遍——用户装完改动的数据全没了。这里宁可停下来让人改启动顺序。 */
+static int looks_installed(int fd, unsigned p2start, unsigned p3start)
+{
+    unsigned char b[SECTOR];
+    if (p2start == 0) return 0;
+    if (pread(fd, b, SECTOR, (long long)p2start * SECTOR) != (ssize_t)SECTOR) return 0;
+    if (memcmp(b, "hsqs", 4) != 0) return 0;
+    if (p3start == 0) return 0;                /* 没有数据分区的盘无从判定，按"没装过"走 */
+    /* ext4 超级块在分区内偏移 1024（第二个扇区），魔数在超级块内 0x38。
+     * 早期版本读的是分区首扇区 + 0x438，越过 512B 缓冲区，永远读不到 —— 实测
+     * "已启动过一次的盘再插介质仍被整盘重擦"就是这个越界读造成的。 */
+    if (pread(fd, b, SECTOR, (long long)p3start * SECTOR + 1024) != (ssize_t)SECTOR) return 0;
+    if (b[0x38] == 0x53 && b[0x39] == 0xEF) return 1;   /* 启动过一次，p3 已是 ext4 */
+    /* 还没启动过的"刚装好"盘：p3 首扇区是标记扇区，第 16 字节起写 INSTALLED 标签。 */
+    if (pread(fd, b, SECTOR, (long long)p3start * SECTOR) != (ssize_t)SECTOR) return 0;
+    return memcmp(b + 16, "AGENTOS-INSTALLED", 17) == 0;
+}
+
+/* AGO_INSTALL_FORCE=1 才允许在已装过的盘上重装 */
+static int install_is_forced(void)
+{
+    const char *f = getenv("AGO_INSTALL_FORCE");
+    return f && *f && strcmp(f, "0") != 0;
+}
+
+
 /* ================= GPT / ESP 形态（aarch64） =================
  * x86 靠 BIOS 的 boot.img(MBR)+core.img 引导，arm64 没有这两段：固件只认 GPT 里
  * type=ESP 的分区里的 /EFI/BOOT/BOOTAA64.EFI。所以安装器必须自己会写 GPT ——
@@ -191,6 +219,15 @@ static int install_gpt(const char *dev, const char *p1, const char *p2,
         close(fd); return -2;
     }
 
+    if (looks_installed(fd, p2start, p3sec ? p3start : 0)) {
+        if (!install_is_forced()) {
+            fprintf(stderr, "install: [GPT] 目标盘上已有 AgentOS（p2 squashfs + p3 数据分区），跳过写盘\n"
+                            "install: [GPT] 如需重装请在内核参数加 AGO_INSTALL_FORCE=1\n");
+            close(fd); return 2;
+        }
+        fprintf(stderr, "install: [GPT] 目标盘已装过，AGO_INSTALL_FORCE 已置位 → 强制重装\n");
+    }
+
     long long t0 = now_ms();
 
     /* ---- 1. 保护性 MBR：只放一个 0xEE 项，覆盖整盘 ---- */
@@ -250,6 +287,7 @@ static int install_gpt(const char *dev, const char *p1, const char *p2,
         unsigned char mk[SECTOR];
         memset(mk, 0, sizeof(mk));
         memcpy(mk, "AGENTOS-DATA-P3", 15);
+        memcpy(mk + 16, "AGENTOS-INSTALLED", 17);   /* 见 looks_installed()：装完立刻可判重装 */
         if (write_full(fd, mk, SECTOR, (long long)p3start * SECTOR) != 0) {
             fprintf(stderr, "install: 写 p3 标记失败\n"); close(fd); return -3;
         }
@@ -389,6 +427,15 @@ int install_to_disk(const char *dev, const char *assets)
             p3start = p2start + p2sec;
             p3sec = (unsigned)(tail - (long long)p3start + 1);
         }
+    }
+
+    if (looks_installed(fd, p2start, p3start)) {
+        if (!install_is_forced()) {
+            fprintf(stderr, "install: 目标盘上已有 AgentOS（p2 squashfs + p3 数据分区），跳过写盘\n"
+                            "install: 如需重装请在内核参数加 AGO_INSTALL_FORCE=1\n");
+            close(fd); return 2;
+        }
+        fprintf(stderr, "install: 目标盘已装过，AGO_INSTALL_FORCE 已置位 → 强制重装\n");
     }
 
     long long t0 = now_ms();

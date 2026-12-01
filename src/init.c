@@ -42,8 +42,15 @@
  * 这样服务器/虚拟机/无键盘机器都能被脚本化验证，不必依赖物理键盘。 */
 static void env_from_cmdline(void)
 {
-    FILE *f = fopen("/proc/cmdline", "r");
-    if (!f) return;
+    /* /proc 还没挂时 fopen 直接失败：早版本在 main 开头只调一次，装机模式就没被识别成
+     * 装机模式，进而把已装好的盘当成本机根切进去，之后 mkdir /install 全 ENOENT。
+     * 这里加重试，调用点也挪到 /proc 挂好之后（见 main）。 */
+    FILE *f = NULL;
+    for (int i = 0; i < 40 && !f; i++) {
+        f = fopen("/proc/cmdline", "r");
+        if (!f) usleep(100 * 1000);
+    }
+    if (!f) { logline("cmdline: /proc/cmdline 40 次仍读不到，AGO_* 参数全部失效"); return; }
     char buf[1024];
     if (!fgets(buf, sizeof(buf), f)) { fclose(f); return; }
     fclose(f);
@@ -1630,6 +1637,9 @@ int main(int argc, char **argv)
             logline("挂载 dev=%d proc=%d sys=%d（0=已挂，EBUSY 属正常，其余为失败）", r1, r2, r3);
             if (r1 || r2 || r3) logline("  挂载 errno dev=%d proc=%d sys=%d", r1 ? errno : 0, r2 ? errno : 0, r3 ? errno : 0);
         }
+        /* /proc 就绪后重新解析一次：main 开头那次通常还没有 /proc（详见 env_from_cmdline） */
+        env_from_cmdline();
+        logline("装机参数 AGO_INSTALL=%s", getenv("AGO_INSTALL") ? getenv("AGO_INSTALL") : "(无)");
         /* pty：引擎的 CLI 前端只往 /dev/tty 写，没有 devpts 连 forkpty 都失败 */
         mkdir("/dev/pts", 0755);
         if (mount("devpts", "/dev/pts", "devpts", 0, "newinstance,ptmxmode=0666,mode=0620") == 0)
@@ -1858,7 +1868,13 @@ int main(int argc, char **argv)
     /* 磁盘安装的形态：kernel cmdline 带 root=/dev/vda2 rootfstype=squashfs，
      * 由这里挂上真根并切进去（内核在 initramfs 场景不会自己挂 root=）。
      * 失败只记日志留在 initramfs，所以 live 盘/无盘机行为不变。 */
-    if (is_pid1) switch_to_real_root(argv);
+    /* 装机模式下绝不能切根：没带 root= 时 switch_to_real_root 会去扫所有盘找 squashfs，
+     * 目标盘一旦装过 AgentOS，就会切进目标盘的只读根 —— 之后 mkdir("/install") 失败、
+     * 介质 mount 全部 ENOENT，安装每轮都"失败→重启"（本轮实测就是这样循环的）。 */
+    if (is_pid1) {
+        if (getenv("AGO_INSTALL")) logline("装机: 不切根，安装流程留在 initramfs 里跑");
+        else switch_to_real_root(argv);
+    }
 
     /* ---- 装机模式：AGO_INSTALL=<目标盘|auto>，资产从安装介质读 ----
      * 真机上就是菜单里选 "Install AgentOS to disk"。介质既可以是光驱（/dev/sr0），
@@ -1871,7 +1887,9 @@ int main(int argc, char **argv)
         char assets[512] = "/install/boot/install";
         int mounted = 0;
 
-        mkdir("/install", 0755);
+        { int mk = mkdir("/install", 0755);
+          logline("装机: mkdir /install rc=%d，可写性 access=%d%s", mk, access("/install", W_OK),
+                  mk != 0 && errno == EROFS ? "（只读根，安装器不能在磁盘根上跑）" : ""); }
         /* 先把"这台机器到底有哪些块设备"打进日志：装机失败时第一现场就在这里 */
         {
             DIR *bd0 = opendir("/sys/block");
@@ -1961,7 +1979,15 @@ int main(int argc, char **argv)
 
         logline("装机: 目标 %s，资产 %s", tgt ? tgt : "(无)", assets);
         int rc = tgt ? install_to_disk(tgt, assets) : -1;
-        logline("装机: %s (rc=%d)", rc == 0 ? "成功" : "失败", rc);
+        logline("装机: %s (rc=%d)", rc == 0 ? "成功" : (rc == 2 ? "跳过（目标盘已装过）" : "失败"), rc);
+        if (rc == 2) {
+            /* 不擦盘、也不自动重启回介质：真机上那样会"装一次 → 重启 → 再擦一次"死循环。
+             * 停在这里，把怎么继续写在串口/屏幕上。 */
+            logline("装机: 目标盘已有 AgentOS，本轮不写盘；把启动顺序改成硬盘即可进系统（重装加 AGO_INSTALL_FORCE=1）");
+            sync(); sync();
+            reboot(RB_POWER_OFF);
+            sleep(3);
+        }
         if (rc == 0) {
             sync(); sync();
             DIR *bd = opendir("/sys/block");

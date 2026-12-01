@@ -43,6 +43,10 @@ menuentry "Install AgentOS (arm64) to disk" {
   linux /vmlinuz-$KREL console=ttyAMA0 quiet AGO_INSTALL=auto
   initrd /initrd.img
 }
+menuentry "Reinstall AgentOS (arm64) — WIPE TARGET DISK" {
+  linux /vmlinuz-$KREL console=ttyAMA0 quiet AGO_INSTALL=auto AGO_INSTALL_FORCE=1
+  initrd /initrd.img
+}
 EOF
 (cd "$WORK/esp" && MTOOLS_SKIP_CHECK=1 mcopy -s -i "$WORK/esp.img" EFI "vmlinuz-$KREL" initrd.img ::/)
 MTOOLS_SKIP_CHECK=1 mdir -i "$WORK/esp.img" ::/ | tail -3
