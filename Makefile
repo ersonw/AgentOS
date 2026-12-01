@@ -5,8 +5,8 @@ CFLAGS  ?= -O2 -Wall -Wextra -std=c99
 CPPFLAGS ?= -D_GNU_SOURCE
 LDFLAGS ?=
 
-SRC := src/fb.c src/font.c src/ui.c src/ime.c src/audit.c src/agent.c src/hw.c src/input.c src/log.c src/cursor.c src/datapart.c src/net.c src/engine.c src/install.c src/apps.c src/remote.c src/update.c src/sched.c src/mcp.c src/cdp.c src/mem.c src/ws.c
-HDR := src/agentos.h src/ui.h src/engine.h src/hw.h src/input.h src/install.h
+SRC := src/fb.c src/font.c src/ui.c src/ime.c src/audit.c src/agent.c src/hw.c src/input.c src/log.c src/cursor.c src/datapart.c src/net.c src/engine.c src/install.c src/apps.c src/remote.c src/update.c src/sched.c src/mcp.c src/cdp.c src/mem.c src/ws.c src/tasks.c
+HDR := src/agentos.h src/ui.h src/engine.h src/hw.h src/input.h src/install.h src/tasks.h
 BUILD := build
 
 TTF_LATIN ?= /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf

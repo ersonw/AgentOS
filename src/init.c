@@ -9,6 +9,7 @@
 #include "agentos.h"
 #include "ui.h"
 #include "engine.h"
+#include "tasks.h"
 #include "install.h"
 #include <sys/reboot.h>
 #include <stdio.h>
@@ -813,7 +814,7 @@ static void push_utf8(ui_state_t *s, const char *u)
 
 static void eng_log_bridge(const char *m) { logline("[engine] %s", m); }
 
-static eng_proc_t g_ep;          /* 引擎进程只拉起一次，之后每轮复用 */
+extern eng_proc_t g_ep;         /* 定义在 tasks.c（子 agent 也要用它），这里只声明 */
 static int        g_ep_ready = 0;
 
 /* ---------------- 斜杠命令 ----------------
@@ -1471,6 +1472,45 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                     ln = nl ? nl + 1 : NULL;
                 }
             } else ui_hist_add(s, "AI> 还没装任何应用（/git 拉源码，/gh 装 release）", C_WARN);
+        } else if (!strncmp(q, "/tasks", 6)) {
+            char buf[1024];
+            int n = task_list(buf, sizeof(buf));
+            char *ln = buf;
+            while (ln && *ln) {
+                char *nl = strchr(ln, '\n');
+                if (nl) *nl = 0;
+                ui_hist_add(s, ln, C_TEXT);
+                ln = nl ? nl + 1 : NULL;
+            }
+            (void)n;
+        } else if (!strncmp(q, "/task ", 6) || !strcmp(q, "/task")) {
+            const char *p = q + 5;
+            while (*p == ' ') p++;
+            if (!*p) ui_hist_add(s, "AI> 用法：/task <一句话任务>（起一个子 agent，结果自动贴回来）", C_WARN);
+            else {
+                char model[320];
+                long ncpu = sysconf(_SC_NPROCESSORS_ONLN); if (ncpu < 1) ncpu = 1; if (ncpu > 8) ncpu = 8;
+                int threads = (int)ncpu;
+                long wait = 240000;
+                const char *wms = getenv("AGO_ASK_WAIT"); if (wms) wait = atol(wms);
+                if (!first_model(model, sizeof(model))) ui_hist_add(s, "AI> 缺模型，先 /pull", C_WARN);
+                else {
+                    /* 子 agent 只连已就绪的引擎；没起过就先起一次，避免多个子进程同时抢端口 */
+                    if (!g_ep_ready) {
+                        if (engine_start(&g_ep, model, threads, 120000) == 0) g_ep_ready = 1;
+                        else logline("/task 引擎起不来 status=%d", engine_reap(&g_ep));
+                    }
+                    int id = task_spawn(p, model, threads, wait);
+                    char line[240];
+                    if (id > 0) {
+                        snprintf(line, sizeof(line), "AI> 已起子任务 t%d（在跑 %d 个），完成后自动贴回 /tasks 查看", id, task_running());
+                        ui_hist_add(s, line, C_ACCENT);
+                    } else {
+                        snprintf(line, sizeof(line), "AI> 子任务起不来 rc=%d", id);
+                        ui_hist_add(s, line, C_WARN);
+                    }
+                }
+            }
         } else if (!strncmp(q, "/devices", 8)) {
             cmd_devices(s);
         } else if (!strncmp(q, "/pull", 5)) {
@@ -2397,6 +2437,7 @@ kbd_mode:
                     sched_tick(&ui, &fb, &tx, have_font);
                     if (nmouse > 0) cursor_show();
                 }
+                task_poll(&ui, &fb, &tx, have_font);   /* 第六十二轮：子 agent 非阻塞回收 */
                 if ((tick++ % 660) == 0) {         /* ~2 s（单轮约 3 ms） */
                     probe_collect(&ui, &fb, &tx, have_font);
                     int added;
