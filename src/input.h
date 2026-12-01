@@ -11,8 +11,14 @@ typedef struct {
     char path[64];
     int  pend[64];       /* 待处理键码：一次 read 拿到多个事件，不能只留最后一个 */
     unsigned char pshift[64];   /* 该键按下那一刻 Shift 是否按住（第六十轮） */
+    unsigned char pctrl[64];    /* 该键按下那一刻 Ctrl 是否按住（第六十五轮） */
+    unsigned char palt[64];     /* 该键按下那一刻 Alt 是否按住（第六十五轮） */
     unsigned char shift;        /* 当前 Shift 状态：evdev 的按下/松开事件驱动 */
+    unsigned char ctrl;         /* 当前 Ctrl 状态（含左右两个 Ctrl 键） */
+    unsigned char alt;          /* 当前 Alt 状态 */
     unsigned char last_shift;
+    unsigned char last_ctrl;
+    unsigned char last_alt;
     int  npend;
 } kbd_t;
 
@@ -50,6 +56,8 @@ int  input_poll_mouse(mouse_t *m, mouse_ev_t *ev);
 
 int           input_poll_key(kbd_t *kb);                          /* 返回 KEY_* 或 0 */
 int           input_key_shifted(kbd_t *kb);                       /* 刚弹出的那个键是否按住 Shift */
+int           input_key_ctrl(kbd_t *kb);                          /* 刚弹出的那个键是否按住 Ctrl */
+int           input_key_alt(kbd_t *kb);                           /* 刚弹出的那个键是否按住 Alt */
 unsigned char input_key_shift(int code);   /* Shift 版 ASCII（!@#$% 等） */
 unsigned char input_key_char(int code);                           /* 键码 -> ASCII 或 0 */
 int           input_char_key(char c);                             /* ASCII -> 键码 或 0 */

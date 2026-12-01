@@ -136,9 +136,21 @@ int input_poll_key(kbd_t *kb)
                     kb->shift = ev[i].value ? 1 : 0;
                     continue;
                 }
+                /* 第六十五轮：Ctrl / Alt 也是状态键，必须和 Shift 一样"只维护状态、不排队"，
+                 * 否则 Ctrl+C 会被当成字母 c（Ctrl 自己还会被丢掉），修饰键永远不生效。 */
+                if (ev[i].code == KEY_LEFTCTRL || ev[i].code == KEY_RIGHTCTRL) {
+                    kb->ctrl = ev[i].value ? 1 : 0;
+                    continue;
+                }
+                if (ev[i].code == KEY_LEFTALT || ev[i].code == KEY_RIGHTALT) {
+                    kb->alt = ev[i].value ? 1 : 0;
+                    continue;
+                }
                 if (ev[i].value == 1 && kb->npend < 64) {
                     kb->pend[kb->npend] = ev[i].code;
                     kb->pshift[kb->npend] = kb->shift;
+                    kb->pctrl[kb->npend] = kb->ctrl;
+                    kb->palt[kb->npend] = kb->alt;
                     kb->npend++;
                 }
             }
@@ -147,7 +159,14 @@ int input_poll_key(kbd_t *kb)
     if (kb->npend == 0) return 0;
     int v = kb->pend[0];
     kb->last_shift = kb->pshift[0];
-    for (int i = 1; i < kb->npend; i++) { kb->pend[i-1] = kb->pend[i]; kb->pshift[i-1] = kb->pshift[i]; }
+    kb->last_ctrl = kb->pctrl[0];
+    kb->last_alt = kb->palt[0];
+    for (int i = 1; i < kb->npend; i++) {
+        kb->pend[i-1] = kb->pend[i];
+        kb->pshift[i-1] = kb->pshift[i];
+        kb->pctrl[i-1] = kb->pctrl[i];
+        kb->palt[i-1] = kb->palt[i];
+    }
     kb->npend--;
     return v;
 }
@@ -330,3 +349,5 @@ unsigned char input_key_shift(int code)
 }
 
 int input_key_shifted(kbd_t *kb) { return kb ? kb->last_shift : 0; }
+int input_key_ctrl(kbd_t *kb) { return kb ? kb->last_ctrl : 0; }
+int input_key_alt(kbd_t *kb) { return kb ? kb->last_alt : 0; }

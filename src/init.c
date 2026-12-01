@@ -801,6 +801,49 @@ static size_t u8_next(const char *b, size_t i)
     return i;
 }
 
+/* 第六十五轮：按"词"移动/删除（Ctrl+Left/Right、Ctrl+W、Alt+B/F）。
+ * 与 readline 同口径：从左往右先跳过非字母数字，再跳过字母数字。 */
+static int word_char(unsigned char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c >= 0x80;
+}
+static size_t word_prev(const char *b, size_t i)
+{
+    while (i > 0 && !word_char((unsigned char)b[i-1])) i--;
+    while (i > 0 && word_char((unsigned char)b[i-1])) i--;
+    return i;
+}
+static size_t word_next(const char *b, size_t i)
+{
+    size_t l = strlen(b);
+    while (i < l && !word_char((unsigned char)b[i])) i++;
+    while (i < l && word_char((unsigned char)b[i])) i++;
+    return i;
+}
+/* 第六十五轮：Tab = 历史前缀补全。从最近一条输入往回找"以当前输入开头"的那条，
+ * 把剩下的部分补上（readline 的 history-search 行为）。没有匹配就什么都不做并记日志，
+ * 不瞎补 —— 补错一个字符比不补更烦。 */
+static int tab_complete(ui_state_t *s)
+{
+    char cur[256];
+    snprintf(cur, sizeof(cur), "%s", s->input);
+    if (!cur[0]) return 0;
+    for (int i = s->hist.n - 1; i >= 0; i--) {
+        const char *t = s->hist.text[i];
+        const char *p = strstr(t, "> ");
+        if (!p) continue;
+        p += 2;
+        if ((int)strlen(p) <= (int)strlen(cur)) continue;
+        if (strncmp(p, cur, strlen(cur))) continue;
+        snprintf(s->input, sizeof(s->input), "%s", p);
+        s->icur = (int)strlen(s->input);
+        logline("Tab 补全 \"%s\" -> \"%s\"（历史第 %d 条）", cur, s->input, i);
+        return 1;
+    }
+    logline("Tab 无匹配（input=\"%s\"，历史 %d 条）", cur, s->hist.n);
+    return 0;
+}
+
 static void push_utf8(ui_state_t *s, const char *u)
 {
     size_t l = strlen(s->input), add = strlen(u);
@@ -1697,6 +1740,8 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
 
 /* 第六十轮：key_dispatch 只拿到键码，Shift 状态由轮询侧在弹出该键时记录下来 */
 static int g_key_shift = 0;
+static int g_key_ctrl = 0;      /* 第六十五轮：Ctrl / Alt 由轮询侧随键一起给出 */
+static int g_key_alt = 0;
 
 static void ime_sync(ui_state_t *s, ime_t *im);
 
@@ -1719,6 +1764,57 @@ static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *t
         }
         logline("ENTER input=\"%s\" pinyin=\"%s\"", s->input, s->pinyin);
         submit_turn(s, fb, tx, have_font);
+        return;
+    }
+    /* 第六十五轮：Ctrl / Alt 组合键。修饰键是"状态"，这里按"键 + 当时修饰键"解释语义。
+     * Ctrl+A/E 行首行尾、Ctrl+U/K 删到行首/行尾、Ctrl+W 删前一个词、Ctrl+Left/Right 按词移动、
+     * Ctrl+C 清空当前输入（对话进行中不清屏，只把这一行输入作废）、Ctrl+L 只重绘（重画不丢字）。 */
+    if (g_key_ctrl || g_key_alt) {
+        if (s->pinyin[0]) {                      /* 带修饰键的按键先结束拼音组字 */
+            const char *r = s->ncand ? ime_top(im) : s->pinyin;
+            if (r && *r) push_utf8(s, r);
+            s->pinyin[0] = 0; s->ncand = 0; ime_reset(im); ime_sync(s, im);
+        }
+        size_t l = strlen(s->input);
+        size_t cur = (size_t)(s->icur < 0 ? 0 : s->icur);
+        if (cur > l) cur = l;
+        const char *name = "?";
+        if (g_key_alt && !g_key_ctrl) {
+            /* Alt+B / Alt+F / Alt+Left / Alt+Right：与 Ctrl+Left/Right 同一个按词移动 */
+            if (code == KEY_B || code == KEY_LEFT)  { cur = word_prev(s->input, cur); name = "Alt+B"; }
+            else if (code == KEY_F || code == KEY_RIGHT) { cur = word_next(s->input, cur); name = "Alt+F"; }
+            else { if (getenv("AGO_KBD_DEBUG")) logline("Alt 忽略键 %d", code); return; }
+            s->icur = (int)cur;
+            if (getenv("AGO_KBD_DEBUG")) logline("edit %s input=\"%s\" cur=%d", name, s->input, s->icur);
+            if (have_font) ui_render(fb, tx, s);
+            return;
+        }
+        switch (code) {
+        case KEY_A:     cur = 0; name = "Ctrl+A(行首)"; break;
+        case KEY_E:     cur = l; name = "Ctrl+E(行尾)"; break;
+        case KEY_LEFT:  cur = word_prev(s->input, cur); name = "Ctrl+Left(上词)"; break;
+        case KEY_RIGHT: cur = word_next(s->input, cur); name = "Ctrl+Right(下词)"; break;
+        case KEY_U:     memmove(s->input, s->input + cur, l - cur + 1); cur = 0; name = "Ctrl+U(删至行首)"; break;
+        case KEY_K:     s->input[cur] = 0; name = "Ctrl+K(删至行尾)"; break;
+        case KEY_W:
+        case KEY_BACKSPACE: { size_t p = word_prev(s->input, cur); memmove(s->input + p, s->input + cur, l - cur + 1); cur = p; name = "Ctrl+W(删前词)"; break; }
+        case KEY_D:      if (cur < l) { size_t nx = u8_next(s->input, cur); memmove(s->input + cur, s->input + nx, l - nx + 1); } name = "Ctrl+D(删当前字)"; break;
+        case KEY_C:     s->input[0] = 0; cur = 0; name = "Ctrl+C(作废本行输入)"; s->pinyin[0] = 0; s->ncand = 0; ime_reset(im); break;
+        case KEY_L:     name = "Ctrl+L(重绘)"; break;
+        default:
+            if (getenv("AGO_KBD_DEBUG")) logline("Ctrl 忽略键 %d（不产生字符）", code);
+            return;
+        }
+        s->icur = (int)cur;
+        if (getenv("AGO_KBD_DEBUG")) logline("edit %s input=\"%s\" cur=%d/%zu", name, s->input, s->icur, strlen(s->input));
+        if (have_font) ui_render(fb, tx, s);
+        return;
+    }
+    if (code == KEY_TAB) {
+        if (s->pinyin[0]) { const char *r = s->ncand ? ime_top(im) : s->pinyin;
+            if (r && *r) push_utf8(s, r); s->pinyin[0] = 0; s->ncand = 0; ime_reset(im); ime_sync(s, im); }
+        tab_complete(s);
+        if (have_font) ui_render(fb, tx, s);
         return;
     }
     if (code == KEY_BACKSPACE) {
@@ -2386,16 +2482,23 @@ int main(int argc, char **argv)
         char *save = NULL;
         for (char *tk = strtok_r(buf, " ,", &save); tk; tk = strtok_r(NULL, " ,", &save)) {
             int code = 0;
+            g_key_ctrl = g_key_alt = 0;   /* "C-u" / "A-b" 前缀只作用于紧接的一个键（第六十五轮） */
+            if (tk[0] == 'C' && tk[1] == '-') { g_key_ctrl = 1; tk += 2; }
+            else if (tk[0] == 'A' && tk[1] == '-') { g_key_alt = 1; tk += 2; }
             if (!strcmp(tk, "ENTER"))      code = KEY_ENTER;
             else if (!strcmp(tk, "BS"))    code = KEY_BACKSPACE;
             else if (!strcmp(tk, "ESC"))   code = KEY_ESC;
             else if (!strcmp(tk, "SP"))    code = KEY_SPACE;
+            else if (!strcmp(tk, "TAB"))   code = KEY_TAB;
             /* 标点：脚本化验证 /pull 时要能打出 URL */
             else if (!strcmp(tk, "SLASH")) code = KEY_SLASH;
             else if (!strcmp(tk, "DOT"))   code = KEY_DOT;
             else if (!strcmp(tk, "DASH"))  code = KEY_MINUS;
             else if (!strcmp(tk, "PLUS"))  code = KEY_EQUAL;
+            else if (!strcmp(tk, "LEFT"))  code = KEY_LEFT;
+            else if (!strcmp(tk, "RIGHT")) code = KEY_RIGHT;
             else if (tk[0] >= 'a' && tk[0] <= 'z' && !tk[1]) code = KEY_A + (tk[0] - 'a');
+            else if (tk[0] >= 'A' && tk[0] <= 'Z' && !tk[1] && !g_key_ctrl) code = KEY_A + (tk[0] - 'A');
             else if (tk[0] == '0' && !tk[1]) code = KEY_0;
             else if (tk[0] >= '1' && tk[0] <= '9' && !tk[1]) code = KEY_1 + (tk[0] - '1');
             if (!code && tk[0] >= 'a' && tk[0] <= 'z') {
@@ -2481,7 +2584,7 @@ kbd_mode:
             }
             for (int i = 0; i < nkbd; i++) {
                 int c = input_poll_key(&kbs[i]);
-                if (c) { code = c; g_key_shift = input_key_shifted(&kbs[i]); src = i; break; }   /* 多键盘：谁先给就算谁的，按键序不乱 */
+                if (c) { code = c; g_key_shift = input_key_shifted(&kbs[i]); g_key_ctrl = input_key_ctrl(&kbs[i]); g_key_alt = input_key_alt(&kbs[i]); src = i; break; }   /* 多键盘：谁先给就算谁的，按键序不乱 */
             }
             if (!code) {
                 if ((tick % 330) == 0 && sched_next_in(time(NULL)) >= 0) {
