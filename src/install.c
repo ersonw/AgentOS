@@ -495,6 +495,10 @@ int install_to_disk(const char *dev, const char *assets)
         unsigned char mk[SECTOR];
         memset(mk, 0, sizeof(mk));
         memcpy(mk, "AGENTOS-DATA-P3", 15);
+        /* 同一扇区第 16 字节起写"装过了"的标签：BIOS 路径也必须写。
+         * 实测漏写这一行的后果：刚装好、还没启动过一次的盘（p3 还没被格式化成 ext4）
+         * 再插介质时 looks_installed() 只看得到 DATA-P3 魔数，判成"没装过" → 整盘又擦一遍。 */
+        memcpy(mk + 16, "AGENTOS-INSTALLED", 17);
         if (write_full(fd, mk, SECTOR, (long long)p3start * SECTOR) != 0) {
             fprintf(stderr, "install: 写 p3 标记失败\n"); close(fd); return -3;
         }
@@ -543,7 +547,9 @@ int install_to_disk(const char *dev, const char *assets)
             if (pread(fd, chk, SECTOR, (long long)p3start * SECTOR) != (ssize_t)SECTOR) bad = 1;
             else if (memcmp(chk, "AGENTOS-DATA-P3", 15) != 0) {
                 fprintf(stderr, "install: 校验失败：p3 标记扇区不对\n"); bad = 1;
-            } else fprintf(stderr, "install: p3 标记扇区回读 ok（%u 扇区）\n", p3sec);
+            } else if (memcmp(chk + 16, "AGENTOS-INSTALLED", 17) != 0) {
+                fprintf(stderr, "install: 校验失败：p3 已装标签没写进去\n"); bad = 1;
+            } else fprintf(stderr, "install: p3 标记扇区回读 ok（DATA-P3 + INSTALLED，%u 扇区）\n", p3sec);
         }
         if (pread(fd, chk, SECTOR, SECTOR) != (ssize_t)SECTOR) bad = 1;
         else fprintf(stderr, "install: core.img 首扇区回读 ok（%02x）\n", chk[0]);

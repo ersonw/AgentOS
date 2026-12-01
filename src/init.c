@@ -1782,8 +1782,10 @@ int main(int argc, char **argv)
     hw_cpu_name(cpu, sizeof(cpu));
     static const char *gname[] = { "无独显", "NVIDIA", "AMD", "Intel", "DRM/未识别" };
     int nlib = dir_lib_count(bdir);
-    logline("hw cpu=\"%s\" tier=%d gpu=%s(%d) backend=%s libs=%d (%s)",
-            cpu, hw_cpu_tier(), gname[hw_gpu_kind()], hw_gpu_kind(), bdir, nlib, bwhy);
+    { char feat[160]; hw_cpu_feat(feat, sizeof(feat));
+      logline("hw cpu=\"%s\" tier=%d feat=%s", cpu, hw_cpu_tier(), feat[0] ? feat : "-"); }
+    logline("hw gpu=%s(%d) backend=%s libs=%d (%s)",
+            gname[hw_gpu_kind()], hw_gpu_kind(), bdir, nlib, bwhy);
     /* 显式指定优先：调试/取证时可以用 AGO_BACKEND 或 GGML_BACKEND_PATH 覆盖探测结果 */
     if (getenv("GGML_BACKEND_PATH") && strcmp(getenv("GGML_BACKEND_PATH"), "/opt/agentos/bin")) {
         logline("后端由环境变量指定：%s（跳过探测结果 %s）", getenv("GGML_BACKEND_PATH"), bdir);

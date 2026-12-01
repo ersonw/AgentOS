@@ -18,6 +18,70 @@
 
 static int path_exists(const char *p) { return access(p, F_OK) == 0; }
 
+/* 变体库只认「本机 CPU 真的全都有」的那一套特性；少一个都不选，
+ * 因为选错的代价是引擎起来就 SIGILL（见 hw_cpu_tier 里的注释）。
+ * __builtin_cpu_supports() 只收字符串字面量（gcc 实测：传变量报
+ * "parameter to builtin must be a string constant or literal"），所以只能写字面量。 */
+#if defined(__x86_64__) || defined(__i386__)
+#define SUP(s) (__builtin_cpu_supports(s) != 0)
+#define ADD(f) do { if (SUP(#f) && n < cap) n += snprintf(out + n, cap - n, "%s%s", n ? "+" : "", #f); } while (0)
+#endif
+
+/* 把探测到的关键特性拼成一行，写进日志 —— 真机上出问题时能一眼看出为什么选了 base。 */
+const char *hw_cpu_feat(char *out, size_t cap)
+{
+    out[0] = 0;
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_cpu_init();
+    size_t n = 0;
+    ADD(avx); ADD(avx2); ADD(fma); ADD(f16c);
+    ADD(avx512f); ADD(avx512cd); ADD(avx512vl); ADD(avx512dq); ADD(avx512bw);
+#undef ADD
+#elif defined(__aarch64__)
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (f) {
+        char line[512];
+        while (fgets(line, sizeof(line), f)) {
+            if (!strncmp(line, "Features", 8)) {
+                char *c = strchr(line, ':');
+                if (c) {
+                    c++;
+                    while (*c == ' ') c++;
+                    size_t l = strlen(c);
+                    while (l && (c[l-1] == '\n' || c[l-1] == ' ')) c[--l] = 0;
+                    snprintf(out, cap, "%.*s", (int)(cap - 1), c);
+                }
+                break;
+            }
+        }
+        fclose(f);
+    }
+#endif
+    return out;
+}
+
+/* 变体目录里的库必须是「本机架构」的 ELF，否则 LD_LIBRARY_PATH 把 x86 的 .so
+ * 塞给 arm64 的引擎，动态链接器会报 wrong ELF class / 或更糟：载入后立刻跑飞。
+ * 只读 ELF 头 20 字节，不依赖 <elf.h>（交叉编译时好办）。 */
+int hw_lib_arch_ok(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    unsigned char h[20];
+    size_t n = fread(h, 1, sizeof(h), f);
+    fclose(f);
+    if (n < 20 || h[0] != 0x7f || h[1] != 'E' || h[2] != 'L' || h[3] != 'F') return 1; /* 非 ELF 不拦 */
+    /* e_machine 在 18..19 */
+    unsigned short m = (unsigned short)(h[18] | (h[19] << 8));
+#if defined(__x86_64__)
+    return m == 62 /* EM_X86_64 */ || m == 3 /* EM_386 */;
+#elif defined(__aarch64__)
+    return m == 183 /* EM_AARCH64 */;
+#else
+    return 1;
+#endif
+}
+
 /* 从 sysfs 读显卡 vendor id */
 static int gpu_vendor(unsigned *vid)
 {
@@ -56,9 +120,18 @@ int hw_cpu_tier(void)
     }
     return HW_CPU_BASE;
 #elif defined(__x86_64__) || defined(__i386__)
+    /* 不能只看一个位。avx512 变体的编译标志是
+     *   -mavx512f -mavx512cd -mavx512vl -mavx512dq -mavx512bw
+     * （llama.cpp ggml-cpu/CMakeLists.txt 378-382），objdump 里也确实有
+     * vpermt2w/kmovd/vpternlogd 和 1429 处 %k 掩码寄存器 —— 这些都是 BW/VL/DQ 才有的。
+     * 只测 avx512f 会在 Xeon Phi KNL/KNM 这类「只有 F/CD/ER/PF、没有 BW/VL/DQ」的
+     * 机器上选中 avx512 变体，第一段向量代码就是 SIGILL（"Illegal instruction"）。
+     * avx2 变体同理带着 -mfma -mf16c，所以三件套都要在。 */
     __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx512f")) return HW_CPU_AVX512;
-    if (__builtin_cpu_supports("avx2"))    return HW_CPU_AVX2;
+    if (SUP("avx512f") && SUP("avx512cd") && SUP("avx512vl") && SUP("avx512dq") && SUP("avx512bw"))
+        return HW_CPU_AVX512;
+    if (SUP("avx") && SUP("avx2") && SUP("fma") && SUP("f16c"))
+        return HW_CPU_AVX2;
     return HW_CPU_BASE;
 #else
     return HW_CPU_BASE;
@@ -90,7 +163,10 @@ static int dir_has_backend(const char *dir, const char *stem)
     const char *suffix[] = { ".so.1", ".so", NULL };
     for (int i = 0; suffix[i]; i++) {
         snprintf(p, sizeof(p), "%s/%s%s", dir, stem, suffix[i]);
-        if (access(p, R_OK) == 0) return 1;
+        if (access(p, R_OK) != 0) continue;
+        /* 架构不符的库一律当"不存在"：宁可退到 base，也不要让链接器载入错架构的 .so */
+        if (!hw_lib_arch_ok(p)) continue;
+        return 1;
     }
     return 0;
 }
