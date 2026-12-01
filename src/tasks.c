@@ -220,6 +220,12 @@ static int task_write_prompt(int id, const char *prompt)
 {
     char dir[96], p[128];
     task_dir(id, dir, sizeof(dir));
+    /* 第七十五轮实测抓到的真坑：task_spawn 先写 prompt.txt、再 task_fork_agent 里才 mkdir，
+     * 于是第一次起的任务目录还不存在 → open 失败 → 第七十二轮的"全文 prompt.txt"从来没落过盘，
+     * 续跑只剩 registry 里那 127 字摘要（等于换了个问题），本轮的开机自动续跑也就永远不敢续。
+     * 这里自己先把目录建出来。 */
+    if (mkdir(dir, 0755) != 0 && errno != EEXIST)
+        logline("!! 子任务 t%d 建不了目录 %s errno=%d", id, dir, errno);
     snprintf(p, sizeof(p), "%s/prompt.txt", dir);
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) { logline("!! 子任务 t%d 写不了 prompt.txt（%s）", id, p); return -1; }
@@ -433,7 +439,14 @@ void task_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
         task_save();
         changed = 1;
     }
-    if (changed) task_kick_queue(s);   /* 有任务收尾了，把排队的按闸门放出来（第七十四轮） */
+    /* 有任务收尾、或者本来就躺着排队任务 —— 都按闸门放出来。
+     * 第七十五轮补：第七十四轮这里只看 changed，于是"开机恢复出来的排队任务"
+     * （以及本轮新增的自动续跑）根本没有任务收尾事件，永远等不到开工。 */
+    int queued = 0;
+    for (int i = 0; i < g_nt; i++) if (g_tasks[i].state == TASK_ST_QUEUED) { queued = 1; break; }
+    if (changed || queued) {
+        if (task_kick_queue(s)) changed = 1;
+    }
     if (changed) {
         ui_set_status(s, "就绪 - 子任务 %d 个在跑", task_running());
         if (have_font) ui_render(fb, tx, s);
@@ -588,7 +601,14 @@ int task_restore(ui_state_t *s, const char *model, int threads, long wait_ms)
     if (!f) return 0;
 
     char ln[512];
-    int restored = 0, interrupted = 0;
+    int restored = 0, interrupted = 0, resumed = 0;
+    /* 第七十五轮：开机自动续跑。默认开，AGO_TASK_AUTO_RESUME=0 关掉。
+     * 续跑不是直接 fork：只是把状态改成"排队"，交给开机的第一次 task_poll 按闸门放出来
+     * （第七十四轮的闸门、留一个槽给对话、slots=1 时也只跑一个，全都不用再写一遍）。 */
+    int auto_resume = 1;
+    {   const char *v = getenv("AGO_TASK_AUTO_RESUME");
+        if (v && v[0] == '0' && !v[1]) auto_resume = 0;
+    }
     while (fgets(ln, sizeof(ln), f) && g_nt < TASK_MAX) {
         if (ln[0] == '#') continue;
         int id, st, tries, bytes; long dt;
@@ -608,7 +628,8 @@ int task_restore(ui_state_t *s, const char *model, int threads, long wait_ms)
         snprintf(t->model, sizeof(t->model), "%s", model ? model : "");
 
         char full[512];
-        if (task_read_prompt(id, full, sizeof(full)) > 0)
+        int have_full = task_read_prompt(id, full, sizeof(full)) > 0;
+        if (have_full)
             snprintf(t->prompt, sizeof(t->prompt), "%s", full);   /* 全文不太可能超过 127，超了也算有内容 */
         else
             snprintf(t->prompt, sizeof(t->prompt), "%s", pr);
@@ -623,13 +644,38 @@ int task_restore(ui_state_t *s, const char *model, int threads, long wait_ms)
             fclose(of);
         }
         if (st == 0) {
-            interrupted++;
-            char note[260];
-            snprintf(note, sizeof(note), "\n(上次运行中被系统重启打断，已产出 %d 字节；/task retry %d 可续跑)",
-                     t->bytes, id);
-            size_t have = strlen(t->out);
-            if (have + strlen(note) + 1 < sizeof(t->out)) strcat(t->out, note);
-            else snprintf(t->out, sizeof(t->out), "%s", note + 1);
+            /* 第七十五轮：能续就续。
+             * 敢续的前提是 prompt.txt 里有全文——只有 registry 里那 127 字摘要的话，
+             * 续跑等于换了个问题，宁可留给用户手动 /task retry。
+             * 已经连续中断 3 次的不再每次开机都拉起来，免得一条坏任务永远占一个槽。 */
+            if (auto_resume && have_full && t->tries < 3) {
+                t->state = TASK_ST_QUEUED;
+                t->tries++;
+                resumed++;
+                logline("自动续跑：t%d 转排队（第 %d 次尝试，prompt %d 字节）", id, t->tries, (int)strlen(t->prompt));
+                char note[300];
+                snprintf(note, sizeof(note),
+                         "\n(上次运行被系统重启打断，已产出 %d 字节；开机自动续跑中，第 %d 次尝试)",
+                         t->bytes, t->tries);
+                size_t have = strlen(t->out);
+                if (have + strlen(note) + 1 < sizeof(t->out)) strcat(t->out, note);
+                else snprintf(t->out, sizeof(t->out), "%s", note + 1);
+            } else {
+                interrupted++;
+                char note[300];
+                if (auto_resume && !have_full)
+                    snprintf(note, sizeof(note),
+                             "\n(上次运行被打断，但没有 prompt.txt 全文，不敢拿摘要重跑；/task retry %d 手动续跑)", id);
+                else if (auto_resume && t->tries >= 3)
+                    snprintf(note, sizeof(note),
+                             "\n(上次运行被打断（已连续中断 %d 次，不再自动续跑）；/task retry %d 手动再试)", t->tries, id);
+                else
+                    snprintf(note, sizeof(note),
+                             "\n(上次运行中被系统重启打断，已产出 %d 字节；/task retry %d 可续跑)", t->bytes, id);
+                size_t have = strlen(t->out);
+                if (have + strlen(note) + 1 < sizeof(t->out)) strcat(t->out, note);
+                else snprintf(t->out, sizeof(t->out), "%s", note + 1);
+            }
         }
         if (id >= g_next_id) g_next_id = id + 1;
         g_nt++;
@@ -637,12 +683,18 @@ int task_restore(ui_state_t *s, const char *model, int threads, long wait_ms)
     }
     fclose(f);
     if (restored)
-        logline("跨重启恢复注册表 %d 条（其中被打断 %d 条，可 /task retry 续跑）", restored, interrupted);
+        logline("跨重启恢复注册表 %d 条（其中被打断 %d 条、自动续跑 %d 条）", restored, interrupted + resumed, resumed);
     if (s && restored) {
-        char line[240];
-        snprintf(line, sizeof(line), "AI> 已恢复 %d 个子任务记录（被打断 %d 个，/tasks 查看，/task retry <号> 续跑）",
-                 restored, interrupted);
-        ui_hist_add(s, line, interrupted ? C_WARN : C_TEXT);
+        char line[320];
+        snprintf(line, sizeof(line),
+                 "AI> 已恢复 %d 个子任务记录（被打断 %d 个：自动续跑 %d 个、待 /task retry 的 %d 个；/tasks 查看）",
+                 restored, interrupted + resumed, resumed, interrupted);
+        ui_hist_add(s, line, (interrupted || resumed) ? C_WARN : C_TEXT);
+        if (resumed) {
+            char l2[240];
+            snprintf(l2, sizeof(l2), "AI> 开机自动续跑 %d 个（AGO_TASK_AUTO_RESUME=0 可关）；/task stop <号> 可撤", resumed);
+            ui_hist_add(s, l2, C_ACCENT);
+        }
     }
     return restored;
 }

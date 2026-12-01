@@ -19,7 +19,7 @@ typedef struct {
     int  state;              /* 0 运行中 / 1 成功 / 2 失败 */
     long t0, t1;             /* 起止（ms，CLOCK_MONOTONIC 由调用方给 ETICK 同源值） */
     int  bytes;
-    char prompt[128];
+    char prompt[512];        /* 第七十五轮：跨重启/续跑要拿全文，127 字摘要重跑等于换了个问题 */
     char out[600];
     char model[320];         /* 第六十三轮：重试要能按原样再起一个子 agent */
     int  threads;
