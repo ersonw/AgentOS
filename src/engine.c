@@ -433,6 +433,29 @@ retry:
             struct timespec ts = { .tv_sec = nap / 1000, .tv_nsec = (nap % 1000) * 1000000L };
             nanosleep(&ts, NULL);
             log_eng("503 装载中（第 %d 次，剩 %lds）", attempt, (timeout_ms - used) / 1000);
+            /* 第五十九轮：变体后端"装不完"要能自救。arm64 实测（r58-i-arm64-boot.log）
+             * 选中 backends/sve 后引擎一直 503，188s 都没等到 finish_reason，用户拿到空白；
+             * 而同机 backends/base 46s 就出词了（r58-j-arm64-base.log）。
+             * 这里给"非 base 变体"一个装载宽容期（默认 60s，真机上装 0.5B 远用不到），
+             * 超过就停掉、换基线重起，把一次注定失败的等待变成一次成功。 */
+            {   const char *sv = getenv("AGO_LOAD_STALL_MS");
+                long lim = sv ? atol(sv) : 60000;
+                if (used >= lim && fallback_to_base_cpu()) {
+                    logline("变体后端装载 %ld s 仍未 ready → 停掉换基线重起（AGO_LOAD_STALL_MS=%ld）",
+                            used / 1000, lim);
+                    engine_stop(ep);
+                    memset(ep, 0, sizeof(*ep)); ep->master = -1;
+                    if (engine_start(ep, model ? model : "", threads, boot_wait) == 0) {
+                        logline("换基线后引擎就绪 status=0");
+                        clock_gettime(CLOCK_MONOTONIC, &t_all0);   /* 预算重算 */
+                        attempt = 0;
+                        goto retry;
+                    }
+                    logline("换基线仍失败 status=%d", g_eng_status);
+                    snprintf(out, cap, "(变体装载超时，基线也起不来 status=%d)", g_eng_status);
+                    return 0;
+                }
+            }
             goto retry;
         }
     }
