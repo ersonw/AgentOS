@@ -1820,7 +1820,12 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                     int id = task_spawn(p, model, threads, wait);
                     char line[240];
                     if (id > 0) {
-                        snprintf(line, sizeof(line), "AI> 已起子任务 t%d（在跑 %d 个），完成后自动贴回 /tasks 查看", id, task_running());
+                        if (task_state_of(id) == TASK_ST_QUEUED)
+                            snprintf(line, sizeof(line), "AI> t%d 已排队（在跑 %d/%d，槽位空出会自动开工；/task stop %d 可撤）",
+                                     id, task_running(), task_max_par(), id);
+                        else
+                            snprintf(line, sizeof(line), "AI> 已起子任务 t%d（在跑 %d/%d），完成后自动贴回 /tasks 查看",
+                                     id, task_running(), task_max_par());
                         ui_hist_add(s, line, C_ACCENT);
                     } else {
                         snprintf(line, sizeof(line), "AI> 子任务起不来 rc=%d", id);

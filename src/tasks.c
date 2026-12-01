@@ -244,20 +244,34 @@ static int task_read_prompt(int id, char *buf, size_t cap)
     return (int)n;
 }
 
-int task_spawn(const char *prompt, const char *model, int threads, long wait_ms)
+/* ---------- 第七十四轮：子 agent 与引擎 slots 的并发闸门 ----------
+ * 引擎只有 slots 个并发槽（默认 2）。原先 /task 来几个就 fork 几个，4 个任务一起
+ * 挤 2 个槽 → 每个请求都在引擎里排队，谁也等不到，还占满前台对话的槽。
+ * 闸门：同时在跑的子 agent 数 ≤ AGO_TASK_MAX_PAR（默认 = slots-1，留一槽给对话），
+ * 超出的记成状态 5「排队」，进程还没 fork（不占内存/句柄），等有槽空出来再起。 */
+int task_max_par(void)
 {
-    if (!prompt || !*prompt) return -2;
-    if (g_nt >= TASK_MAX) return -3;
+    const char *e = getenv("AGO_TASK_MAX_PAR");
+    if (e) {
+        int v = atoi(e);
+        if (v > 0) return v;
+        if (v == 0) return TASK_MAX;       /* 0 = 显式关掉闸门（老行为） */
+    }
+    const char *sl = getenv("AGO_ENGINE_SLOTS");
+    int slots = sl ? atoi(sl) : 2;
+    if (slots <= 1) return 1;
+    return slots - 1;                      /* 默认 1：一个跑、其余排队 */
+}
 
-    int id = g_next_id++;
+static pid_t task_fork_agent(int id, const char *prompt, const char *model, int threads, long wait_ms)
+{
     char dir[96];
     task_dir(id, dir, sizeof(dir));
     mkdir(dir, 0755);
-    task_write_prompt(id, prompt);
-
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
+        (void)dir;
         /* ---- 子 agent ---- */
         g_engine_in_child = 1;       /* 第六十三轮：别在子进程里 engine_stop 父进程在用的引擎 */
         g_child_id = id;
@@ -272,16 +286,65 @@ int task_spawn(const char *prompt, const char *model, int threads, long wait_ms)
         _exit(req ? 3 : (n > 0 ? 0 : 1));   /* 3 = 请父进程重启引擎后重跑 */
     }
 
-    /* ---- 父：登记 ---- */
-    task_t *t = &g_tasks[g_nt++];
+    return pid;
+}
+
+int task_spawn(const char *prompt, const char *model, int threads, long wait_ms)
+{
+    if (!prompt || !*prompt) return -2;
+    if (g_nt >= TASK_MAX) return -3;
+
+    int id = g_next_id++;
+    char dir[96];
+    task_dir(id, dir, sizeof(dir));
+    task_write_prompt(id, prompt);
+
+    task_t *t = &g_tasks[g_nt];
     memset(t, 0, sizeof(*t));
-    t->id = id; t->pid = pid; t->state = 0; t->t0 = (long)ETICK();
-    t->threads = threads; t->wait_ms = wait_ms; t->tries = 1;
+    t->id = id; t->threads = threads; t->wait_ms = wait_ms; t->tries = 1;
     snprintf(t->prompt, sizeof(t->prompt), "%s", prompt);
     snprintf(t->model, sizeof(t->model), "%s", model ? model : "");
+
+    if (task_running() >= task_max_par()) {          /* 槽满了：先登记成排队，不 fork */
+        t->pid = 0;
+        t->state = TASK_ST_QUEUED;
+        g_nt++;
+        task_save();
+        logline("子 agent t%d 排队（在跑 %d/%d，槽位空出自动开始）", id, task_running(), task_max_par());
+        return id;
+    }
+    pid_t pid = task_fork_agent(id, prompt, model, threads, wait_ms);
+    if (pid < 0) return -1;
+    t->pid = pid; t->state = 0; t->t0 = (long)ETICK();
+    g_nt++;
     task_save();
-    logline("子 agent t%d 起 pid=%d prompt=\"%.60s\"（在跑 %d 个）", id, (int)pid, prompt, task_running());
+    logline("子 agent t%d 起 pid=%d prompt=\"%.60s\"（在跑 %d/%d）", id, (int)pid, prompt, task_running(), task_max_par());
     return id;
+}
+
+int task_state_of(int id)
+{
+    for (int i = 0; i < g_nt; i++) if (g_tasks[i].id == id) return g_tasks[i].state;
+    return -1;
+}
+
+int task_kick_queue(ui_state_t *s)
+{
+    int started = 0;
+    for (int i = 0; i < g_nt; i++) {
+        task_t *t = &g_tasks[i];
+        if (t->state != TASK_ST_QUEUED) continue;
+        if (task_running() >= task_max_par()) break;
+        pid_t pid = task_fork_agent(t->id, t->prompt, t->model, t->threads, t->wait_ms);
+        if (pid < 0) { logline("排队任务 t%d fork 失败 errno=%d", t->id, errno); t->state = 2;
+                       snprintf(t->out, sizeof(t->out), "(排队后 fork 失败 errno=%d)", errno); continue; }
+        t->pid = pid; t->state = 0; t->t0 = (long)ETICK();
+        started++;
+        logline("排队任务 t%d 开工 pid=%d（在跑 %d/%d）", t->id, (int)pid, task_running(), task_max_par());
+        if (s) { char l[200]; snprintf(l, sizeof(l), "AI> 排队中的 t%d 已开工（槽位空出）", t->id); ui_hist_add(s, l, C_TEXT); }
+    }
+    if (started) task_save();
+    return started;
 }
 
 void task_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
@@ -370,6 +433,7 @@ void task_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
         task_save();
         changed = 1;
     }
+    if (changed) task_kick_queue(s);   /* 有任务收尾了，把排队的按闸门放出来（第七十四轮） */
     if (changed) {
         ui_set_status(s, "就绪 - 子任务 %d 个在跑", task_running());
         if (have_font) ui_render(fb, tx, s);
@@ -381,10 +445,16 @@ int task_list(char *buf, size_t cap)
     size_t o = 0; o += snprintf(buf + o, cap - o, "子 agent 任务：%d 个（在跑 %d）\n", g_nt, task_running());
     for (int i = 0; i < g_nt && o < cap; i++) {
         task_t *t = &g_tasks[i];
-        const char *st = t->state == 0 ? "运行中"
-                       : (t->state == 1 ? "完成"
-                       : (t->state == 3 ? "已取消"
-                       : (t->state == TASK_ST_INTERRUPTED ? "中断(重启)" : "失败")));
+        const char *st;
+        switch (t->state) {
+        case 0: st = "运行中"; break;
+        case 1: st = "完成"; break;
+        case 2: st = "失败"; break;
+        case 3: st = "已取消"; break;
+        case TASK_ST_INTERRUPTED: st = "中断(重启)"; break;
+        case TASK_ST_QUEUED: st = "排队(等槽位)"; break;
+        default: st = "未知"; break;
+        }
         o += snprintf(buf + o, cap - o, "  t%d %s pid=%d %ld ms %d 字节 工具%d次 第%d次 — %.60s\n",
                       t->id, st, (int)t->pid, (t->state ? t->t1 - t->t0 : 0), t->bytes, t->tools, t->tries, t->prompt);
     }
@@ -398,6 +468,14 @@ int task_stop(int id, ui_state_t *s)
     for (int i = 0; i < g_nt; i++) {
         task_t *t = &g_tasks[i];
         if (t->id != id) continue;
+        if (t->state == TASK_ST_QUEUED) {          /* 排队中的还没 fork，直接撤掉 */
+            t->state = 3; t->t1 = (long)ETICK();
+            snprintf(t->out, sizeof(t->out), "(排队中被取消，未开始推理)");
+            task_save();
+            logline("子任务 t%d 排队中已取消（未 fork）", id);
+            if (s) { char l[160]; snprintf(l, sizeof(l), "AI> t%d 已从队列里撤掉", id); ui_hist_add(s, l, C_TEXT); }
+            return 0;
+        }
         if (t->state != 0) return -2;
         if (kill(t->pid, SIGKILL) != 0 && errno != ESRCH) {
             logline("/task stop t%d kill 失败 errno=%d", id, errno);
@@ -520,7 +598,9 @@ int task_restore(ui_state_t *s, const char *model, int threads, long wait_ms)
         memset(t, 0, sizeof(*t));
         t->id = id;
         t->pid = 0;
-        t->state = (st == 0) ? TASK_ST_INTERRUPTED : st;   /* 上次没回收 = 中断（与失败区分开） */
+        /* 上次没回收 = 中断（与失败区分开）；排队中（5）说明它根本没开跑，原样留成排队，
+         * 开机的第一次 task_poll 就会按闸门把它放出来 —— 不能标成"中断"骗用户去 retry。 */
+        t->state = (st == 0) ? TASK_ST_INTERRUPTED : st;
         t->tries = tries > 0 ? tries : 1;
         t->t1 = dt;
         t->threads = threads;

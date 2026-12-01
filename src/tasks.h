@@ -11,6 +11,7 @@
 
 #define TASK_MAX 8
 #define TASK_ST_INTERRUPTED 4   /* 第七十二轮：上次运行中被系统重启打断（不是失败，可直接 retry） */
+#define TASK_ST_QUEUED 5        /* 第七十四轮：闸门满，还没 fork，等槽位空出自动开始 */
 
 typedef struct {
     int  id;                 /* 递增编号，出现在 UI 与日志里 */
@@ -39,6 +40,12 @@ int  task_list(char *buf, size_t cap);
 int  task_count(void);
 /* 正在跑的任务数 */
 int  task_running(void);
+/* 第七十四轮：并发闸门（同时在跑的子 agent 上限，默认 slots-1，留一槽给前台对话）。
+ * AGO_TASK_MAX_PAR=N 可覆盖（0 = 关掉闸门）；排队中的任务在主循环里按闸门自动放行。 */
+int  task_max_par(void);
+int  task_kick_queue(ui_state_t *s);
+/* 查某任务当前状态（-1 = 没有这个任务）；排队中的会在主循环里自动放行 */
+int  task_state_of(int id);
 
 /* 第六十三轮：取消 / 重试 / 注册表持久化 / 子进程侧的引擎重启请求
  * 子 agent 走到"变体装载超时→换基线"分支时不能自己 engine_stop（会杀掉父进程在用的引擎），
