@@ -18,7 +18,7 @@ typedef struct {
     /* 状态栏 */
     char model[64];
     char quant[24];
-    char backend[24];
+    char backend[96];   /* 第七十六轮：原来 24 字节把 probe 的判定句截成"engine-fail n=0 exit=-9"这种半句 */
     float tok_s;
     int vram_used_mb, vram_total_mb;
     int ctx_used, ctx_total;

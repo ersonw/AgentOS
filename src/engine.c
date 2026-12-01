@@ -328,10 +328,14 @@ int engine_load_poll(eng_load_t *L)
             return (L->state == ENG_LD_OK || L->state == ENG_LD_FAIL) ? 1 : 0;
         }
         if (now >= L->deadline) {
-            log_eng("在役引擎 pid=%d 等超时（%ld ms），自己起", L->owner, L->timeout_ms);
-            L->owner = 0;
-            load_spawn(L);
-            return (L->state == ENG_LD_OK || L->state == ENG_LD_FAIL) ? 1 : 0;
+            /* 第七十六轮：在役引擎还活着（上面刚查过），只是还没装完 —— 绝不能再 fork 第二个
+             * 去抢同一个端口（那个必崩，然后整机被判"启动失败"）。按"仍在装载"返回 -2，
+             * 让调用方去 503 轮询它。 */
+            log_eng("在役引擎 pid=%d 等超时（%ld ms，仍在装载，返回 -2 交给 503 轮询）",
+                    L->owner, L->timeout_ms);
+            g_eng_status = -2;
+            L->state = ENG_LD_FAIL; L->rc = -2;
+            return 1;
         }
         return 0;
     }
@@ -351,8 +355,15 @@ int engine_load_poll(eng_load_t *L)
             return (L->state == ENG_LD_OK || L->state == ENG_LD_FAIL) ? 1 : 0;
         }
         if (now0 >= L->deadline) {
-            log_eng("等别人装引擎超时 %ld ms", L->timeout_ms);
-            L->state = ENG_LD_FAIL; L->rc = -1;
+            /* 第七十六轮：等"别人"的引擎超时 ≠ 启动失败。实测（ISO37 装盘 TCG，-smp 4）：
+             * 后台探测 fork 的 llama-server 在纯模拟里装 0.5B 要 140 s，而 AGO_ENGINE_WAIT
+             * 默认 20 s；20 s 一到这里把 rc 判成 -1，engine_ask 就打出"引擎启动失败 status=-999"，
+             * 状态栏从此显示 engine-fail —— 可那台引擎 140 s 后照样出词。
+             * 它只要还活着、端口还绑着，就是"还在装"，交给调用方去 503 轮询（rc=-2）。 */
+            log_eng("等别人装引擎超时 %ld ms（pid=%d 仍存活，按\"仍在装载\"返回 -2）",
+                    L->timeout_ms, L->owner);
+            g_eng_status = -2;
+            L->state = ENG_LD_FAIL; L->rc = -2;
             return 1;
         }
         if (now0 >= L->next_note) {
@@ -382,8 +393,11 @@ int engine_load_poll(eng_load_t *L)
     long now = (long)ETICK();
     if (now >= L->deadline) {
         g_eng_status = (g_eng_status == 0) ? -2 : g_eng_status;
-        log_eng("装载超时 %ld ms（pid=%d 还活着但端口不通）", L->timeout_ms, (int)L->pid);
-        L->state = ENG_LD_FAIL; L->rc = -1;
+        /* 第七十六轮：进程还活着、只是 /health 还没 200 —— 那是"模型还在装"，不是启动失败。
+         * 返回 -2 让 engine_ask 接着走 503 轮询（预算归 AGO_ASK_WAIT），别把整台机器判死。 */
+        log_eng("装载超时 %ld ms（pid=%d 还活着但端口不通，按\"仍在装载\"返回 -2）",
+                L->timeout_ms, (int)L->pid);
+        L->state = ENG_LD_FAIL; L->rc = -2;
         return 1;
     }
     if (now >= L->next_note) {               /* 每 5 秒留一行：真机上这是唯一"它还活着"的证据 */
@@ -572,7 +586,12 @@ int engine_ask(eng_proc_t *ep, const char *model, const char *prompt,
      * 对话框干等两分钟（实测这台 TCG 上端口是早早就通的，慢的是首个 token）。 */
     long boot_wait = w ? atol(w) : 20000;
     struct timespec t_all0; clock_gettime(CLOCK_MONOTONIC, &t_all0);  /* 整次调用的总预算起点 */
-    if (engine_start(ep, model ? model : "", threads, boot_wait) != 0) {
+    int rc0 = engine_start(ep, model ? model : "", threads, boot_wait);
+    if (rc0 == -2) {
+        /* 第七十六轮：等装载超时但引擎还活着（典型：TCG 里 0.5B 要装 140 s，AGO_ENGINE_WAIT
+         * 只给 20 s）。这不是启动失败 —— 直接进下面的 503 轮询，预算归 AGO_ASK_WAIT。 */
+        logline("engine_start 等装载超时但引擎仍在装（rc=-2）→ 转 503 轮询");
+    } else if (rc0 != 0) {
         int first_status = g_eng_status;
         if (fallback_to_base_cpu()) {
             memset(ep, 0, sizeof(*ep)); ep->master = -1;

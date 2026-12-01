@@ -1338,6 +1338,20 @@ static char g_pend_q[256];
 static int  g_resume = 0;
 static int  g_ld_tried_base = 0;
 
+/* 第七十六轮：状态栏的后端口径要跟着事实走。
+ * 开局 probe 只等 5 s，装不完就写"loading"，更早的版本还会写"engine-fail"；
+ * 一旦真的答出话来，就不能继续挂着这句错话（用户看到红字会以为整机不能用）。 */
+static void backend_note_ready(ui_state_t *s)
+{
+    if (!s) return;
+    if (s->backend[0] == 0 || strstr(s->backend, "engine-fail") ||
+        strstr(s->backend, "loading") || strstr(s->backend, "no-model")) {
+        long nc = sysconf(_SC_NPROCESSORS_ONLN);
+        if (nc < 1) nc = 1;
+        snprintf(s->backend, sizeof(s->backend), "CPU x%ld - ready", nc);
+    }
+}
+
 /* 主循环每轮调用：子进程结束就把答复画上去，返回 1 表示本轮画过 */
 static int ask_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
 {
@@ -1352,6 +1366,7 @@ static int ask_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     } else {
         logline("chat done bytes=%zu dt=%ldms text=%.60s", strlen(A), dt, A);
         render_answer(s, A);
+        backend_note_ready(s);
     }
     s->busy = 0;
     ui_set_status(s, "就绪 - %ld ms", dt);
@@ -1365,6 +1380,25 @@ static int load_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     if (!g_load_busy) return 0;
     if (!engine_load_poll(&g_load)) return 0;
     long dt = (long)ETICK() - g_load.t0;
+
+    if (g_load.rc == -2) {
+        /* 第七十六轮：-2 = "还没装完"（引擎进程还活着，只是 /health 还没 200）。
+         * 原来这里一律按失败处理，于是 TCG 里 0.5B 装 140 s、AGO_ENGINE_WAIT 给 20 s 的机器
+         * 会在装到 20 s 时就被判"引擎装载失败"，可 2 分钟后又真的能答。
+         * 现在重新挂一个"只等不 fork"的等待（engine_load_begin 看到端口已绑就只等，不会再 fork），
+         * 真正的死路（进程没了/端口空出来起不来）在 begin 里会走 fork 并照常报失败。 */
+        logline("装载 rc=-2（仍在装）→ 再挂一轮等待，已等 %ld s", dt / 1000);
+        if (engine_load_begin(&g_load, g_load.model, g_load.threads, 240000) == 0
+            && !engine_load_poll(&g_load)) {
+            if (g_load.pid > 0) g_ep.pid = g_load.pid;
+            ui_set_status(s, "装载引擎…（仍在后台装载，已等 %ld s）", dt / 1000);
+            if (have_font) ui_render(fb, tx, s);
+            return 1;
+        }
+        if (g_load.rc != 0) {   /* 重新挂的这轮也失败了：落到下面的失败分支 */
+            logline("重新等待后仍失败 rc=%d status=%d", g_load.rc, g_eng_status);
+        }
+    }
 
     if (g_load.rc != 0 && !g_ld_tried_base) {
         /* 第五十六轮的老逻辑搬到这里：后端起不来先退 CPU 基线再装一次，
@@ -1974,6 +2008,19 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
 
     }
     int started = !g_ep_ready ? engine_start(&g_ep, model, threads, wait_ms) : 0;
+    if (started == -2) {
+        /* 第七十六轮：-2 不是"启动失败"，是"引擎还活着但还没装完"（TCG 里 0.5B 要 140 s）。
+         * 这里绝不报错误、也不退基线：挂成异步等待，装完 load_poll_ui 会自动把这句话发出去。 */
+        snprintf(g_pend_q, sizeof(g_pend_q), "%s", q);
+        g_load_busy = 1;
+        if (engine_load_begin(&g_load, model, threads, 240000) == 0
+            && !engine_load_poll(&g_load) && g_load.pid > 0) g_ep.pid = g_load.pid;
+        s->busy = 1;
+        ui_set_status(s, "装载引擎…（引擎仍在装载，装完自动接着问）");
+        logline("引擎仍在装载（rc=-2），问题排队等装载完成：\"%.60s\"", q);
+        if (have_font) ui_render(fb, tx, s);
+        return;
+    }
     if (started != 0) {
         /* 第五十六轮：这条才是用户真提问的路（自己起引擎，不经过 engine_ask），
          * 原来后端选错/库版本不对时这里只有一句"引擎启动失败"，整机等于不可用。
@@ -2056,6 +2103,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     logline("chat done bytes=%zu dt=%ldms text=%.60s", strlen(A), dt, A);
     render_answer(s, A);
     free(A);
+    backend_note_ready(s);
     s->busy = 0;
     ui_set_status(s, "就绪 - %ld ms", dt);
     if (have_font) ui_render(fb, tx, s);
