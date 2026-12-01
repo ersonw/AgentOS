@@ -61,6 +61,17 @@ done
 # /etc/resolv.conf 必须是"存在的普通文件"：DNS 走 bind-mount 覆盖它，只读 squashfs 里不能凭空创建
 sudo touch "$ROOT/etc/resolv.conf"
 
+# /etc/passwd、/etc/group：镜像里原来一个都没有，凡是调 getpwuid() 的程序全都会退化。
+# 实测 `ssh -V` 在 guest 里先打 "Warning: failed to identify current user. Trying anyway."
+# ——dbclient/sshd/scp 找家目录、找 ~/.ssh 都靠这张表，没有它就只能靠 -y 硬顶。
+sudo mkdir -p "$ROOT/etc"
+printf 'root:x:0:0:root:/var/agent:/bin/sh\nagent:x:1000:1000:Agent:/var/agent:/bin/sh\n' | sudo tee "$ROOT/etc/passwd" >/dev/null
+printf 'root:x:0:\nagent:x:1000:\n' | sudo tee "$ROOT/etc/group" >/dev/null
+printf 'agentos\n' | sudo tee "$ROOT/etc/hostname" >/dev/null
+sudo mkdir -p "$ROOT/root" "$ROOT/var/agent"
+sudo chmod 700 "$ROOT/root"
+echo "  /etc/passwd: root(0) + agent(1000)，/etc/group 同名组"
+
 # curl 的默认 CA 路径是 /etc/ssl/certs/ca-certificates.crt，不放这里它会一律证书校验失败
 if [ -f "$PAYLOAD/share/ca-certificates.crt" ]; then
   sudo mkdir -p "$ROOT/etc/ssl/certs"

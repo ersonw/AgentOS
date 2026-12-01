@@ -98,6 +98,18 @@ else
     echo "!! 缺 $CURL_SRC，https 下载不可用" >&2
 fi
 
+# 2c) SSH 客户端：AgentOS 只有对话框，运维通道只能靠自己带（镜像里没有 openssh）。
+#     dropbear 的 dbclient/scp 是静态 musl 版本，放进 bin 后 /sh ssh <host> 就能用。
+#     二进制按宿主架构取；交叉场景（arm64 payload）由调用方用 SSH_BIN_DIR 指定。
+SSH_BIN_DIR=${SSH_BIN_DIR:-/home/user/agentos/dropbear/build-x86}
+if [ -x "$SSH_BIN_DIR/dbclient" ]; then
+    install -m 755 "$SSH_BIN_DIR/dbclient" "$OUT/bin/ssh"
+    [ -x "$SSH_BIN_DIR/scp" ] && install -m 755 "$SSH_BIN_DIR/scp" "$OUT/bin/scp"
+    echo "-- ssh: $("$OUT/bin/ssh" -V 2>&1 | head -1)（$OUT/bin/ssh $(stat -c%s "$OUT/bin/ssh") B）"
+else
+    echo "!! 缺 $SSH_BIN_DIR/dbclient，远端登录不可用" >&2
+fi
+
 # 3) 字体与词表
 cp -f "$ROOT"/font/*.fnt "$OUT/share/" 2>/dev/null || true
 cp -f "$ROOT"/font/pinyin.tsv "$OUT/share/" 2>/dev/null || true

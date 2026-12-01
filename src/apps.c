@@ -45,9 +45,12 @@ int apps_ensure(void)
     mkdirs(apps_root());
     snprintf(p, sizeof(p), "%s/src", apps_root());  mkdir(p, 0755);
     snprintf(p, sizeof(p), "%s/bin", apps_root());  mkdir(p, 0755);
-    /* bin 里有东西就直接进 PATH，装完即可用 */
+    /* bin 里有东西就直接进 PATH，装完即可用。
+     * 系统自带的二进制（ssh/scp/mcp-mock/llama-cli…）都在 /opt/agentos/bin，
+     * 以前只有 curl 在 09 里被单独软链到 /bin，其余一律"命令找不到"（实测
+     * /sh ssh -V → sh: ssh: not found）。这里把系统 bin 一并放进来。 */
     char *old = getenv("PATH");
-    snprintf(p, sizeof(p), "%s/bin:%s", apps_root(), old ? old : "/bin:/sbin");
+    snprintf(p, sizeof(p), "%s/bin:/opt/agentos/bin:%s", apps_root(), old ? old : "/bin:/sbin");
     setenv("PATH", p, 1);
     return 0;
 }
