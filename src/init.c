@@ -782,11 +782,33 @@ static int dir_lib_count(const char *d)
 }
 
 /* 把一段 UTF-8（一个候选词或一个字符）拼进输入行 */
+/* 第六十一轮：UTF-8 前后移一个"完整字符"（别把中文/emoji 切半） */
+static size_t u8_prev(const char *b, size_t i)
+{
+    if (i == 0) return 0;
+    i--;
+    while (i > 0 && ((unsigned char)b[i] & 0xC0) == 0x80) i--;
+    return i;
+}
+static size_t u8_next(const char *b, size_t i)
+{
+    size_t l = strlen(b);
+    if (i >= l) return l;
+    i++;
+    while (i < l && ((unsigned char)b[i] & 0xC0) == 0x80) i++;
+    return i;
+}
+
 static void push_utf8(ui_state_t *s, const char *u)
 {
     size_t l = strlen(s->input), add = strlen(u);
     if (l + add >= sizeof(s->input)) return;
-    memcpy(s->input + l, u, add + 1);
+    /* 插在光标处，而不是永远接在末尾 —— 否则"左右键 + 打字"插不进去 */
+    size_t cur = (size_t)(s->icur < 0 ? 0 : s->icur);
+    if (cur > l) cur = l;
+    memmove(s->input + cur + add, s->input + cur, l - cur + 1);
+    memcpy(s->input + cur, u, add);
+    s->icur = (int)(cur + add);
 }
 
 static void eng_log_bridge(const char *m) { logline("[engine] %s", m); }
@@ -1479,6 +1501,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     snprintf(hdr, sizeof(hdr), "你> %s", q);
     ui_hist_add(s, hdr, C_ACCENT);
     s->input[0] = 0;
+    s->icur = 0;
     s->pinyin[0] = 0;
     s->ncand = 0;
     s->busy = 1;
@@ -1631,11 +1654,37 @@ static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *t
     if (code == KEY_BACKSPACE) {
         if (s->pinyin[0]) { ime_backspace(im); ime_sync(s, im); }
         else {
+            size_t cur = (size_t)(s->icur < 0 ? 0 : s->icur);
             size_t l = strlen(s->input);
-            /* UTF-8 往回退一个完整字符，别把中文退成半截 */
-            while (l && ((unsigned char)s->input[l-1] & 0xC0) == 0x80) l--;
-            if (l) s->input[l-1] = 0;
+            if (cur > l) cur = l;
+            /* 删光标左边一个完整字符（UTF-8 不切半），不是删末尾 */
+            size_t prev = u8_prev(s->input, cur);
+            if (cur > prev) { memmove(s->input + prev, s->input + cur, l - cur + 1); s->icur = (int)prev; }
         }
+        if (getenv("AGO_KBD_DEBUG")) logline("edit BS input=\"%s\" cur=%d", s->input, s->icur);
+        if (have_font) ui_render(fb, tx, s);
+        return;
+    }
+    /* 第六十一轮：左右/Home/End/Delete —— 真键盘改错字的最基本要求 */
+    if (code == KEY_LEFT || code == KEY_RIGHT || code == KEY_HOME || code == KEY_END
+        || code == KEY_DELETE) {
+        if (s->pinyin[0]) {                      /* 拼音未上屏时不改光标，先按输入法规则 */
+            if (getenv("AGO_KBD_DEBUG")) logline("edit 忽略 %d（拼音未上屏 pinyin=\"%s\"）", code, s->pinyin);
+            return;
+        }
+        size_t l = strlen(s->input);
+        size_t cur = (size_t)(s->icur < 0 ? 0 : s->icur);
+        if (cur > l) cur = l;
+        if (code == KEY_LEFT)  cur = u8_prev(s->input, cur);
+        if (code == KEY_RIGHT) cur = u8_next(s->input, cur);
+        if (code == KEY_HOME)  cur = 0;
+        if (code == KEY_END)   cur = l;
+        if (code == KEY_DELETE) {
+            size_t nx = u8_next(s->input, cur);
+            if (nx > cur) memmove(s->input + cur, s->input + nx, l - nx + 1);
+        }
+        s->icur = (int)cur;
+        if (getenv("AGO_KBD_DEBUG")) logline("edit %d input=\"%s\" cur=%d/%zu", code, s->input, s->icur, l);
         if (have_font) ui_render(fb, tx, s);
         return;
     }

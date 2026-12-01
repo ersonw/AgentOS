@@ -169,14 +169,27 @@ int engine_start(eng_proc_t *ep, const char *model, int threads, long timeout_ms
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
-        char tb[16], cb[16], pb[16];
+        char tb[16], cb[16], pb[16], nb[16];
         snprintf(tb, sizeof(tb), "%d", threads);
-        snprintf(cb, sizeof(cb), "%d", 2048);
+        /* 第六十一轮：-np 1 意味着"第二个并发提问只能排队等第一个跑完"。
+         * 子 agent / 多任务并行要求引擎能同时吃多条请求，slots 可配（AGO_ENGINE_SLOTS，默认 2），
+         * 上下文按 slots 分摊，别让每路只剩 512 token 就截断。 */
+        /* 实测（本机 2 核、qwen0.5B-q4km、40 token）：np1 单请求 11.8 s、两并发总计 13.2 s；
+         * np2 单请求 11.9 s、两并发总计 18.3 s（每路都拖到 18 s）。2 核上多 slot 反而更慢，
+         * 所以默认按核数给：≥4 核才开 2 路，否则 1 路；要覆盖自己设 AGO_ENGINE_SLOTS。 */
+        long nc = sysconf(_SC_NPROCESSORS_ONLN);
+        int slots = (nc >= 4) ? 2 : 1;
+        if (getenv("AGO_ENGINE_SLOTS")) slots = atoi(getenv("AGO_ENGINE_SLOTS"));
+        if (slots < 1) slots = 1; if (slots > 8) slots = 8;
+        int total_ctx = 2048 * slots / (slots > 2 ? 2 : 1);   /* 2 路各 1024；4 路以上每路仍有 1024 */
+        snprintf(cb, sizeof(cb), "%d", total_ctx);
+        snprintf(nb, sizeof(nb), "%d", slots);
+        log_eng("引擎 slots=%d 总上下文=%d（核数=%ld）", slots, total_ctx, nc);
         snprintf(pb, sizeof(pb), "%d", port());
         char *argv[] = {
             ENGINE, "-m", (char *)model,
             "--host", "127.0.0.1", "--port", pb,
-            "-t", tb, "-c", cb, "-np", "1",
+            "-t", tb, "-c", cb, "-np", nb,
             "--no-warmup", "--no-webui",
             /* 默认 --log-disable 让引擎完全静默；取证时必须能看到它在装什么 */
             (getenv("AGO_ENGINE_LOG") && !strcmp(getenv("AGO_ENGINE_LOG"), "console")) ? "-v" : "--log-disable",

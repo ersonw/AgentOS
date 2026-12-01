@@ -119,7 +119,10 @@ mkdir -p "$(dirname "$OUT")"
 # 压缩用 zstd：本机内核 CONFIG_RD_ZSTD=y，实测同样内容 zstd -19 比 gzip -9 小、解压快一个量级
 # （initrd 已涨到 43MB 量级，解压时间直接决定物理机开机到出对话框的时间）。
 # 打包分两步，别用管道：管道里任何一段失败都会留下"看起来有文件、其实没压"的产物。
-TMPCPIO=/tmp/ago-initrd-$$.cpio
+TMPCPIO=${TMPCPIO:-/tmp/ago-initrd-$$.cpio}
+# 第六十一轮踩到的坑：容器里 root 居然不能把"属主是普通用户的文件"截断（open 报 EACCES），
+# 于是 python 打包分支在 sudo 下必失败。路径做成可覆盖，且失败后按 sudo 权限清理。
+rm -f "$TMPCPIO" 2>/dev/null || sudo rm -f "$TMPCPIO"
 : > "$TMPCPIO"; chmod 666 "$TMPCPIO"
 if command -v cpio >/dev/null; then
   ( cd "$TINY" && sudo find . -print0 | sudo cpio --null -o --format=newc 2>/dev/null ) > "$TMPCPIO"
@@ -133,7 +136,7 @@ case "$OUT" in
   *.gz)  gzip -9 -c "$TMPCPIO" > "$OUT" || { echo "!! gzip 压缩失败" >&2; rm -f "$TMPCPIO"; exit 2; } ;;
   *)     cp "$TMPCPIO" "$OUT" ;;
 esac
-rm -f "$TMPCPIO"
+rm -f "$TMPCPIO" 2>/dev/null || sudo rm -f "$TMPCPIO"
 chmod 644 "$OUT" 2>/dev/null || true
 ls -lh "$OUT" | awk '{print "  initrd", $5, $9}'
 # 第五十八轮：压缩管道失败过一次（zstd 不在 PATH 时 cpio|zstd 那段会退化成未压缩 cpio，

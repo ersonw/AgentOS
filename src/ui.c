@@ -133,14 +133,24 @@ static void draw_input(fb_t *fb, text_t *t, ui_state_t *s, int y0)
     x += text_draw(fb, &a, x, y, "> ");
 
     a.fg = C_TEXT;
-    x += text_draw(fb, &a, x, y, s->input);
+    /* 第六十一轮：输入行按光标位置分段画 —— 原来整串一次画完、光标永远贴在末尾，
+     * 于是在真键盘上按左右键毫无反馈，改错字只能一路退格重打。 */
+    {   int cur = s->icur;
+        if (cur < 0) cur = 0;
+        if (cur > (int)strlen(s->input)) cur = (int)strlen(s->input);
+        char head[256], tail[256];
+        snprintf(head, sizeof(head), "%.*s", cur, s->input);
+        snprintf(tail, sizeof(tail), "%s", s->input + cur);
+        x += text_draw(fb, &a, x, y, head);
+        int cx_now = x;
+        x += text_draw(fb, &a, x, y, tail);
+        if (!s->busy) fb_fill(fb, cx_now + 1, y - 1, 2, t->latin->cell_h + 2, C_ACCENT);
+    }
 
     if (s->pinyin[0]) {
         a.fg = C_DIM;
         x += text_draw(fb, &a, x, y, s->pinyin);
     }
-    if (!s->busy) fb_fill(fb, x + 1, y - 1, 2, t->latin->cell_h + 2, C_ACCENT);
-
     {
         int bx, by, bw, bh;
         ui_send_button_rect(fb, &bx, &by, &bw, &bh);

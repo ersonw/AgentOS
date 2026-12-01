@@ -28,6 +28,7 @@ typedef struct {
 
     /* 输入 */
     char input[256];
+    int  icur;                    /* 光标所在字节偏移（第六十一轮：真键盘能左右移动再改错字） */
     char pinyin[32];              /* 正在输入的拼音 */
     char cand[9][24];
     int ncand, sel;
