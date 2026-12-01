@@ -113,7 +113,9 @@ if [ -n "${SYSROOT:-}" ]; then
     for n in $pending; do
       case "$done_list" in *" $n "*) continue ;; esac
       done_list="$done_list$n "
-      hit=$(find "$SYSROOT/lib" "$SYSROOT/usr/lib" /usr/lib/gcc-cross/*/*/ -maxdepth 3 -name "$n" -print -quit 2>/dev/null || true)
+      # payload/bin 里本来就有引擎自己的 .so（libllama.so.1、libmtmd.so.1 由交叉编译产出，
+      # sysroot 里当然没有）—— 只搜 sysroot 会把自家依赖也判成"缺失"，arm64 镜像因此做不出来（第七十三轮实测）
+      hit=$(find "$PAYLOAD/bin" "$SYSROOT/lib" "$SYSROOT/usr/lib" /usr/lib/gcc-cross/*/*/ -maxdepth 3 -name "$n" -print -quit 2>/dev/null || true)
       if [ -n "$hit" ]; then
         sudo cp -L "$hit" "$ROOT/lib/$n"
         for m in $(get_needed "$hit"); do

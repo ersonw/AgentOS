@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include <sys/mount.h>
+#include <sys/sysmacros.h>   /* makedev：live 根要自己 mknod /dev/loop0 */
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -231,18 +232,95 @@ static int find_root_dev(char *out, size_t cap)
     return -1;
 }
 
+/* ---- live 根：不装盘，直接挂"安装介质里那份 p2"当根 ----
+ * 介质里的系统本体是一个文件 /boot/install/p2.img（squashfs），内核只能挂块设备，
+ * 所以要先 isofs 挂介质、再经 loop 把 p2 变成 /dev/loop0、最后挂 squashfs。
+ * 缺少这一步的表现是：插着 ISO 不装机就等于只有 initramfs —— /models 是空的，
+ * 模型明明躺在盘里（749 MB 的 ISO 里 501 MB 是它），UI 却只报"未找到 GGUF 模型"。 */
+#define AGO_LOOP_SET_FD 0x4C00
+static char g_live_src[96];                      /* 取证用：介质设备名 */
+static const char *medium_mount(const char *dev); /* 定义在装机段，live 这里先用 */   /* 取证用：介质设备名 */
+
+static int media_live_root(void)
+{
+    const char *forced = getenv("AGO_LIVE_SRC");   /* 可选：AGO_LIVE_SRC=/dev/sr0 */
+    int mounted = 0;
+    if (mkdir("/install", 0755) != 0 && errno != EEXIST) {
+        logline("live: mkdir /install 失败 errno=%d", errno);
+    }
+    if (forced && !strncmp(forced, "/dev/", 5)) {
+        if (medium_mount(forced)) { mounted = 1; snprintf(g_live_src, sizeof(g_live_src), "%s", forced); }
+    }
+    if (!mounted) {
+        DIR *bd = opendir("/sys/block");
+        struct dirent *be;
+        while (bd && (be = readdir(bd)) && !mounted) {
+            const char *n = be->d_name;
+            if (n[0] == '.' || !strncmp(n, "lo", 2) || !strncmp(n, "ram", 3)) continue;
+            char dev[96];
+            for (int k = 0; k <= 4 && !mounted; k++) {
+                if (k == 0) snprintf(dev, sizeof(dev), "/dev/%s", n);
+                else        snprintf(dev, sizeof(dev), "/dev/%s%d", n, k);
+                if (k && access(dev, F_OK) != 0) continue;
+                if (medium_mount(dev)) { mounted = 1; snprintf(g_live_src, sizeof(g_live_src), "%s", dev); break; }
+            }
+        }
+        if (bd) closedir(bd);
+    }
+    if (!mounted) { logline("live: 没找到带系统的安装介质（无盘可挂、也没插 ISO/U 盘）"); return -1; }
+    const char *p2 = "/install/boot/install/p2.img";
+    if (access(p2, R_OK) != 0) { logline("live: %s 上没有 %s", g_live_src, p2); umount("/install"); return -1; }
+    int ffd = open(p2, O_RDONLY);
+    if (ffd < 0) { logline("live: 打开 %s 失败 errno=%d", p2, errno); umount("/install"); return -1; }
+    /* loop 节点：devtmpfs 里通常已由 loop 模块建好（装机日志里 loop0..7 都在）；
+     * 万一没有就自己 mknod(7,0)，不能因为"节点缺失"把 live 判死。 */
+    int lfd = open("/dev/loop0", O_RDWR);
+    if (lfd < 0) {
+        mknod("/dev/loop0", S_IFBLK | 0600, makedev(7, 0));
+        lfd = open("/dev/loop0", O_RDWR);
+    }
+    if (lfd < 0) { logline("live: 打不开 /dev/loop0 errno=%d（loop 模块没加载？）", errno); close(ffd); umount("/install"); return -1; }
+    if (ioctl(lfd, AGO_LOOP_SET_FD, ffd) != 0) {
+        logline("live: LOOP_SET_FD 失败 errno=%d (%s)", errno, strerror(errno));
+        close(lfd); close(ffd); umount("/install"); return -1;
+    }
+    if (mkdir("/newroot", 0755) != 0 && errno != EEXIST) {
+        logline("live: mkdir /newroot 失败 errno=%d", errno);
+        close(lfd); close(ffd); umount("/install"); return -1;
+    }
+    if (mount("/dev/loop0", "/newroot", "squashfs", MS_RDONLY, NULL) != 0) {
+        logline("live: /dev/loop0 挂 squashfs 失败 errno=%d (%s)", errno, strerror(errno));
+        close(lfd); close(ffd); umount("/install"); return -1;
+    }
+    if (access("/newroot/init", X_OK) != 0) {
+        logline("live: 介质 p2 里没有可执行的 /init，放弃 live 根");
+        umount("/newroot"); close(lfd); close(ffd); umount("/install"); return -1;
+    }
+    logline("live: 介质 %s 的 p2.img 经 loop0 挂成根成功（不装盘也能跑完整系统）", g_live_src);
+    close(lfd); close(ffd);
+    return 0;
+}
+
 static void switch_to_real_root(char **argv)
 {
     if (getenv("AGO_SWITCHED_ROOT")) return;          /* 已经切过：别再套娃 */
     char dev[128] = "";
-    if (find_root_dev(dev, sizeof(dev)) != 0) return;  /* 没有磁盘系统：live 盘正常继续 */
-    if (!getenv("AGO_DATAPART_GROW") || strcmp(getenv("AGO_DATAPART_GROW"), "0"))
+    int from_media = 0;
+    if (find_root_dev(dev, sizeof(dev)) != 0) {
+        /* 磁盘上没有系统：先试"介质自带系统"（live），再决定是否留在 initramfs */
+        if (media_live_root() != 0) return;
+        snprintf(dev, sizeof(dev), "/dev/loop0");
+        from_media = 1;
+    }
+    if (!from_media && (!getenv("AGO_DATAPART_GROW") || strcmp(getenv("AGO_DATAPART_GROW"), "0")))
         datapart_pregrow(dev);                          /* 盘变大就先扩分区（此刻还没挂任何分区） */
     if (mkdir("/newroot", 0755) != 0 && errno != EEXIST) {
         logline("switch_root: mkdir /newroot 失败 errno=%d", errno);
         return;
     }
-    if (mount(dev, "/newroot", "squashfs", MS_RDONLY, NULL) != 0) {
+    /* live 根在 media_live_root 里已经挂好了：再挂一次必然 EBUSY（errno=16），
+     * 这一版第一跑就栽在这（日志「/dev/loop0 挂 squashfs 失败 errno=16」）。 */
+    if (!from_media && mount(dev, "/newroot", "squashfs", MS_RDONLY, NULL) != 0) {
         logline("switch_root: %s 挂 squashfs 失败 errno=%d (%s)，留在 initramfs",
                 dev, errno, strerror(errno));
         return;
@@ -254,7 +332,7 @@ static void switch_to_real_root(char **argv)
         umount("/newroot");
         return;
     }
-    logline("switch_root: %s squashfs 已挂到 /newroot", dev);
+    logline("switch_root: %s squashfs 已挂到 /newroot（%s）", dev, from_media ? "介质 live 根" : "磁盘根");
     static const char *moves[] = { "/dev", "/proc", "/sys", NULL };
     for (int i = 0; moves[i]; i++) {
         char dst[64];
@@ -284,22 +362,29 @@ static void switch_to_real_root(char **argv)
         char d3[128], d1[128];
         snprintf(d3, sizeof(d3), "%s", dev);
         size_t dl = strlen(d3);
+        /* dev 此时可能是 /dev/loop0（live 根）：改末位数字会指向 loop3，绝不能这么推 p3 */
         if (dl && d3[dl-1] >= '0' && d3[dl-1] <= '9') d3[dl-1] = '3';
         snprintf(d1, sizeof(d1), "%s", dev);
         if (dl && d1[dl-1] >= '0' && d1[dl-1] <= '9') d1[dl-1] = '1';
         mkdir("/var", 0755); mkdir("/var/agent", 0755);
         int mrc = -1;
+        if (from_media) {
+            /* live 根是只读 squashfs、没有数据分区：/var/agent 用 tmpfs 顶上，
+             * 否则审计日志与任务注册表都写不进去（表现是"审计: 仅内存"）。 */
+            mrc = mount("tmpfs", "/var/agent", "tmpfs", 0, "size=128M");
+            logline("switch_root: live 根，/var/agent 用 tmpfs %s", mrc == 0 ? "ok" : "失败（重启丢审计）");
+        }
         /* mount(2) 的 data 串不接受 "rw"/"noatime" 这类挂载选项名（那是 mount(8) 的语法），
          * ext4 会把它们当未知参数直接 EINVAL —— 本轮实测 p3 已格式化也一直 errno=22。
          * 正确做法：标志位走 flags（MS_NOATIME），data 传 NULL（与 datapart.c 一致）。 */
-        if (access(d3, F_OK) == 0) mrc = mount(d3, "/var/agent", "ext4", MS_NOATIME, NULL);
+        if (!from_media && access(d3, F_OK) == 0) mrc = mount(d3, "/var/agent", "ext4", MS_NOATIME, NULL);
         if (mrc == 0) {
-            logline("switch_root: 数据分区 %s 已挂到 /var/agent（ext4 可写）", d3);
+            if (!from_media) logline("switch_root: 数据分区 %s 已挂到 /var/agent（ext4 可写）", d3);
         } else {
-            logline("switch_root: p3 %s 暂不可挂 errno=%d（首次装机未格式化，交给 datapart）", d3, errno);
+            if (!from_media) logline("switch_root: p3 %s 暂不可挂 errno=%d（首次装机未格式化，交给 datapart）", d3, errno);
             /* 有 p3 就不再退到 p1：p1 是引导分区，往里写会污染启动盘。
              * 只有整盘没有 p3（容器/老镜像）才把 p1 的 FAT32 当数据落点。 */
-            if (access(d3, F_OK) != 0 && access(d1, F_OK) == 0 && mrc != 0) {
+            if (!from_media && access(d3, F_OK) != 0 && access(d1, F_OK) == 0 && mrc != 0) {
                 mrc = mount(d1, "/var/agent", "vfat", 0, "iocharset=utf8");
                 if (mrc != 0) { mrc = mount(d1, "/var/agent", "vfat", 0, NULL); }
                 if (mrc == 0) logline("switch_root: 退回 %s(FAT32) 当 /var/agent（审计非持久警告）", d1);
@@ -382,6 +467,13 @@ static const char *first_model(char *buf, size_t cap)
                 g_model_cur[0] = 0;
             }
             logline("模型 = %s", buf);
+            { /* 大小必须进日志：0 字节的 gguf 也会被名字匹配上，引擎装载失败时
+               * 只看"找到了"就会以为模型没问题（历史上 E204 的空文件就是这么来的） */
+                struct stat st;
+                if (stat(buf, &st) == 0)
+                    logline("模型大小 = %.0f MB（%lld 字节）%s", (double)st.st_size / 1048576.0,
+                            (long long)st.st_size, st.st_size > 1048576 ? "" : " !! 疑似残缺");
+            }
             snprintf(g_model_cur, sizeof(g_model_cur), "%s", buf);
             return buf;
         }
@@ -1820,7 +1912,22 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
 
     char model[320];
     if (!first_model(model, sizeof(model))) {
-        ui_hist_add(s, "AI> 未找到 GGUF 模型（/models 下放 *.gguf 即可）", C_WARN);
+        /* 缺模型不该只留一句"放一个 gguf 就行"：/models 里的东西在 squashfs 里，
+         * 只有 switch_root 成功（磁盘系统或介质 p2 挂上）才看得见。把这两种情况分开报，
+         * 用户才能一眼看出是"没装系统"还是"真没模型"（本轮用户报的就是这个现象）。 */
+        {
+            char why[300];
+            if (!getenv("AGO_SWITCHED_ROOT"))
+                snprintf(why, sizeof(why), "（当前跑在 initramfs：磁盘上没有系统、介质也没挂上，"
+                         "/models 不可见 —— 先从菜单选安装，或用同一张盘 live 启动）");
+            else if (access("/models", F_OK) != 0)
+                snprintf(why, sizeof(why), "（/models 不存在：系统盘结构异常）");
+            else
+                snprintf(why, sizeof(why), "（/models 是空的：把 *.gguf 放进 /var/agent/models 或 /models）");
+            char m[600];
+            snprintf(m, sizeof(m), "AI> 未找到 GGUF 模型%s", why);
+            ui_hist_add(s, m, C_WARN);
+        }
         s->busy = 0; ui_set_status(s, "缺模型");
         if (have_font) ui_render(fb, tx, s);
         return;
@@ -2688,13 +2795,23 @@ int main(int argc, char **argv)
             if (bd) closedir(bd);
             if (!n1) logline("装机: 内核没看到新分区（BLKRRPART 可能被占用）");
         }
-        if (!getenv("AGO_INSTALL_REBOOT") || strcmp(getenv("AGO_INSTALL_REBOOT"), "0") != 0) {
-            logline("装机: 重启进磁盘");
+        if (rc != 0 && rc != 2) {
+            /* 装机失败（尤其是 auto 没找到硬盘：NVMe/USB 桥/RAID 都可能认不出来）时
+             * 绝不能重启 —— 真机上会"失败 → 重启 → 又从介质起来 → 再失败"死循环，
+             * 用户什么也用不了。改成直接进 live（介质里就有完整系统 + 内置模型）。 */
+            logline("装机: 失败但继续进 live（不重启），可从 /install 重试或先用起来");
             if (mounted) umount("/install");
-            sync();
-            reboot(RB_AUTOBOOT);
-            sleep(3);
         }
+        if (!getenv("AGO_INSTALL_REBOOT") || strcmp(getenv("AGO_INSTALL_REBOOT"), "0") != 0) {
+            if (rc == 0 || rc == 2) {
+                logline("装机: 重启进磁盘");
+                if (mounted) umount("/install");
+                sync();
+                reboot(RB_AUTOBOOT);
+                sleep(3);
+            }
+        }
+        if (rc != 0 && rc != 2) switch_to_real_root(argv);   /* 装不上就先让系统能跑（介质自带系统） */
     }
 
     /* 验证用：先造虚拟键盘并按键，事件由内核投递给 evdev */
