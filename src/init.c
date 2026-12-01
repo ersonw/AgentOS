@@ -1028,6 +1028,22 @@ static int cmd_list_models_dir(ui_state_t *s, const char *dir, const char *tag)
     return n;
 }
 
+/* 第八十三轮：暂存按 URL 指纹分目录。
+ * 第八十一轮的暂存是 `<dir>/.pulltmp/<文件名>`——文件名取自 URL 末段，不同 URL 同名文件
+ * （/a/model.gguf 和 /b/model.gguf）会落进同一个暂存文件，第二次 /pull 拿第一次的残片
+ * 去 Range 续传，拼成一个"头部合法、长度也够、内容半真半假"的文件；size==Content-Length
+ * 和 GGUF 魔数都挡不住这种。这里给 URL 算 64 位 FNV-1a 指纹做子目录，并在旁边记下 URL
+ * 原串二次核对（指纹撞车或人为改目录都能发现，发现就清掉不让它继续续）。 */
+static void pull_fp(const char *url, char *out)
+{
+    unsigned long long h = 1469598103934665603ULL;
+    for (const char *c = url; *c; c++) {
+        h ^= (unsigned char)*c;
+        h *= 1099511628211ULL;
+    }
+    snprintf(out, 17, "%016llx", h);
+}
+
 static void cmd_pull(ui_state_t *s, const char *url, const char *dir)
 {
     if (!url[0]) { ui_hist_add(s, "AI> 用法：/pull <gguf 的 http(s) 地址>", C_WARN); return; }
@@ -1036,10 +1052,11 @@ static void cmd_pull(ui_state_t *s, const char *url, const char *dir)
     if (!base[0]) { ui_hist_add(s, "AI> URL 里没有文件名", C_WARN); return; }
 
     /* 先下到暂存目录，验过 GGUF 魔数再搬进模型目录——不留半截文件、不把 HTML 错误页当模型 */
-    char tmpd[440], dst[460], staged[520], cmd[900], line[300], cwd[512];
+    char tmpd[440], dst[460], staged[560], cmd[900], line[300], cwd[512], fp[17];
+    pull_fp(url, fp);
     snprintf(tmpd, sizeof(tmpd), "%s/.pulltmp", dir);
     snprintf(dst,  sizeof(dst),  "%s/%s", dir, base);
-    snprintf(staged, sizeof(staged), "%s/%s", tmpd, base);
+    snprintf(staged, sizeof(staged), "%s/%s/%s", tmpd, fp, base);
     snprintf(cmd, sizeof(cmd), "/bin/busybox mkdir -p '%s' '%s' 2>/dev/null", dir, tmpd);
     (void)system(cmd);
     /* 只读根（没挂数据分区时 /var 是 squashfs）写不进去，就退到 /tmp——不静默失败，
@@ -1049,10 +1066,41 @@ static void cmd_pull(ui_state_t *s, const char *url, const char *dir)
         snprintf(dirbuf, sizeof(dirbuf), "/tmp/models");
         snprintf(tmpd, sizeof(tmpd), "%s/.pulltmp", dirbuf);
         snprintf(dst, sizeof(dst), "%s/%s", dirbuf, base);
-        snprintf(staged, sizeof(staged), "%s/%s", tmpd, base);
+        snprintf(staged, sizeof(staged), "%s/%s/%s", tmpd, fp, base);
         snprintf(cmd, sizeof(cmd), "/bin/busybox mkdir -p '%s' '%s' 2>/dev/null", dirbuf, tmpd);
         (void)system(cmd);
         logline("pull: %s 不可写，改用 %s", dir, dirbuf);
+    }
+    /* 第八十三轮：指纹子目录建好，记下 URL 原串；对不上就清残片，绝不让两个来源拼一个文件 */
+    char fdir[520], uf[600], uold[600];
+    struct stat lg;
+    snprintf(fdir, sizeof(fdir), "%s/%s", tmpd, fp);
+    snprintf(cmd, sizeof(cmd), "/bin/busybox mkdir -p '%s' 2>/dev/null", fdir);
+    (void)system(cmd);
+    snprintf(uf, sizeof(uf), "%s/url", fdir);
+    FILE *ufr = fopen(uf, "r");
+    if (!ufr && stat(staged, &lg) == 0 && S_ISREG(lg.st_mode)) {
+        /* 有残片却没有 URL 记录：来源不明（旧版本迁移/人为删除），不敢续 */
+        logline("pull: 暂存 %ld 字节但没有 URL 记录，清掉重下", (long)lg.st_size);
+        unlink(staged);
+    }
+    if (ufr) {
+        char pu[560] = "";
+        if (!fgets(pu, sizeof(pu), ufr)) pu[0] = 0;
+        fclose(ufr);
+        pu[strcspn(pu, "\r\n")] = 0;
+        if (strcmp(pu, url) != 0) {
+            logline("pull: 暂存 URL 不符（记录 %s），清掉重下", pu[0] ? pu : "(空)");
+            unlink(staged);
+        }
+    }
+    FILE *ufw = fopen(uf, "w");
+    if (ufw) { fprintf(ufw, "%s\n", url); fflush(ufw); fsync(fileno(ufw)); fclose(ufw); }
+    /* 旧版 `/` 扁平的 .pulltmp/<文件名> 没有 URL 记录，来源不明，留着只会被误续 */
+    snprintf(uold, sizeof(uold), "%s/%s", tmpd, base);
+    if (strcmp(uold, staged) != 0 && stat(uold, &lg) == 0 && S_ISREG(lg.st_mode)) {
+        logline("pull: 清掉旧版扁平暂存 %s（%ld 字节，来源不明）", uold, (long)lg.st_size);
+        unlink(uold);
     }
     /* 第八十一轮：断点续传。之前这里是 unlink(staged)——断一次网，已下的几百 MB 直接扔，
      * 慢网/大模型上等于从头再来。现在保留暂存文件，下次 /pull 用 curl -C - 接着要。 */
@@ -1190,6 +1238,7 @@ static void cmd_pull(ui_state_t *s, const char *url, const char *dir)
         return;
     }
     rename(staged, dst);
+    unlink(uf); rmdir(fdir);   /* 成功后不留 URL 记录，目录空了就收掉 */
     snprintf(line, sizeof(line), "AI> 已下载 %s（%.1f MB，%.1f s）→ %s",
              base, (double)st.st_size / 1048576.0, dt / 1000.0, dst);
     ui_hist_add(s, line, C_TEXT);
