@@ -1,0 +1,101 @@
+/* tool.c — 可重入 shell 工具调用（第六十四轮）
+ * 只做一件事：把一条 shell 命令跑完、把 stdout+stderr 收成一段文本、绝不把调用方挂死。
+ */
+#include "tool.h"
+#include "agentos.h"
+#include <sys/wait.h>
+#include <sys/time.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <stdio.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <poll.h>
+
+#define TOOL_MAX_MS 120000
+
+static tool_result_t g_tr;
+
+tool_result_t *tool_sh(const char *cmd, char *out, size_t cap, long timeout_ms)
+{
+    memset(&g_tr, 0, sizeof(g_tr));
+    g_tr.rc = -1;
+    if (out && cap) out[0] = 0;
+    if (!cmd || !*cmd || !out || cap < 2) return &g_tr;
+    if (timeout_ms <= 0 || timeout_ms > TOOL_MAX_MS) timeout_ms = 20000;
+
+    int p[2];
+    if (pipe(p) != 0) { g_tr.rc = -3; return &g_tr; }
+
+    long t0 = (long)ETICK();
+    pid_t pid = fork();
+    if (pid < 0) { close(p[0]); close(p[1]); g_tr.rc = -1; return &g_tr; }
+
+    if (pid == 0) {
+        /* 子：自己建会话组，父进程超时后能整组杀掉（sh 可能再 fork 子命令） */
+        setpgid(0, 0);
+        close(p[0]);
+        dup2(p[1], 1);
+        dup2(p[1], 2);
+        if (p[1] > 2) close(p[1]);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) { dup2(devnull, 0); if (devnull > 2) close(devnull); }
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+
+    setpgid(pid, pid);               /* 与子进程的 setpgid 竞争，双方都设一次即可 */
+    close(p[1]);
+
+    size_t got = 0;
+    int trunc = 0;
+    int killed = 0;
+    char buf[1024];
+    /* 用 poll 而不是裸 read：命令一声不吭地卡住时（等网络/等设备）也要能到点杀，
+     * 否则子 agent 会跟着一起挂死——这正是第六十二轮以来最怕的情况。 */
+    while (1) {
+        long elapsed = (long)ETICK() - t0;
+        long left = timeout_ms - elapsed;
+        if (left < 0) left = 0;
+        struct pollfd pfd; pfd.fd = p[0]; pfd.events = POLLIN;
+        int pr = poll(&pfd, 1, killed ? 300 : (int)left);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) {
+            if (!killed) {
+                killed = 1;
+                logline("tool: 命令超时 %ld ms，整组杀 %.80s", timeout_ms, cmd);
+                kill(-pid, SIGKILL);  /* 整组杀，连 sh 的子命令一起 */
+            }
+            continue;                 /* 杀完再排空管道，直到 EOF */
+        }
+        ssize_t n = read(p[0], buf, sizeof(buf));
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) break;
+        for (ssize_t i = 0; i < n; i++) {
+            if (got + 1 < cap) out[got++] = buf[i];
+            else trunc = 1;
+        }
+    }
+    out[got] = 0;
+    g_tr.bytes = got;
+    g_tr.truncated = trunc;
+
+    int st = 0;
+    waitpid(pid, &st, 0);
+    g_tr.pid = pid;
+    g_tr.ms = (long)ETICK() - t0;
+    close(p[0]);
+
+    if (killed)      g_tr.rc = -2;
+    else if (WIFSIGNALED(st)) g_tr.rc = -3;
+    else g_tr.rc = WEXITSTATUS(st);
+    return &g_tr;
+}
+
+void tool_line(char *s)
+{
+    if (!s) return;
+    for (char *q = s; *q; q++) if (*q == '\n' || *q == '\t' || *q == '\r') *q = ' ';
+}

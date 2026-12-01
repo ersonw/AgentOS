@@ -25,6 +25,7 @@ typedef struct {
     int  tries;              /* 第几次尝试（1 起），引擎换基线重试后 +1 */
     int  restart_req;        /* 子进程请求父进程重启引擎（父循环负责真正重启） */
     int  signo;              /* 取消/被信号杀掉时记录 */
+    int  tools;              /* 第六十四轮：子 agent 内真实执行过的工具次数（读 meta.txt） */
 } task_t;
 
 /* 起一个子 agent；成功返回任务号（>0），失败返回负值 */

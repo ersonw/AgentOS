@@ -343,6 +343,36 @@ static int fallback_to_base_cpu(void)
     return 1;
 }
 
+
+/* 第六十四轮：请求体必须合法 JSON。
+ * 实测（/tmp/r64-d.log）：子 agent 的工具上下文里自带换行，原代码把 prompt 原样塞进
+ * "content":"%s"，裸换行直接违反 JSON 字符串规则，llama-server 立刻回
+ * HTTP/1.1 400 Bad Request（475 字节），父进程只看到"0 字节异常退出"。
+ * 同时 body 是固定 2048 字节，"工具结果 + 问题"一长就被截断成半截 JSON，也是 400。
+ * 这里两头一起收：内容做 JSON 转义、缓冲按实际长度申请。 */
+static size_t json_escape(char *out, size_t cap, const char *in)
+{
+    size_t o = 0;
+    for (const char *p = in; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        char esc[8]; int n = 0;
+        switch (c) {
+        case '"':  esc[0] = '\\'; esc[1] = '"';  n = 2; break;
+        case '\\': esc[0] = '\\'; esc[1] = '\\'; n = 2; break;
+        case '\n': esc[0] = '\\'; esc[1] = 'n';  n = 2; break;
+        case '\r': esc[0] = '\\'; esc[1] = 'r';  n = 2; break;
+        case '\t': esc[0] = '\\'; esc[1] = 't';  n = 2; break;
+        default:
+            if (c < 0x20) { snprintf(esc, sizeof(esc), "\\u%04x", c); n = 6; }
+            else { esc[0] = (char)c; n = 1; }
+        }
+        if (o + (size_t)n + 1 > cap) break;
+        memcpy(out + o, esc, (size_t)n); o += (size_t)n;
+    }
+    out[o] = 0;
+    return o;
+}
+
 int engine_ask(eng_proc_t *ep, const char *model, const char *prompt,
                int n_predict, int threads, char *out, size_t cap, long timeout_ms)
 {
@@ -373,13 +403,20 @@ int engine_ask(eng_proc_t *ep, const char *model, const char *prompt,
     }
 engine_up:
 
-    char body[2048], req[4096];
-    /* 小模型对 markdown 很敏感，指令里明确要求纯文本 */
-    snprintf(body, sizeof(body),
+    /* 小模型对 markdown 很敏感，指令里明确要求纯文本；
+     * 长度按 prompt 实际字节申请（转义最多把 1 字节变 6 字节），不再砍在半截 JSON 上。 */
+    size_t pcap = strlen(prompt) * 6 + 8;
+    char *pesc = malloc(pcap);
+    char *body = malloc(pcap + 1024);
+    char req[4096];
+    if (!pesc || !body) { free(pesc); free(body); snprintf(out, cap, "(内存不足，请求发不出去)"); return 0; }
+    json_escape(pesc, pcap, prompt);
+    snprintf(body, pcap + 1024,
              "{\"model\":\"local\",\"temperature\":0.7,\"top_p\":0.9,\"max_tokens\":%d,"
              "\"messages\":[{\"role\":\"system\",\"content\":\"你是 AgentOS 的内置助手，回答必须简短、口语化，不要 markdown。\"},"
-             "{\"role\":\"user\",\"content\":\"%s\"}]}", n_predict, prompt);
+             "{\"role\":\"user\",\"content\":\"%s\"}]}", n_predict, pesc);
     int blen = (int)strlen(body);
+    free(pesc);
 
     struct timespec t_req; clock_gettime(CLOCK_MONOTONIC, &t_req);
     /* 总预算要扣掉"等端口"花掉的时间，否则 boot_wait + 503 轮询会叠加：
@@ -399,17 +436,19 @@ retry:
         long used = (tn.tv_sec - t_all0.tv_sec) * 1000 + (tn.tv_nsec - t_all0.tv_nsec) / 1000000;
         if (used >= timeout_ms) {
             logline("engine: 503 轮询结束，总用时 %ld ms（attempt=%d）", used, attempt);
+            free(body);
             snprintf(out, cap, "(引擎装载超时：%ld ms 内一直 503)", timeout_ms);
             return 0;
         }
     }
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) { snprintf(out, cap, "(socket 失败)"); return 0; }
+    if (fd < 0) { log_eng("请求失败：socket 建不出来 errno=%d", errno); free(body); snprintf(out, cap, "(socket 失败)"); return 0; }
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port()),
                              .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     if (connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) {
-        close(fd); snprintf(out, cap, "(连不上引擎)"); return 0;
+        log_eng("请求失败：连不上 127.0.0.1:%d errno=%d", port(), errno);
+        close(fd); free(body); snprintf(out, cap, "(连不上引擎 127.0.0.1:%d errno=%d)", port(), errno); return 0;
     }
 
     snprintf(req, sizeof(req),
@@ -417,7 +456,8 @@ retry:
              "Content-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", blen);
     int rl = (int)strlen(req);
     if (write(fd, req, rl) != rl || write(fd, body, blen) != blen) {
-        close(fd); snprintf(out, cap, "(请求写入失败)"); return 0;
+        log_eng("请求失败：写到引擎的连接断了（%d/%d 字节）", rl, blen);
+        close(fd); free(body); snprintf(out, cap, "(请求写入失败)"); return 0;
     }
 
     static char resp[65536];
@@ -463,6 +503,7 @@ retry:
                     if (g_engine_in_child) {
                         task_child_write_req();
                         snprintf(out, cap, "(变体装载超时，已请父进程换基线重启)");
+                        free(body);
                         return -2;
                     }
                     engine_stop(ep);
@@ -475,6 +516,7 @@ retry:
                     }
                     logline("换基线仍失败 status=%d", g_eng_status);
                     snprintf(out, cap, "(变体装载超时，基线也起不来 status=%d)", g_eng_status);
+                    free(body);
                     return 0;
                 }
             }
@@ -489,7 +531,17 @@ retry:
         struct timespec t_now; clock_gettime(CLOCK_MONOTONIC, &t_now);
         long ms = (long)(t_now.tv_sec - t_req.tv_sec) * 1000L + (t_now.tv_nsec - t_req.tv_nsec) / 1000000L;
         log_eng("等满 %ld ms 仍无 finish_reason（收到 %d 字节）", ms, used);
+        /* 第六十四轮：只报字节数等于让排查重新从猜开始。把响应体头部打出来，
+         * 478 字节的 400/500 一眼能看出是上下文超限、tokenize 失败还是别的。 */
+        { char head[221]; int k = 0;
+          for (int i = 0; i < used && k < 200; i++) {
+              char c = resp[i];
+              head[k++] = (c == '\n' || c == '\r' || c == '\t') ? ' ' : c;
+          }
+          head[k] = 0;
+          log_eng("响应体前 %d 字节：%s", k, head); }
         snprintf(out, cap, "(超时 %ld ms，收到 %d 字节未成句) HTTP: %.120s", ms, used, resp[0] ? resp : "空");
+        free(body);
         return 0;
     }
     char *s = out; while (*s == ' ' || *s == '\n') s++;
@@ -500,6 +552,7 @@ retry:
         long ms = (long)(t_now.tv_sec - t_req.tv_sec) * 1000L + (t_now.tv_nsec - t_req.tv_nsec) / 1000000L;
         log_eng("答复 %d 字符 / 请求往返 %ld ms", (int)l, ms);
     }
+    free(body);
     return (int)l;
 }
 

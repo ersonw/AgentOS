@@ -5,6 +5,8 @@
 #include "tasks.h"
 #include "agentos.h"
 #include "engine.h"
+#include "tool.h"
+#include <ctype.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <errno.h>
@@ -61,6 +63,155 @@ int task_running(void)
     return n;
 }
 
+
+/* ---------- 第六十四轮：子 agent 内的工具循环 ----------
+ * 第六十二/六十三轮的子 agent 只会"一问一答"：它没法自己看系统状态，
+ * 于是回答里全是猜的。这里给它两条真实通路：
+ *   A) 确定性预执行：prompt 形如 "!<命令> -- <问题>" 时先把命令跑掉，输出塞进上下文；
+ *   B) 模型驱动：模型回复里出现独立一行 "RUN: <命令>" 就执行，再把结果喂回去（最多 TASK_TOOL_ROUNDS 轮）。
+ * 执行走 tool.c 的 tool_sh（fork+exec，有超时、有输出上限），所以不会把子 agent 挂死。
+ * 全部往返都写 trace.txt，父进程只读 out.txt（最终答复），避免 UI 行被工具输出糊住。
+ */
+#define TASK_TOOL_ROUNDS 3
+#define TASK_TOOL_CAP    1400       /* 单次工具输出给模型的字符上限 */
+#define TASK_CTX_CAP     6000
+
+static const char *TASK_SYS =
+    "你可以执行系统命令。规则：\n"
+    "1) 需要系统信息时，只输出一行：RUN: <一条 shell 命令>\n"
+    "2) 收到执行结果后直接给最终答复，不要再说 RUN。\n";
+
+/* 从模型回复里收集 "RUN: xxx" 行（一次最多 max 条，去重）：
+ * 模型（实测 qwen2.5-0.5b）经常一口气给两条 RUN，只取第一条等于丢掉它想要的第二问。 */
+static int task_collect_runs(const char *ans, char cmd[][300], int max)
+{
+    int nc = 0;
+    const char *p = ans;
+    while (p && *p && nc < max) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        size_t skip = 0;
+        while (skip < len && (p[skip] == ' ' || p[skip] == '\t')) skip++;
+        if (len - skip >= 4 && !strncasecmp(p + skip, "RUN:", 4)) {
+            const char *q = p + skip + 4;
+            while (q < p + len && (*q == ' ' || *q == '\t' || *q == '`')) q++;
+            size_t cl = 0;
+            while (q < p + len && cl + 1 < 300) {
+                char c = *q++;
+                if (c == '`') break;
+                cmd[nc][cl++] = c;
+            }
+            while (cl && (cmd[nc][cl-1] == ' ' || cmd[nc][cl-1] == '\r')) cl--;
+            cmd[nc][cl] = 0;
+            if (cl) {
+                int dup = 0;
+                for (int i = 0; i < nc; i++) if (!strcmp(cmd[i], cmd[nc])) dup = 1;
+                if (!dup) nc++;
+            }
+        }
+        p = nl ? nl + 1 : NULL;
+    }
+    return nc;
+}
+
+/* 子 agent 主循环：预执行 !命令 → 多轮 engine_ask（带 RUN 工具轮）→ 写 out.txt/trace.txt。
+ * 返回最终答复字节数；引擎要求重启时返回 -2（调用方以退出码 3 结束）。 */
+static int task_child_agent(const char *prompt, const char *model, int threads, long wait_ms, int id)
+{
+    char dir[96];
+    task_dir(id, dir, sizeof(dir));
+    char tpath[128], opath[128];
+    snprintf(tpath, sizeof(tpath), "%s/trace.txt", dir);
+    snprintf(opath, sizeof(opath), "%s/out.txt", dir);
+    FILE *tr = fopen(tpath, "w");
+
+    char *ctx = calloc(1, TASK_CTX_CAP);
+    char *ans = calloc(1, 2600);
+    char *tbuf = calloc(1, 2000);
+    if (!ctx || !ans || !tbuf) { if (tr) fclose(tr); return -1; }
+
+    const char *question = prompt;
+    int tools = 0;
+    /* A) 确定性预执行： "!<命令> -- <问题>" */
+    if (prompt[0] == '!') {
+        const char *sep = strstr(prompt, " -- ");
+        char cmd[300];
+        size_t n = sep ? (size_t)(sep - prompt - 1) : strlen(prompt + 1);
+        if (n >= sizeof(cmd)) n = sizeof(cmd) - 1;
+        memcpy(cmd, prompt + 1, n); cmd[n] = 0;
+        tool_result_t *r = tool_sh(cmd, tbuf, 1800, 30000);
+        snprintf(ctx + strlen(ctx), TASK_CTX_CAP - strlen(ctx),
+                 "[工具 #%d] $ %s\n退出码=%d 耗时=%ldms%s\n%.*s\n",
+                 ++tools, cmd, r->rc, r->ms, r->truncated ? "（输出已截断）" : "",
+                 TASK_TOOL_CAP, tbuf);
+        if (tr) fprintf(tr, "== 预执行 $ %s (rc=%d %ldms)\n%.*s\n", cmd, r->rc, r->ms, 1800, tbuf);
+        question = sep ? sep + 4 : "(只执行命令，然后简述结果)";
+        logline("子 agent t%d 预执行 $%.120s rc=%d %ldms", id, cmd, r->rc, r->ms);
+    }
+
+    int n = -1;
+    for (int round = 0; round < TASK_TOOL_ROUNDS; round++) {
+        char *q = calloc(1, 1024 + TASK_CTX_CAP);
+        if (!q) break;
+        if (ctx[0])
+            snprintf(q, 1024 + TASK_CTX_CAP, "%s\n问题：%s\n已执行的工具结果：\n%s\n请根据以上结果给出最终答复。",
+                     TASK_SYS, question, ctx);
+        else
+            snprintf(q, 1024 + TASK_CTX_CAP, "%s\n问题：%s", TASK_SYS, question);
+        n = engine_ask(&g_ep, model ? model : "", q, 96, threads, ans, 2600, wait_ms);
+        free(q);
+        if (n == -2) { free(ctx); free(ans); free(tbuf); if (tr) { fputs("== 需要父进程重启引擎\n", tr); fclose(tr); } return -2; }
+        if (n <= 0) {
+            if (tr) fprintf(tr, "== 第%d轮 engine_ask 失败 n=%d\n", round + 1, n);
+            break;
+        }
+        ans[2600-1] = 0;
+        if (tr) fprintf(tr, "== 第%d轮答复（%d 字节）\n%s\n", round + 1, n, ans);
+
+        char cmds[3][300];
+        int nc = (round + 1 < TASK_TOOL_ROUNDS) ? task_collect_runs(ans, cmds, 3) : 0;
+        if (nc > 0) {
+            for (int ci = 0; ci < nc; ci++) {
+                if (strlen(ctx) + 400 > TASK_CTX_CAP) break;   /* 上下文满了就别再塞，免得撑爆引擎 */
+                tool_result_t *r = tool_sh(cmds[ci], tbuf, 1800, 30000);
+                snprintf(ctx + strlen(ctx), TASK_CTX_CAP - strlen(ctx),
+                         "[工具 #%d] $ %s\n退出码=%d 耗时=%ldms%s\n%.*s\n",
+                         ++tools, cmds[ci], r->rc, r->ms, r->truncated ? "（输出已截断）" : "",
+                         TASK_TOOL_CAP, tbuf);
+                if (tr) fprintf(tr, "== 执行 $ %s (rc=%d %ldms)\n%.*s\n", cmds[ci], r->rc, r->ms, 1800, tbuf);
+                logline("子 agent t%d 第%d轮要求 RUN，执行 $%.120s rc=%d %ldms", id, round + 1, cmds[ci], r->rc, r->ms);
+            }
+            continue;
+        }
+        break;   /* 没有工具请求 = 终答 */
+    }
+
+    if (n <= 0) {
+        /* 第六十四轮：失败也要留下原因。以前只写 trace，父进程只报"0 字节异常退出"，
+         * 到底连不上 / 上下文超限 / tokenize 失败全看不出，只能重来一遍瞎猜。 */
+        FILE *f = fopen(opath, "w");
+        if (f) { fprintf(f, "(子 agent 没拿到答复 n=%d) %s\n", n, ans); fclose(f); }
+        logline("子 agent t%d 失败 n=%d 原因：%.160s", id, n, ans);
+    }
+    if (n > 0) {
+        FILE *f = fopen(opath, "w");
+        if (f) { fwrite(ans, 1, (size_t)n, f); fputs("\n", f); fclose(f); }
+        char mp[128];
+        snprintf(mp, sizeof(mp), "%s/meta.txt", dir);
+        f = fopen(mp, "w");
+        if (f) {
+            char pl[200]; snprintf(pl, sizeof(pl), "%s", prompt); tool_line(pl);
+            fprintf(f, "id=%d\nprompt=%s\nbytes=%d\ntools=%d\nengine=%s\n", id, pl, n, tools,
+                    getenv("GGML_BACKEND_PATH") ? getenv("GGML_BACKEND_PATH") : "-");
+            fclose(f);
+        }
+        logline("子 agent t%d 答复 %d 字节，工具 %d 次", id, n, tools);
+    }
+    if (tr) fclose(tr);
+    free(ctx); free(ans); free(tbuf);
+    return n > 0 ? n : -1;
+}
+
 int task_spawn(const char *prompt, const char *model, int threads, long wait_ms)
 {
     if (!prompt || !*prompt) return -2;
@@ -75,34 +226,16 @@ int task_spawn(const char *prompt, const char *model, int threads, long wait_ms)
     if (pid < 0) return -1;
     if (pid == 0) {
         /* ---- 子 agent ---- */
-        char *A = calloc(1, 2048);
-        if (!A) _exit(30);
         g_engine_in_child = 1;       /* 第六十三轮：别在子进程里 engine_stop 父进程在用的引擎 */
-    g_child_id = id;
-        int n = engine_ask(&g_ep, model ? model : "", prompt, 96, threads,
-                           A, 2048, wait_ms);
-        char path[128];
-        snprintf(path, sizeof(path), "%s/out.txt", dir);
-        FILE *f = fopen(path, "w");
-        if (f) {
-            fwrite(A, 1, n > 0 ? (size_t)n : 0, f);
-            fputs("\n", f);
-            fclose(f);
-        }
-        snprintf(path, sizeof(path), "%s/meta.txt", dir);
-        f = fopen(path, "w");
-        if (f) {
-            fprintf(f, "id=%d\nprompt=%s\nbytes=%d\nengine=%s\n", id, prompt, n,
-                    getenv("GGML_BACKEND_PATH") ? getenv("GGML_BACKEND_PATH") : "-");
-            fclose(f);
-        }
+        g_child_id = id;
+        /* 第六十四轮：不再是一问一答，走 task_child_agent（预执行 !命令 + RUN 工具轮 + 落 trace） */
+        int n = task_child_agent(prompt, model, threads, wait_ms, id);
         int req = 0;
         {   char rp[128];
             snprintf(rp, sizeof(rp), "%s/restart.req", dir);
             req = access(rp, F_OK) == 0;
         }
         logline("子 agent t%d 结束 bytes=%d restart_req=%d", id, n, req);
-        free(A);
         _exit(req ? 3 : (n > 0 ? 0 : 1));   /* 3 = 请父进程重启引擎后重跑 */
     }
 
@@ -133,6 +266,14 @@ void task_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
         int need_restart = WIFEXITED(st) && WEXITSTATUS(st) == 3;
         char dir[96], path[128];
         task_dir(t->id, dir, sizeof(dir));
+        snprintf(path, sizeof(path), "%s/meta.txt", dir);
+        FILE *mf = fopen(path, "r");
+        if (mf) {
+            char ln[220];
+            while (fgets(ln, sizeof(ln), mf))
+                if (sscanf(ln, "tools=%d", &t->tools) == 1) break;
+            fclose(mf);
+        }
         snprintf(path, sizeof(path), "%s/out.txt", dir);
         FILE *f = fopen(path, "r");
         if (f) {
@@ -187,8 +328,8 @@ void task_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                      st, t->signo ? " 被信号打断" : "", task_base(), t->id);
 
         char line[720];
-        snprintf(line, sizeof(line), "AI> [子任务 t%d] 完成 %ld ms，%d 字节：%.500s",
-                 t->id, t->t1 - t->t0, t->bytes, t->out);
+        snprintf(line, sizeof(line), "AI> [子任务 t%d] 完成 %ld ms，%d 字节，工具 %d 次：%.480s",
+                 t->id, t->t1 - t->t0, t->bytes, t->tools, t->out);
         for (char *q = line; *q; q++) if (*q == '\n') *q = ' ';
         ui_hist_add(s, line, t->state == 1 ? C_TEXT : C_WARN);
         logline("子任务 t%d 回收 state=%d dt=%ldms bytes=%d signo=%d", t->id, t->state,
@@ -208,8 +349,8 @@ int task_list(char *buf, size_t cap)
     for (int i = 0; i < g_nt && o < cap; i++) {
         task_t *t = &g_tasks[i];
         const char *st = t->state == 0 ? "运行中" : (t->state == 1 ? "完成" : (t->state == 3 ? "已取消" : "失败"));
-        o += snprintf(buf + o, cap - o, "  t%d %s pid=%d %ld ms %d 字节 第%d次 — %.60s\n",
-                      t->id, st, (int)t->pid, (t->state ? t->t1 - t->t0 : 0), t->bytes, t->tries, t->prompt);
+        o += snprintf(buf + o, cap - o, "  t%d %s pid=%d %ld ms %d 字节 工具%d次 第%d次 — %.60s\n",
+                      t->id, st, (int)t->pid, (t->state ? t->t1 - t->t0 : 0), t->bytes, t->tools, t->tries, t->prompt);
     }
     return (int)o;
 }

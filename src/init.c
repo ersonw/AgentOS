@@ -10,6 +10,7 @@
 #include "ui.h"
 #include "engine.h"
 #include "tasks.h"
+#include "tool.h"
 #include "install.h"
 #include <sys/reboot.h>
 #include <stdio.h>
@@ -1208,17 +1209,16 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
             while (*a == ' ') a++;
             if (!*a) ui_hist_add(s, "AI> 用法：/sh <shell 命令>（cat/sed/echo/grep/curl/wget... 都在）", C_WARN);
             else {
-                char full[600]; snprintf(full, sizeof(full), "%s 2>&1", a);
-                FILE *fp = popen(full, "re");
+                /* 第六十四轮：改用 tool_sh（fork+exec+超时+输出上限），不再 popen：
+                 * popen 在 PID1 里跑等于把 SIGCHLD 回收和 stdio 都搅在一起，也没有超时，
+                 * 一条 `ping` 或 `sleep` 就能把整块屏幕钉死。 */
+                extern tool_result_t *tool_sh(const char *cmd, char *out, size_t cap, long timeout_ms);
                 static char out[6000];
                 static char keep[5001];
-                size_t got = 0;
-                if (fp) {
-                    got = fread(out, 1, sizeof(out) - 1, fp);
-                    out[got] = 0;
-                    pclose(fp);
-                }
-                logline("sh: 执行 %.120s → %zu 字节", a, got);
+                tool_result_t *rr = tool_sh(a, out, sizeof(out), 20000);
+                size_t got = rr->bytes;
+                logline("sh: 执行 %.120s → %zu 字节 rc=%d %ldms%s", a, got, rr->rc, rr->ms,
+                        rr->rc == -2 ? " (超时被杀)" : "");
                 if (got) {   /* 输出也落串口：UI 只在屏幕上，远端点不了只能猜 */
                     size_t k = 0;
                     for (size_t i = 0; i < got && k < sizeof(keep) - 1; i++) {
@@ -1516,7 +1516,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 else snprintf(line, sizeof(line), "AI> 重试失败 rc=%d", nid);
                 if (nid != -1) ui_hist_add(s, line, nid > 0 ? C_ACCENT : C_WARN);
             } else
-            if (!*p) ui_hist_add(s, "AI> 用法：/task <一句话任务>（起一个子 agent，结果自动贴回来）", C_WARN);
+            if (!*p) ui_hist_add(s, "AI> 用法：/task <一句话任务>  或  /task !<命令> -- <问题>（子 agent 会真的跑命令再答，见 /tasks 的工具次数）", C_WARN);
             else {
                 char model[320];
                 long ncpu = sysconf(_SC_NPROCESSORS_ONLN); if (ncpu < 1) ncpu = 1; if (ncpu > 8) ncpu = 8;
