@@ -20,8 +20,14 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUTDIR=${OUTDIR:-/home/user/agentos/rootfs/opt/agentos/lib/backends}
 
 case "$VAR" in
+  # 基线必须真的"基线"：GGML_BMI2 默认 ON，会往 ggml_graph_plan 里塞 shlx/bzhi，
+  # 没有 BMI2 的 CPU（Nehalem/Westmere/Atom/Bulldozer 那一代）与所有 TCG 模拟的 qemu64
+  # 跑起来第一条就是 SIGILL —— 第五十四轮实测：qemu-user -cpu qemu64 起引擎，
+  # "initializing ..." 之后 shlx 直接 #UD；基线库里查出 249 条 BMI1/BMI2。
   base)   FLAGS=(-DGGML_NATIVE=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_AVX512=OFF
-                 -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_SSE42=OFF) ;;
+                 -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_SSE42=OFF -DGGML_BMI2=OFF
+                 -DGGML_AVX_VNNI=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF
+                 -DGGML_AVX512_BF16=OFF) ;;
   avx2)   FLAGS=(-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON) ;;
   avx512) FLAGS=(-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_AVX512=ON
                  -DGGML_FMA=ON -DGGML_F16C=ON) ;;

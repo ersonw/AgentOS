@@ -169,8 +169,18 @@ int engine_start(eng_proc_t *ep, const char *model, int threads, long timeout_ms
         int st = 0;
         pid_t w = waitpid(pid, &st, WNOHANG);
         if (w == pid) {
-            g_eng_status = WIFEXITED(st) ? WEXITSTATUS(st) : -3;
-            log_eng("子进程提前退出 status=%d（exec 失败或启动即崩）", g_eng_status);
+            if (WIFEXITED(st)) {
+                g_eng_status = WEXITSTATUS(st);
+                log_eng("子进程提前退出 status=%d（exec 失败或启动即崩）", g_eng_status);
+            } else {
+                /* 原来一律记 -3，把 SIGILL/SIGSEGV/SIGABRT 全糊成一个数，
+                 * 排查"选错变体""库版本不对"时根本看不出死因。记真实信号号（负数）。 */
+                g_eng_status = -WTERMSIG(st);
+                log_eng("子进程被信号 %d 终止（%s）", WTERMSIG(st),
+                        WTERMSIG(st) == 4 ? "SIGILL：指令集不被支持，多半是选错了后端变体" :
+                        WTERMSIG(st) == 11 ? "SIGSEGV：" :
+                        WTERMSIG(st) == 6 ? "SIGABRT：" : "非正常终止");
+            }
             break;
         }
     }

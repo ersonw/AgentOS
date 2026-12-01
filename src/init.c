@@ -420,6 +420,19 @@ static int probe_backends(char *summary, size_t cap)
         n = engine_ask(&ep, model, "hi", 1, 4, out, sizeof(out), probe_ms);
         logline("probe retry n=%d", n);
     }
+    if (n <= 0 && !timed_out) {
+        /* 引擎自己也会说话：把 /tmp/.srv.log 尾部抖出来，别只留一句 engine-fail */
+        FILE *rf = fopen("/tmp/.srv.log", "r");
+        char rl[200]; int rn = 0;
+        while (rf && fgets(rl, sizeof(rl), rf)) {
+            rl[strcspn(rl, "\n")] = 0;
+            if (!rl[0]) continue;
+            logline("  srv!| %.170s", rl);
+            if (++rn >= 8) break;
+        }
+        if (rf) fclose(rf);
+        if (!rn) logline("  srv!| /tmp/.srv.log 为空（引擎可能连 exec 都没到）");
+    }
     int nthr = (int)sysconf(_SC_NPROCESSORS_ONLN);
     if (nthr < 1) nthr = 1;
     for (char *p = out; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
@@ -1698,10 +1711,11 @@ int main(int argc, char **argv)
         if (cf) fclose(cf);
     }
 
-    /* 后端探测 */
+    /* 后端探测的调用点挪到后端环境变量装配之后（见下方 hw_pick_backend 块）：
+     * 原来在 32ms 就探，那时 GGML_BACKEND_PATH/LD_LIBRARY_PATH 还没设，
+     * 引擎子进程起来即挂（每次开机都打一行 "engine-fail"，纯误导）。 */
     char backends[512];
-    int nb = probe_backends(backends, sizeof(backends));
-    logline("backends n=%d [%s]", nb, backends);
+    int nb = 0;
 
 
     /* 帧缓冲 */
@@ -1797,6 +1811,13 @@ int main(int argc, char **argv)
         setenv("LD_LIBRARY_PATH", lp, 1);
         logline("GGML_BACKEND_PATH=%s", bdir);
     }
+
+    /* 现在后端路径与库路径都已就位，才做"能不能出词"的探测。
+     * 顺序反了代价很实在：实测 UEFI 冷启动时先探一次必然 engine-fail（-3 信号），
+     * 白等 1.3s，还把 UI 状态栏写成 engine-fail。 */
+    nb = probe_backends(backends, sizeof(backends));
+    logline("backends n=%d [%s]", nb, backends);
+    snprintf(ui.backend, sizeof(ui.backend), "%s", nb ? backends : "-");
 
     load_kernel_modules();
 
