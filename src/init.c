@@ -1102,6 +1102,26 @@ static void cmd_pull(ui_state_t *s, const char *url, const char *dir)
         logline("pull: 清掉旧版扁平暂存 %s（%ld 字节，来源不明）", uold, (long)lg.st_size);
         unlink(uold);
     }
+    /* 第八十四轮：过期暂存回收。失败的暂存按设计要留着续传，但没人回收就会一直吃
+     * /var/agent（整盘才 1.9 GB）。7 天没动过的指纹目录直接删，当前这条不动。 */
+    DIR *pd = opendir(tmpd);
+    if (pd) {
+        struct dirent *de;
+        time_t now = time(NULL);
+        while ((de = readdir(pd))) {
+            char op[560]; struct stat os;
+            if (de->d_name[0] == '.' || strcmp(de->d_name, fp) == 0) continue;
+            snprintf(op, sizeof(op), "%s/%s", tmpd, de->d_name);
+            if (stat(op, &os) != 0 || !S_ISDIR(os.st_mode)) continue;
+            if (os.st_mtime > 0 && now > os.st_mtime && (long)(now - os.st_mtime) > 7L * 86400L) {
+                snprintf(cmd, sizeof(cmd), "/bin/busybox rm -rf '%s' 2>/dev/null", op);
+                if (system(cmd) == 0)
+                    logline("pull: 回收过期暂存 %s（%ld 天未动）", de->d_name,
+                            (long)((now - os.st_mtime) / 86400));
+            }
+        }
+        closedir(pd);
+    }
     /* 第八十一轮：断点续传。之前这里是 unlink(staged)——断一次网，已下的几百 MB 直接扔，
      * 慢网/大模型上等于从头再来。现在保留暂存文件，下次 /pull 用 curl -C - 接着要。 */
     struct stat have_st;
