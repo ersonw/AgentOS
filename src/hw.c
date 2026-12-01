@@ -224,7 +224,10 @@ const char *hw_cpu_name(char *out, size_t cap)
     if (f) {
         char line[512];
         while (fgets(line, sizeof(line), f)) {
-            if (!strncmp(line, "model name", 10)) {
+            /* arm64 的 /proc/cpuinfo 没有 "model name"（那是 x86 的写法），
+             * 只有 "Processor"（"0"）或 "model name" 在部分板子上存在。
+             * 第五十七轮实测 arm64 日志一直是 hw cpu=""，就是只认这个键造成的。 */
+            if (!strncmp(line, "model name", 10) || !strncmp(line, "Processor", 9)) {
                 char *c = strchr(line, ':');
                 if (c) {
                     c++;
@@ -233,10 +236,38 @@ const char *hw_cpu_name(char *out, size_t cap)
                     while (l && (c[l-1] == '\n' || c[l-1] == ' ')) c[--l] = 0;
                     snprintf(out, cap, "%s", c);
                 }
-                break;
+                if (out[0] && strcmp(out, "0")) break;   /* arm64 的 Processor: 0，不是名字 */
             }
         }
         fclose(f);
     }
+#ifdef __aarch64__
+    if (!out[0]) {          /* 设备树里的 model 是真型号（Raspberry Pi 4 Model B 之类） */
+        FILE *d = fopen("/proc/device-tree/model", "r");
+        if (d) {
+            char b[256] = {0};
+            size_t n = fread(b, 1, sizeof(b) - 1, d);
+            fclose(d); (void)n;
+            size_t l = strlen(b);
+            while (l && (b[l-1] == '\n' || b[l-1] == ' ' || b[l-1] == '\0')) b[--l] = 0;
+            if (b[0]) snprintf(out, cap, "%s", b);
+        }
+    }
+    if (!out[0]) {
+        /* 最后按 "CPU implementer/part" 拼一个能区分机器的名字，别留空 */
+        unsigned impl = 0, part = 0; int have = 0;
+        FILE *g = fopen("/proc/cpuinfo", "r");
+        if (g) { char l2[256];
+            while (fgets(l2, sizeof(l2), g)) {
+                if (!strncmp(l2, "CPU implementer", 15)) { sscanf(strchr(l2, ':') ? strchr(l2, ':') + 1 : "", "%x", &impl); have |= 1; }
+                else if (!strncmp(l2, "CPU part", 8))      { sscanf(strchr(l2, ':') ? strchr(l2, ':') + 1 : "", "%x", &part); have |= 2; }
+                if (have == 3) break;
+            }
+            fclose(g);
+        }
+        if (have == 3) snprintf(out, cap, "ARM64 (implementer 0x%x part 0x%x)", impl, part);
+        else snprintf(out, cap, "ARM64 (型号未知)");
+    }
+#endif
     return out;
 }
