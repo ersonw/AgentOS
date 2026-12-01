@@ -180,9 +180,13 @@ void datapart_setup(const char *rootdev)
         if (f >= 0) {
             unsigned char b[64] = {0};
             if (pread(f, b, sizeof(b), 0) == (ssize_t)sizeof(b) && memcmp(b, "AGENTOS-DATA-P3", 15) == 0) {
-                int n = 0;
-                while (n < 15 && b[32 + n] >= ' ' && b[32 + n] < 127) { kbd_want[n] = (char)b[32 + n]; n++; }
-                kbd_want[n] = 0;
+                /* 第六十八轮：安装器把布局写在偏移 40（16..32 是 INSTALLED 标签，
+                 * 写 32 会把标签最后一个字符盖掉，判重装就失效）。老盘落在 32，做一次兼容。 */
+                for (int off = 40; off >= 32 && !kbd_want[0]; off -= 8) {
+                    int n = 0;
+                    while (n < 15 && b[off + n] >= ' ' && b[off + n] < 127) { kbd_want[n] = (char)b[off + n]; n++; }
+                    kbd_want[n] = 0;
+                }
             }
             close(f);
         }
@@ -201,11 +205,26 @@ void datapart_setup(const char *rootdev)
             logline("datapart: %s 没有 AGENTOS 标记（不是我们建的分区），不格式化也不挂载", p3);
             return;
         }
-        logline("datapart: %s 是安装器预置的空数据分区，格式化 ext4", p3);
-        char *av[] = { (char *)MKE2FS, (char *)"-t", (char *)"ext4", (char *)"-q", (char *)"-F",
+        /* 第六十八轮实测：装机时 datapart 在 initramfs 里先跑，那里没有 mke2fs
+         * （/opt/agentos/sbin 是运行镜像里的路径），原来会打一条 rc=127 的"失败"，
+         * 看着像装坏了，其实 p3 留给首次启动格式化就对了。这里先找工具，
+         * 找不到就干净地跳过；找到路径也按候选列表来，不再写死单一位置。 */
+        const char *mk = getenv("AGO_MKE2FS");
+        if (!mk || access(mk, X_OK) != 0) {
+            static const char *cand[] = { "/opt/agentos/sbin/mke2fs", "/sbin/mke2fs",
+                                          "/usr/sbin/mke2fs", "/bin/mke2fs", NULL };
+            mk = NULL;
+            for (int i = 0; cand[i]; i++) if (access(cand[i], X_OK) == 0) { mk = cand[i]; break; }
+        }
+        if (!mk) {
+            logline("datapart: 本环境没有 mke2fs（安装器 initramfs），p3 留空给首次启动格式化");
+            return;
+        }
+        logline("datapart: %s 是安装器预置的空数据分区，格式化 ext4（%s）", p3, mk);
+        char *av[] = { (char *)mk, (char *)"-t", (char *)"ext4", (char *)"-q", (char *)"-F",
                        (char *)"-L", (char *)"agentdata", p3, NULL };
         int rc = run(av, "mke2fs");
-        if (rc != 0) { logline("datapart: mke2fs 失败 rc=%d（%s 存在？）", rc, MKE2FS); }
+        if (rc != 0) { logline("datapart: mke2fs(%s) 失败 rc=%d", mk, rc); }
     }
 
     {
@@ -237,11 +256,22 @@ void datapart_setup(const char *rootdev)
     {   /* 装机时选的布局落成持久文件；已存在就不覆盖（用户后来用 /kbd 改过的更重要） */
         char kp[128];
         snprintf(kp, sizeof(kp), "%s/kbd-layout", MNT);
-        if (kbd_want[0] && access(kp, F_OK) != 0) {
-            FILE *kf = fopen(kp, "w");
-            if (kf) { fprintf(kf, "%s\n", kbd_want); fclose(kf);
-                      logline("datapart: 装机选的键盘布局 %s 已落成 %s", kbd_want, kp); }
-            else logline("datapart: %s 写不进去 errno=%d", kp, errno);
+        struct stat kst;
+        /* 空文件也重写：断电时可能出现"inode 在、内容空"的半截文件 */
+        int need = kbd_want[0] && (stat(kp, &kst) != 0 || kst.st_size == 0);
+        if (need) {
+            int fd = open(kp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd >= 0) {
+                char line[24];
+                int ln = snprintf(line, sizeof(line), "%s\n", kbd_want);
+                int wr = (int)write(fd, line, (size_t)ln);
+                /* 实测：只 fclose 不 fsync，装着装着断电/被 kill 时文件会留在盘上但内容为空
+                 * （inode 已落盘、数据块还在页缓存里），下次开机会读成空布局。 */
+                fsync(fd);
+                close(fd);
+                sync();
+                logline("datapart: 装机选的键盘布局 %s 已落成 %s（写 %d B）", kbd_want, kp, wr);
+            } else logline("datapart: %s 写不进去 errno=%d", kp, errno);
         }
     }
 
