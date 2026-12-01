@@ -1198,6 +1198,15 @@ static void render_answer(ui_state_t *s, const char *A)
 static ask_job_t g_ask;
 static int  g_ask_busy = 0;
 
+/* 第六十七轮：装载任务的结构。engine_load_begin 只 fork 不等待，主循环每轮 poll 一次；
+ * 装载过程中 Ctrl+C 直接 SIGTERM 掉自己 fork 的 llama-server。
+ * g_pend_q 存"装完要接着问的那句话"，g_resume 让 submit_turn 别再写一遍"你>"。 */
+static eng_load_t g_load;
+static int  g_load_busy = 0;
+static char g_pend_q[256];
+static int  g_resume = 0;
+static int  g_ld_tried_base = 0;
+
 /* 主循环每轮调用：子进程结束就把答复画上去，返回 1 表示本轮画过 */
 static int ask_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
 {
@@ -1216,6 +1225,57 @@ static int ask_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     s->busy = 0;
     ui_set_status(s, "就绪 - %ld ms", dt);
     if (have_font) ui_render(fb, tx, s);
+    return 1;
+}
+
+/* 主循环每轮调用：装载任务结束就接着把问题发出去（返回 1 表示本轮有更新） */
+static int load_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
+{
+    if (!g_load_busy) return 0;
+    if (!engine_load_poll(&g_load)) return 0;
+    long dt = (long)ETICK() - g_load.t0;
+
+    if (g_load.rc != 0 && !g_ld_tried_base) {
+        /* 第五十六轮的老逻辑搬到这里：后端起不来先退 CPU 基线再装一次，
+         * 真机上"选错变体/库版本不对"是唯一会让整机变砖的失败模式 */
+        int first = engine_reap(&g_ep);
+        g_ld_tried_base = 1;
+        if (backend_fallback_cpu(&g_ep)) {
+            logline("装载失败（status=%d）→ 退到 CPU 基线重装", first);
+            g_ep_ready = 0;
+            if (engine_load_begin(&g_load, g_load.model, g_load.threads, g_load.timeout_ms) == 0
+                && !engine_load_poll(&g_load)) {
+                g_ep.pid = g_load.pid;
+                ui_set_status(s, "基线重装引擎…（Ctrl+C 取消）");
+                if (have_font) ui_render(fb, tx, s);
+                return 1;
+            }
+        } else {
+            logline("装载失败 status=%d，且退不到基线（GGML_BACKEND_PATH 不在 /backends/ 下或无 base）", first);
+        }
+    }
+    g_load_busy = 0;
+
+    if (g_load.rc != 0) {
+        logline("装载 FAILED rc=%d status=%d（详见 /tmp/.srv.log、/tmp/.exec_err）", g_load.rc, g_eng_status);
+        { FILE *sf = fopen("/tmp/.srv.log", "r");
+          if (sf) { char fl[512]; size_t n = fread(fl, 1, sizeof(fl) - 1, sf); fl[n] = 0;
+                    for (char *q = fl; *q; q++) if (*q == '\n') *q = ' ';
+                    logline("  srv.log: %.400s", fl); fclose(sf); } }
+        ui_hist_add(s, "AI> 引擎装载失败（看 /tmp/.srv.log）", C_WARN);
+        s->busy = 0; ui_set_status(s, "引擎失败");
+        if (have_font) ui_render(fb, tx, s);
+        return 1;
+    }
+    g_ep.pid = g_load.pid;
+    g_ep_ready = 1;
+    logline("装载完成 pid=%d 用时 %ld ms，接着问：%s", (int)g_ep.pid, dt, g_pend_q);
+    s->busy = 0;
+    ui_set_status(s, "就绪 - 装载 %ld ms", dt);
+    snprintf(s->input, sizeof(s->input), "%s", g_pend_q);
+    s->icur = (int)strlen(s->input);
+    g_resume = 1;
+    submit_turn(s, fb, tx, have_font);
     return 1;
 }
 
@@ -1664,8 +1724,12 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
         return;
     }
     char hdr[300];
-    snprintf(hdr, sizeof(hdr), "你> %s", q);
-    ui_hist_add(s, hdr, C_ACCENT);
+    int resuming = g_resume;         /* 第六十七轮：装载完成后自动接着问，别把"你>"再写一遍 */
+    g_resume = 0;
+    if (!resuming) {
+        snprintf(hdr, sizeof(hdr), "你> %s", q);
+        ui_hist_add(s, hdr, C_ACCENT);
+    }
     s->input[0] = 0;
     s->icur = 0;
     s->pinyin[0] = 0;
@@ -1693,6 +1757,30 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     if (ncpu > 8) ncpu = 8;   /* 0.5B 模型用不到更多线程，超过只会抢核 */
     int threads = (int)ncpu;
     logline("engine_start 调用（wait=%ld ms, threads=%d）", wait_ms, threads);
+    /* 第六十七轮：交互式路径下装载也搬出主线程 —— 只 fork 不等待，主循环每轮 poll。
+     * 串口/CI 回放与 AGO_ASK_SYNC=1 仍旧整段阻塞，脚本行为不变。 */
+    int use_async = have_font && !getenv("AGO_ASK_SYNC");
+    if (!g_ep_ready && use_async) {
+        if (engine_load_begin(&g_load, model, threads, wait_ms) != 0) {
+            ui_hist_add(s, "AI> 装载子进程起不来（看串口 engine 行）", C_WARN);
+            s->busy = 0; ui_set_status(s, "引擎失败");
+            if (have_font) ui_render(fb, tx, s);
+            return;
+        }
+        if (!engine_load_poll(&g_load)) {           /* 还没装完：把问题存起来，装完自动接着问 */
+            snprintf(g_pend_q, sizeof(g_pend_q), "%s", q);
+            g_ep.pid = g_load.pid;                    /* pid 先记上，取消/取证都用它 */
+            g_load_busy = 1;
+            ui_set_status(s, "装载引擎…（Ctrl+C 取消）");
+            logline("装载异步启动 model=%s pid=%d（UI 线程继续收键）", model, (int)g_load.pid);
+            if (have_font) ui_render(fb, tx, s);
+            return;
+        }
+        if (g_load.rc == 0) { g_ep.pid = g_load.pid; g_ep_ready = 1; }
+        /* 立刻失败（exec 就不成/端口抢不到）就顺着原来的阻塞路径重起一次，
+         * 让第五十六轮的"退基线重试"逻辑照旧生效，不在两处写两份 */
+
+    }
     int started = !g_ep_ready ? engine_start(&g_ep, model, threads, wait_ms) : 0;
     if (started != 0) {
         /* 第五十六轮：这条才是用户真提问的路（自己起引擎，不经过 engine_ask），
@@ -1754,9 +1842,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     char *A = calloc(1, ACAP);
     if (!A) { s->busy = 0; return; }
     long t0 = (long)ETICK();
-    /* 第六十六轮：交互式路径改成子进程问答（UI 线程继续收键；Ctrl+C 才拦得住）。
-     * AGO_ASK_SYNC=1 或无字体（串口/CI 回放）仍旧走阻塞路径，保持脚本化行为不变。 */
-    int use_async = have_font && !getenv("AGO_ASK_SYNC");
+    /* 第六十六轮：交互式路径改成子进程问答（use_async 在上面装载那步就算好，第六十七轮） */
     if (use_async) {
         int rc = engine_ask_start(&g_ep, model, q, 96, 4, &g_ask, wait_ms);
         logline("ask 异步启动 q=\"%s\" wait=%ldms rc=%d", q, wait_ms, rc);
@@ -1808,6 +1894,12 @@ static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *t
             logline("ENTER 先上屏 -> input=\"%s\"", s->input);
         }
         logline("ENTER input=\"%s\" pinyin=\"%s\"", s->input, s->pinyin);
+        if (g_load_busy) {                /* 第六十七轮：装载中按回车不叠任务 */
+            ui_hist_add(s, "AI> 引擎还在装载（Ctrl+C 可取消）", C_WARN);
+            ui_set_status(s, "装载引擎…（Ctrl+C 取消）");
+            if (have_font) ui_render(fb, tx, s);
+            return;
+        }
         if (g_ask_busy) {                 /* 上一轮还在生成：不要叠两个 ask 子进程抢同一个引擎 */
             ui_hist_add(s, "AI> 上一轮还在生成（Ctrl+C 可中断）", C_WARN);
             ui_set_status(s, "推理中…（Ctrl+C 中断）");
@@ -1851,6 +1943,17 @@ static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *t
         case KEY_BACKSPACE: { size_t p = word_prev(s->input, cur); memmove(s->input + p, s->input + cur, l - cur + 1); cur = p; name = "Ctrl+W(删前词)"; break; }
         case KEY_D:      if (cur < l) { size_t nx = u8_next(s->input, cur); memmove(s->input + cur, s->input + nx, l - nx + 1); } name = "Ctrl+D(删当前字)"; break;
         case KEY_C:
+            if (g_load_busy) {                /* 第六十七轮：正在装载引擎也能取消 */
+                engine_load_cancel(&g_load);
+                g_load_busy = 0;
+                s->busy = 0;
+                ui_hist_add(s, "AI> 已取消装载（Ctrl+C，引擎已停，本轮提问作废）", C_WARN);
+                ui_set_status(s, "就绪");
+                s->input[0] = 0; cur = 0;
+                logline("Ctrl+C 取消装载（引擎已停）");
+                if (have_font) ui_render(fb, tx, s);
+                return;
+            }
             if (g_ask_busy) {                 /* 第六十六轮：真的把这一轮推理打断 */
                 engine_ask_cancel(&g_ask);
                 g_ask_busy = 0;
@@ -2659,6 +2762,7 @@ kbd_mode:
                 }
                 task_poll(&ui, &fb, &tx, have_font);   /* 第六十二轮：子 agent 非阻塞回收 */
                 ask_poll_ui(&ui, &fb, &tx, have_font); /* 第六十六轮：异步问答回收（Ctrl+C 可断） */
+                load_poll_ui(&ui, &fb, &tx, have_font); /* 第六十七轮：装载完成即自动接着问 */
                 if ((tick++ % 660) == 0) {         /* ~2 s（单轮约 3 ms） */
                     probe_collect(&ui, &fb, &tx, have_font);
                     int added;

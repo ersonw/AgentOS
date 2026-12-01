@@ -86,6 +86,46 @@ static int tcp_ready(int ms)
     return -1;
 }
 
+/* 第六十七轮实测（build/round67-load.log）：llama-server 是"先绑端口、后装模型"的，
+ * 端口一通就认为"引擎就绪"是错的 —— 此时所有 /v1 请求都回 503 Loading model，
+ * 首问白等几十秒还看不出在等什么。真就绪的判据是 /health 返回 200（源码里 loading
+ * 状态由 server-http 中间件统一回 503，见 llama.cpp tools/server/server-http.cpp）。
+ * 这里自己发一个最小 GET，不依赖 curl（真机上未必有）。 */
+static int health_once(void)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port()),
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int rc = -1;
+    if (connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0) {
+        char req[128];
+        snprintf(req, sizeof(req), "GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+        if (write(fd, req, strlen(req)) > 0) {
+            struct pollfd pfd = { .fd = fd, .events = POLLIN };
+            if (poll(&pfd, 1, 1500) > 0) {
+                char buf[128] = {0};
+                if (read(fd, buf, sizeof(buf) - 1) > 0) {
+                    char *sp = strchr(buf, ' ');
+                    if (sp && atoi(sp + 1) == 200) rc = 0;      /* 只有 200 才算装完 */
+                }
+            }
+        }
+    }
+    close(fd);
+    return rc;
+}
+
+static int health_ready(int ms)
+{
+    long spent = 0;
+    while (spent < ms) {
+        if (health_once() == 0) return 0;
+        usleep(100000); spent += 100;
+    }
+    return -1;
+}
+
 /* 上一次运行没收干净的引擎会占着端口，让新进程"复用"到旧模型/旧后端上。
  * 这里按 /proc 扫出命令行含该端口号的 llama-server，只杀不是我们自己 fork 的那种。 */
 /* 第五十八轮：后台探测子进程与对话框主线各自都会调 engine_start，两边各跑一次
@@ -110,6 +150,24 @@ static void engine_owner_set(int pid)
 }
 
 static void engine_owner_clear(void) { unlink(ENGINE_PIDFILE); }
+
+/* 第六十七轮实测发现：/tmp/.engine.pid 里的 pid 可能在整机重启/PID 复用后指向
+ * 一个完全无关的活进程，engine_load_begin 就会白等满 20 s（真机首问直接慢一截）。
+ * 判定"这个 pid 到底是不是我们的引擎"：命令行里既有 llama-server 又有 --port <当前端口>。 */
+static int pid_is_our_engine(int pid)
+{
+    if (pid <= 0) return 0;
+    char path[64], cmd[512] = {0}, pat[32];
+    snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    size_t r = fread(cmd, 1, sizeof(cmd) - 1, f);
+    fclose(f);
+    (void)r;
+    for (size_t i = 0; i < sizeof(cmd) - 1; i++) if (cmd[i] == 0 && i && cmd[i-1]) cmd[i] = ' ';
+    snprintf(pat, sizeof(pat), "--port %d", port());
+    return strstr(cmd, "llama-server") && strstr(cmd, pat);
+}
 
 static void kill_stale_engine(void)
 {
@@ -144,109 +202,233 @@ static void kill_stale_engine(void)
     }
 }
 
-int engine_start(eng_proc_t *ep, const char *model, int threads, long timeout_ms)
+/* 第六十七轮：把"拉起引擎"拆成可轮询的状态机。
+ *
+ * 为什么：第六十六轮让问答变成可中断的子进程，但 engine_start 仍整段跑在 PID1 主线程里
+ * （fork + 每 500ms 探一次端口 + 每 5s 打一行日志，最长 AGO_ENGINE_WAIT=120s）。TCG 下真机
+ * 首次装载要 48~70 s，这期间 Ctrl+C 一样打不断 —— 界面又回到"只看不能动"。
+ * 现在拆成 begin/poll/cancel：begin 只做一次快速判断 + fork，立刻返回；poll 每轮只探 200ms；
+ * 取消就直接 SIGTERM 自己 fork 的那个 llama-server（端口随后释放，下次装载重新来）。
+ * engine_start 退化成"begin + 阻塞 poll"的包装，老调用点（探测、子 agent、/bench）行为不变。 */
+
+static int load_spawn(eng_load_t *L);
+
+int engine_load_begin(eng_load_t *L, const char *model, int threads, long timeout_ms)
 {
-    if (tcp_ready(100) == 0) {                  /* 同一次会话里在跑：复用 */
+    memset(L, 0, sizeof(*L));
+    L->rc = -1;
+    L->t0 = (long)ETICK();
+    L->timeout_ms = timeout_ms > 0 ? timeout_ms : 20000;
+    L->threads = threads;
+    snprintf(L->model, sizeof(L->model), "%s", model ? model : "");
+    if (health_ready(100) == 0) {
+        log_eng("装载：端口 %d 已就绪（/health 200），直接复用（不 fork）", port());
+        L->state = ENG_LD_OK; L->rc = 0; g_eng_status = 0;
         return 0;
     }
-    /* 已经有"在役引擎"（可能是后台探测那条路径起的）在装模型：端口还没监听，
-     * 但它占着 18765。这时不能再 fork 一个——两个进程抢同一个端口，后来者必死，
-     * 实测会连锁成"后端起不来 → 白退基线"（build/r58-f-avx512-fixed2.log）。
-     * 正确做法是等它装完直接复用。 */
-    int owner = engine_owner_pid();
-    if (owner > 0 && kill(owner, 0) == 0) {
-        log_eng("在役引擎 pid=%d 正在装配，等端口而不是另起一个", owner);
-        long w = timeout_ms > 0 ? timeout_ms : 20000;
-        for (long spent = 0; spent < w; spent += 500) {
-            if (tcp_ready(500) == 0) { g_eng_status = 0; return 0; }
-            if (kill(owner, 0) != 0) break;      /* 它自己死了，走正常启动 */
-        }
-        log_eng("在役引擎 pid=%d 没等出来，按正常流程接管", owner);
+    if (tcp_ready(50) == 0) {
+        /* 端口在、但 /health 还没 200：说明有引擎正在装模型（多半是后台探测那条路径）。
+         * 不能"复用"（会一路 503），也不能再 fork（抢端口必死），只能等它装完。 */
+        log_eng("端口 %d 已绑但仍在装模型（/health≠200），等它就绪", port());
+        L->state = ENG_LD_WAIT_PORT;         /* pid=0 表示"别人的引擎，只等不杀" */
+        L->pid = 0;
+        L->owner = engine_owner_pid();
+        L->deadline = L->t0 + L->timeout_ms;
+        L->next_note = L->t0 + 5000;
+        return 0;
     }
+    int owner = engine_owner_pid();
+    if (owner > 0 && owner != (int)getpid() && kill(owner, 0) == 0 && !pid_is_our_engine(owner)) {
+        log_eng("登记的在役引擎 pid=%d 不是我们的引擎（PID 复用/残留），清掉登记", owner);
+        engine_owner_clear();
+        owner = -1;
+    }
+    if (owner > 0 && owner != (int)getpid() && kill(owner, 0) == 0) {
+        L->owner = owner;
+        L->state = ENG_LD_WAIT_OWNER;
+        L->deadline = L->t0 + L->timeout_ms;
+        log_eng("在役引擎 pid=%d 正在装配，等端口而不是另起一个", owner);
+        return 0;
+    }
+    return load_spawn(L);
+}
 
+static int load_spawn(eng_load_t *L)
+{
     kill_stale_engine();
-    if (tcp_ready(100) == 0) return 0;
-
+    if (health_ready(100) == 0) {
+        log_eng("装载：清完残留后引擎已就绪，复用");
+        L->state = ENG_LD_OK; L->rc = 0; g_eng_status = 0;
+        return 0;
+    }
     pid_t pid = fork();
-    if (pid < 0) return -1;
+    if (pid < 0) { L->state = ENG_LD_FAIL; L->rc = -1; return -1; }
     if (pid == 0) {
         char tb[16], cb[16], pb[16], nb[16];
-        snprintf(tb, sizeof(tb), "%d", threads);
+        snprintf(tb, sizeof(tb), "%d", L->threads);
         /* 第六十一轮：-np 1 意味着"第二个并发提问只能排队等第一个跑完"。
          * 子 agent / 多任务并行要求引擎能同时吃多条请求，slots 可配（AGO_ENGINE_SLOTS，默认 2），
-         * 上下文按 slots 分摊，别让每路只剩 512 token 就截断。 */
-        /* 实测（本机 2 核、qwen0.5B-q4km、40 token）：np1 单请求 11.8 s、两并发总计 13.2 s；
+         * 上下文按 slots 分摊，别让每路只剩 512 token 就截断。
+         * 实测（本机 2 核、qwen0.5B-q4km、40 token）：np1 单请求 11.8 s、两并发总计 13.2 s；
          * np2 单请求 11.9 s、两并发总计 18.3 s（每路都拖到 18 s）。2 核上多 slot 反而更慢，
-         * 所以默认按核数给：≥4 核才开 2 路，否则 1 路；要覆盖自己设 AGO_ENGINE_SLOTS。 */
+         * 所以默认按核数给：>=4 核才开 2 路，否则 1 路；要覆盖自己设 AGO_ENGINE_SLOTS。 */
         long nc = sysconf(_SC_NPROCESSORS_ONLN);
         int slots = (nc >= 4) ? 2 : 1;
         if (getenv("AGO_ENGINE_SLOTS")) slots = atoi(getenv("AGO_ENGINE_SLOTS"));
         if (slots < 1) slots = 1; if (slots > 8) slots = 8;
-        int total_ctx = 2048 * slots / (slots > 2 ? 2 : 1);   /* 2 路各 1024；4 路以上每路仍有 1024 */
+        int total_ctx = 2048 * slots / (slots > 2 ? 2 : 1);
         snprintf(cb, sizeof(cb), "%d", total_ctx);
         snprintf(nb, sizeof(nb), "%d", slots);
         log_eng("引擎 slots=%d 总上下文=%d（核数=%ld）", slots, total_ctx, nc);
         snprintf(pb, sizeof(pb), "%d", port());
         char *argv[] = {
-            ENGINE, "-m", (char *)model,
+            ENGINE, "-m", L->model,
             "--host", "127.0.0.1", "--port", pb,
             "-t", tb, "-c", cb, "-np", nb,
             "--no-warmup", "--no-webui",
-            /* 默认 --log-disable 让引擎完全静默；取证时必须能看到它在装什么 */
             (getenv("AGO_ENGINE_LOG") && !strcmp(getenv("AGO_ENGINE_LOG"), "console")) ? "-v" : "--log-disable",
             NULL
         };
-        {   /* 引擎自己的日志留档，起来失败时能回看 */
-            /* AGO_ENGINE_LOG=console：把引擎自己的 stdout 直接接到 /dev/console，
-             * 真机上没有别的办法看到它在干什么（串口就是唯一窗口） */
+        {   /* 引擎自己的日志留档；AGO_ENGINE_LOG=console 时直接写 /dev/console（真机唯一窗口） */
             const char *lg = getenv("AGO_ENGINE_LOG");
             const char *lp = (lg && !strcmp(lg, "console")) ? "/dev/console" : "/tmp/.srv.log";
             int lf = open(lp, O_WRONLY | O_CREAT | O_APPEND, 0644);
             if (lf >= 0) { dup2(lf, 1); dup2(lf, 2); close(lf); }
         }
         execv(ENGINE, argv);
-        {   FILE *e = fopen("/tmp/.exec_err", "w"); if (e) { fprintf(e, "execv(%s) failed, errno=%d\n", ENGINE, errno); fclose(e); } }
+        {   FILE *e = fopen("/tmp/.exec_err", "w");
+            if (e) { fprintf(e, "execv(%s) failed, errno=%d\n", ENGINE, errno); fclose(e); } }
         _exit(127);
     }
-    ep->pid = pid; ep->master = -1;
-
-    /* 等端口就绪时同时盯着子进程：它要是 exec 失败早退了，
-     * 没必要把整段超时耗完（慢机器上默认就是 2 分钟） */
-    engine_owner_set((int)pid);      /* 登记在役引擎，别让另一条路径的 kill_stale 杀掉它 */
-    int ok = -1;
-    long next_note = 5000;
-    for (long spent = 0; spent < timeout_ms; spent += 500) {
-        if (tcp_ready(500) == 0) { ok = 0; break; }
-        if (spent >= next_note) {          /* 每 5 秒留一行：真机上这是唯一"它还活着"的证据 */
-            next_note += 5000;
-            log_eng("等引擎端口 %ld s（pid=%d 仍存活）", spent / 1000, pid);
-        }
-        int st = 0;
-        pid_t w = waitpid(pid, &st, WNOHANG);
-        if (w == pid) {
-            if (WIFEXITED(st)) {
-                g_eng_status = WEXITSTATUS(st);
-                log_eng("子进程提前退出 status=%d（exec 失败或启动即崩）", g_eng_status);
-            } else {
-                /* 原来一律记 -3，把 SIGILL/SIGSEGV/SIGABRT 全糊成一个数，
-                 * 排查"选错变体""库版本不对"时根本看不出死因。记真实信号号（负数）。 */
-                g_eng_status = -WTERMSIG(st);
-                log_eng("子进程被信号 %d 终止（%s）", WTERMSIG(st),
-                        WTERMSIG(st) == 4 ? "SIGILL：指令集不被支持，多半是选错了后端变体" :
-                        WTERMSIG(st) == 11 ? "SIGSEGV：" :
-                        WTERMSIG(st) == 6 ? "SIGABRT：" : "非正常终止");
-            }
-            break;
-        }
-    }
-    if (ok != 0) {
-        g_eng_status = (g_eng_status == 0) ? -2 : g_eng_status;
-        FILE *e = fopen("/tmp/.exec_err", "r");   /* 有就说明 exec 就没成功，不是慢 */
-        if (e) { char b[256]; if (fgets(b, sizeof(b), e)) log_eng("%s", b); fclose(e); }
-        return -1;
-    }
-    g_eng_status = 0;
+    L->pid = pid;
+    engine_owner_set((int)pid);
+    L->state = ENG_LD_WAIT_PORT;
+    long now = (long)ETICK();
+    L->deadline = now + L->timeout_ms;
+    L->next_note = now + 5000;
+    log_eng("装载：fork 引擎 pid=%d 起（wait=%ld ms，可取消）", (int)pid, L->timeout_ms);
     return 0;
+}
+
+int engine_load_poll(eng_load_t *L)
+{
+    if (L->state == ENG_LD_OK || L->state == ENG_LD_FAIL) return 1;
+
+    if (L->state == ENG_LD_WAIT_OWNER) {
+        if (tcp_ready(200) == 0) {
+            log_eng("在役引擎 pid=%d 装完了（%.1f s），复用", L->owner, (double)((long)ETICK() - L->t0) / 1000.0);
+            L->state = ENG_LD_OK; L->rc = 0; g_eng_status = 0;
+            return 1;
+        }
+        long now = (long)ETICK();
+        if (kill(L->owner, 0) != 0) {
+            log_eng("在役引擎 pid=%d 中途没了，自己起", L->owner);
+            L->owner = 0;
+            load_spawn(L);
+            return (L->state == ENG_LD_OK || L->state == ENG_LD_FAIL) ? 1 : 0;
+        }
+        if (now >= L->deadline) {
+            log_eng("在役引擎 pid=%d 等超时（%ld ms），自己起", L->owner, L->timeout_ms);
+            L->owner = 0;
+            load_spawn(L);
+            return (L->state == ENG_LD_OK || L->state == ENG_LD_FAIL) ? 1 : 0;
+        }
+        return 0;
+    }
+
+    /* ENG_LD_WAIT_PORT */
+    if (health_ready(200) == 0) {
+        log_eng("装载完成 pid=%d 用时 %ld ms（/health 200）", (int)L->pid, (long)ETICK() - L->t0);
+        L->state = ENG_LD_OK; L->rc = 0; g_eng_status = 0;
+        return 1;
+    }
+    if (L->pid <= 0) {                       /* 等的是别人起的引擎：只盯超时和它是否还活着 */
+        long now0 = (long)ETICK();
+        if (L->owner > 0 && kill(L->owner, 0) != 0 && tcp_ready(50) != 0) {
+            log_eng("在装的引擎 pid=%d 中途没了，自己起", L->owner);
+            L->owner = 0;
+            load_spawn(L);
+            return (L->state == ENG_LD_OK || L->state == ENG_LD_FAIL) ? 1 : 0;
+        }
+        if (now0 >= L->deadline) {
+            log_eng("等别人装引擎超时 %ld ms", L->timeout_ms);
+            L->state = ENG_LD_FAIL; L->rc = -1;
+            return 1;
+        }
+        if (now0 >= L->next_note) {
+            L->next_note = now0 + 5000;
+            log_eng("等引擎装完 %ld s（pid=%d 外部装载中）", (now0 - L->t0) / 1000, L->owner);
+        }
+        return 0;
+    }
+    int st = 0;
+    pid_t w = waitpid(L->pid, &st, WNOHANG);
+    if (w == L->pid) {
+        if (WIFEXITED(st)) {
+            g_eng_status = WEXITSTATUS(st);
+            log_eng("子进程提前退出 status=%d（exec 失败或启动即崩）", g_eng_status);
+        } else {
+            g_eng_status = -WTERMSIG(st);
+            log_eng("子进程被信号 %d 终止（%s）", WTERMSIG(st),
+                    WTERMSIG(st) == 4 ? "SIGILL：指令集不被支持，多半是选错了后端变体" :
+                    WTERMSIG(st) == 11 ? "SIGSEGV：" :
+                    WTERMSIG(st) == 6 ? "SIGABRT：" : "非正常终止");
+        }
+        L->state = ENG_LD_FAIL; L->rc = -1;
+        { FILE *e = fopen("/tmp/.exec_err", "r");
+          if (e) { char b[256]; if (fgets(b, sizeof(b), e)) log_eng("%s", b); fclose(e); } }
+        return 1;
+    }
+    long now = (long)ETICK();
+    if (now >= L->deadline) {
+        g_eng_status = (g_eng_status == 0) ? -2 : g_eng_status;
+        log_eng("装载超时 %ld ms（pid=%d 还活着但端口不通）", L->timeout_ms, (int)L->pid);
+        L->state = ENG_LD_FAIL; L->rc = -1;
+        return 1;
+    }
+    if (now >= L->next_note) {               /* 每 5 秒留一行：真机上这是唯一"它还活着"的证据 */
+        L->next_note = now + 5000;
+        log_eng("等引擎端口 %ld s（pid=%d 仍存活）", (now - L->t0) / 1000, (int)L->pid);
+    }
+    return 0;
+}
+
+void engine_load_cancel(eng_load_t *L)
+{
+    if (L->state == ENG_LD_WAIT_PORT && L->pid > 0) {
+        log_eng("装载被取消：SIGTERM 引擎 pid=%d（已装 %ld ms）", (int)L->pid, (long)ETICK() - L->t0);
+        kill(L->pid, SIGTERM);
+        int st = 0;
+        for (int i = 0; i < 20; i++) {           /* 给 2 s 优雅退出，模型卸载要写盘 */
+            if (waitpid(L->pid, &st, WNOHANG) == L->pid) { L->pid = 0; break; }
+            usleep(100000);
+        }
+        if (L->pid > 0) {
+            log_eng("引擎 pid=%d 没理 SIGTERM，SIGKILL", (int)L->pid);
+            kill(L->pid, SIGKILL);
+            waitpid(L->pid, &st, 0);
+            L->pid = 0;
+        }
+        engine_owner_clear();
+    } else if (L->state == ENG_LD_WAIT_OWNER || L->state == ENG_LD_WAIT_PORT) {
+        /* 在等别人起的引擎（pid=0 或 owner）：只放弃等待，绝不杀它 —— 它可能是后台探测那条路径的，
+         * 杀了会让"后台预装"这条主线整体失效 */
+        log_eng("取消等待外部装载中的引擎 pid=%d（不动它）", L->owner);
+    }
+    L->state = ENG_LD_FAIL; L->rc = -2;
+    g_eng_status = -2;
+}
+
+int engine_start(eng_proc_t *ep, const char *model, int threads, long timeout_ms)
+{
+    eng_load_t L;
+    if (engine_load_begin(&L, model, threads, timeout_ms) != 0) return -1;
+    while (!engine_load_poll(&L)) {
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 200 * 1000000L };
+        nanosleep(&ts, NULL);
+    }
+    if (L.pid > 0 && ep) { ep->pid = L.pid; ep->master = -1; }
+    return L.rc;
 }
 
 /* 换模型/换后端时必须真停进程：engine_start 的"端口在跑就复用"会让

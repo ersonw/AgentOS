@@ -8,6 +8,22 @@ typedef struct { int master; pid_t pid; } eng_proc_t;
 
 /* 拉起/复用本地引擎服务；成功返回 0 */
 int  engine_start(eng_proc_t *ep, const char *model, int threads, long timeout_ms);
+/* 第六十七轮：装载过程可轮询（Ctrl+C 能取消正在装载的引擎）。
+ * 老调用点继续用 engine_start（它是 begin + 阻塞 poll 的包装，行为不变）。 */
+enum { ENG_LD_NONE = 0, ENG_LD_WAIT_OWNER, ENG_LD_WAIT_PORT, ENG_LD_OK, ENG_LD_FAIL };
+typedef struct {
+    int   state;
+    pid_t pid;                     /* 自己 fork 的 llama-server；<=0 表示没 fork（复用/等待） */
+    int   owner;                   /* 正在装配的"别人"的引擎 pid（只等不杀） */
+    long  t0, deadline, next_note;
+    long  timeout_ms;
+    int   threads;
+    int   rc;                      /* 完成后的结果：0 成功，-1 起不来，-2 被取消 */
+    char  model[320];
+} eng_load_t;
+int  engine_load_begin(eng_load_t *L, const char *model, int threads, long timeout_ms);
+int  engine_load_poll (eng_load_t *L);   /* 1=已结束（看 L->rc） 0=还在装 */
+void engine_load_cancel(eng_load_t *L);  /* SIGTERM→2s→SIGKILL 自己 fork 的引擎 */
 /* 一轮问答；返回正文字节数（0 表示失败，out 里带错误说明） */
 int  engine_ask  (eng_proc_t *ep, const char *model, const char *prompt,
                   int n_predict, int threads, char *out, size_t cap, long timeout_ms);
