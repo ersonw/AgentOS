@@ -42,6 +42,30 @@
 
 /* 内核命令行也能带参数：AGO_FRAME=1 AGO_KEYS="nihao SP ENTER"
  * 这样服务器/虚拟机/无键盘机器都能被脚本化验证，不必依赖物理键盘。 */
+/* 第六十八轮：键盘布局的来源顺序 —— 内核参数 AGO_KBD_LAYOUT= > /var/agent/kbd-layout（
+ * 用 /kbd 命令写下的持久选择，DATA 分区里）> us。每一级都留日志，别让"按 y 出 z"变成谜。 */
+static void kb_layout_boot(void)
+{
+    const char *env = getenv("AGO_KBD_LAYOUT");
+    if (env && *env) {
+        int ok = input_layout_set(env);
+        logline("键盘布局 AGO_KBD_LAYOUT=%s -> %s", env, ok ? input_layout_get() : "不认识，退回 us");
+        if (ok) return;
+    }
+    FILE *f = fopen("/var/agent/kbd-layout", "r");
+    if (f) {
+        char b[32] = {0};
+        int r = fscanf(f, "%31s", b);
+        fclose(f);
+        if (r == 1 && b[0]) {
+            int ok = input_layout_set(b);
+            logline("键盘布局 /var/agent/kbd-layout=%s -> %s", b, ok ? input_layout_get() : "不认识，退回 us");
+            if (ok) return;
+        }
+    }
+    logline("键盘布局 us（默认；/kbd de|fr 切换，或启动参数 AGO_KBD_LAYOUT=de）");
+}
+
 static void env_from_cmdline(void)
 {
     /* /proc 还没挂时 fopen 直接失败：早版本在 main 开头只调一次，装机模式就没被识别成
@@ -1697,6 +1721,27 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                     }
                 }
             }
+        } else if (!strncmp(q, "/kbd", 4)) {
+            const char *a = q + 4;
+            while (*a == ' ') a++;
+            char line[240];
+            if (!*a || !strcmp(a, "show")) {
+                snprintf(line, sizeof(line), "AI> 键盘布局 %s（可用 us / de / fr；/kbd de 直接切换并写进 DATA 分区）",
+                         input_layout_get());
+                ui_hist_add(s, line, C_TEXT);
+            } else if (input_layout_set(a)) {
+                char l2[240];
+                snprintf(l2, sizeof(l2), "AI> 键盘布局已切到 %s", input_layout_get());
+                ui_hist_add(s, l2, C_ACCENT);
+                logline("kbd 布局切换 -> %s", input_layout_get());
+                /* 持久化：写进 DATA 分区（/var/agent），下次开机 kb_layout_boot 读它 */
+                FILE *kf = fopen("/var/agent/kbd-layout", "w");
+                if (kf) { fprintf(kf, "%s\n", input_layout_get()); fclose(kf); }
+                else logline("kbd 布局没能写进 /var/agent/kbd-layout（DATA 分区只读或没挂）");
+            } else {
+                snprintf(line, sizeof(line), "AI> 不认识的布局 \"%s\"（可用 us / de / fr）", a);
+                ui_hist_add(s, line, C_WARN);
+            }
         } else if (!strncmp(q, "/devices", 8)) {
             cmd_devices(s);
         } else if (!strncmp(q, "/pull", 5)) {
@@ -1716,7 +1761,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 logline("bench dt=%ldms", dt);
             }
         } else {
-            ui_hist_add(s, "AI> 可用命令：/model [/n]  /pull <url>  /git <repo>  /gh <repo> [资产]  /apps  /provider  /version  /update [/apply]  /timer  /every  /sched  /mcp  /cdp  /sh  /memory  /recall  /devices  /bench  /clear", C_WARN);
+            ui_hist_add(s, "AI> 可用命令：/model [/n]  /pull <url>  /git <repo>  /gh <repo> [资产]  /apps  /provider  /version  /update [/apply]  /timer  /every  /sched  /mcp  /cdp  /sh  /memory  /recall  /devices  /kbd  /bench  /clear", C_WARN);
         }
         s->busy = 0;
         ui_set_status(s, "就绪");
@@ -2037,15 +2082,14 @@ static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *t
         if (have_font) ui_render(fb, tx, s);
         return;
     }
-    unsigned char ch = input_key_char(code);
-    if (!ch) return;
-    if (g_key_shift) {
-        if (ch >= 'a' && ch <= 'z') ch = (unsigned char)(ch - 32);
-        else { unsigned char sy = input_key_shift(code); if (sy) ch = sy; }
-    }
+    /* 第六十八轮：一次拿整串（DE 的 ü/ö/ä、FR 的 é/ç 是两字节 UTF-8，
+     * 只取一个字节会把 0xC3 塞进输入行，界面就是乱码）。 */
+    char kbch[8] = {0};
+    int kbn = input_key_utf8(code, g_key_shift, kbch, sizeof(kbch));
+    if (!kbn) return;
+    unsigned char ch = (kbn == 1) ? (unsigned char)kbch[0] : 0;
     if (getenv("AGO_KBD_DEBUG"))
-        logline("key 生效 code=%d shift=%d ch=%d('%c')", code, g_key_shift, (int)ch,
-                (ch >= 32 && ch < 127) ? (char)ch : '?');
+        logline("key 生效 code=%d shift=%d bytes=%d '%s'", code, g_key_shift, kbn, kbch);
     /* 大写不进输入法：Shift+A 就是要一个 A，不是拼音 */
     if (ch >= 'a' && ch <= 'z' && have_ime && !*ascii_mode) {
         ime_feed(im, (char)ch);
@@ -2090,8 +2134,8 @@ static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *t
             ime_reset(im); ime_sync(s, im);
         }
         if (!picked) {
-            char one[2] = { (char)ch, 0 };
-            push_utf8(s, one);
+            push_utf8(s, kbch);
+            if (getenv("AGO_KBD_DEBUG")) logline("push '%s' -> input=\"%s\" icur=%d", kbch, s->input, s->icur);
         }
     }
     if (have_font) ui_render(fb, tx, s);
@@ -2172,6 +2216,7 @@ int main(int argc, char **argv)
             logline("devpts mount failed");
         try_mount("/dev/disk/by-label/DATA", "/var/agent");
         try_mount("/dev/disk/by-label/MODELS", "/models");
+        kb_layout_boot();          /* 第六十八轮：DATA 分区挂上后再读持久布局 */
         logline("lo 上电 %s", bring_up_lo() == 0 ? "ok" : "失败");
         /* AGO_SHELL=1：fork 一个子 shell 挂到 /dev/ttyS1（QEMU -serial pty 接宿主 pty）。
          * 早先的版本直接把 PID1 exec 成 sh，导致 PID1 自己的串口日志全丢——所以改成子进程，
@@ -2605,6 +2650,7 @@ int main(int argc, char **argv)
     {
         char rd[128];
         if (find_root_dev(rd, sizeof(rd)) == 0) datapart_setup(rd);
+        kb_layout_boot();     /* 第六十八轮：数据分区挂好后再读一次布局（装机时选的落盘在 p3 里） */
     }
     /* SSH 服务端放在数据分区挂好之后：sshd.log 要落在 /var/agent（p3 可写、重启还在）。
      * 早先放在 net 段（~3.3s）时 p3 还没挂（~7.1s），日志要么写只读 squashfs 失败、

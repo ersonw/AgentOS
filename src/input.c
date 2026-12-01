@@ -298,19 +298,79 @@ static const int kc_letter[26] = {
     49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44
 };
 
-int input_char_key(char c)
+/* ---------------- 键盘布局（第六十八轮） ----------------
+ * 之前只有一套 US 键位表：DE 用户按 y 出 'y'（应为 z）、ä/ö/ü 根本打不出来；FR 的
+ * a/q、z/w、m 全错位 —— 机器能跑、人打不出字，这是"在所有物理机上都能跑"里最硬的一块。
+ * 做法：以"US 布局下这个物理位置输出的字符"作为规范名（物理位置不变，只有输出变），
+ * 布局表只描述"该位置输出什么、Shift 时输出什么"。表项可以是多字节 UTF-8（ü/é/ç），
+ * 所以对外接口从"返回一个字节"改成"返回一个串"（input_key_utf8）。 */
+typedef struct { char us; const char *base; const char *shift; } lay_entry_t;
+
+/* 德国 QWERTZ（第六十八轮修订：整表逐键取自 /usr/share/X11/xkb/symbols/de 的 basic 段）。
+ * 上一版漏了数字排：DE 下 Shift+7 才是 '/'，漏了它连 /kbd 都打不出来（实测踩到）。 */
+static const lay_entry_t lay_de[] = {
+    { '2', "2", "\"" }, { '3', "3", "\u00a7" }, { '6', "6", "&" }, { '7', "7", "/" },
+    { '8', "8", "(" }, { '9', "9", ")" }, { '0', "0", "=" },
+    { '-', "\u00df", "?" }, { '=', "\u00b4", "`" },
+    { 'y', "z", "Z" }, { 'z', "y", "Y" },
+    { '[', "\u00fc", "\u00dc" }, { ']', "+", "*" },
+    { ';', "\u00f6", "\u00d6" }, { '\'', "\u00e4", "\u00c4" },
+    { '`', "^", "\u00b0" }, { '\\', "#", "'" },
+    { ',', ",", ";" }, { '.', ".", ":" }, { '/', "-", "_" },
+    { 0, 0, 0 }
+};
+
+/* 法国 AZERTY（同样逐键取自 xkb symbols/fr）：a/q、z/w 对调，m 在 US 的 ';' 位置，
+ * 数字排不按 Shift 出 &é"'(-è_çà，按 Shift 才出数字 1..0 */
+static const lay_entry_t lay_fr[] = {
+    { '1', "&", "1" }, { '2', "\u00e9", "2" }, { '3', "\"", "3" }, { '4', "'", "4" },
+    { '5', "(", "5" }, { '6', "-", "6" }, { '7', "\u00e8", "7" }, { '8', "_", "8" },
+    { '9', "\u00e7", "9" }, { '0', "\u00e0", "0" }, { '-', ")", "\u00b0" },
+    { 'q', "a", "A" }, { 'w', "z", "Z" }, { 'a', "q", "Q" }, { 'z', "w", "W" },
+    { '[', "^", "\u00a8" }, { ']', "$", "\u00a3" },
+    { ';', "m", "M" }, { '\'', "\u00f9", "%" }, { '`', "\u00b2", "~" },
+    { '\\', "*", "\u00b5" },
+    { 'm', ",", "?" }, { ',', ";", "." }, { '.', ":", "/" }, { '/', "!", "\u00a7" },
+    { 0, 0, 0 }
+};
+
+typedef struct { const char *name; const lay_entry_t *tab; } layout_t;
+static const layout_t g_layouts[] = {
+    { "us", NULL },          /* NULL = 恒等：US 就是规范名本身 */
+    { "de", lay_de },
+    { "fr", lay_fr },
+};
+#define LAYOUT_N ((int)(sizeof(g_layouts) / sizeof(g_layouts[0])))
+static int g_layout = 0;
+
+/* 认 "de"、"DE"、"de-de"、"de_DE.UTF-8"、"fr"…；只取前两位比对，后缀不管是 '-'/'_'/'.'
+ * 还是不认就退回 us。返回 1 = 认识，0 = 不认识（调用方负责记一行日志，别静默吞掉） */
+int input_layout_set(const char *name)
 {
-    if (c >= 'a' && c <= 'z') return kc_letter[c - 'a'];
-    if (c >= 'A' && c <= 'Z') return kc_letter[c - 'A'];
-    if (c == ' ') return KEY_SPACE;
-    if (c >= '1' && c <= '9') return KEY_1 + (c - '1');
-    if (c == '0') return KEY_0;
-    
+    if (!name || !*name) { g_layout = 0; return 0; }
+    char a = name[0], b = name[1];
+    if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+    if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+    for (int i = 0; i < LAYOUT_N; i++) {
+        if (g_layouts[i].name[0] == a && g_layouts[i].name[1] == b) { g_layout = i; return 1; }
+    }
+    g_layout = 0;
     return 0;
 }
+const char *input_layout_get(void) { return g_layouts[g_layout].name; }
+int input_layout_count(void) { return LAYOUT_N; }
+const char *input_layout_name(int i) { return (i >= 0 && i < LAYOUT_N) ? g_layouts[i].name : 0; }
 
-/* 键码 -> ASCII；必须反查表，用区间判断会漏掉 q/w/e/r/t/y/u/i/o/p */
-unsigned char input_key_char(int code)
+static const lay_entry_t *lay_find(unsigned char us)
+{
+    const lay_entry_t *t = g_layouts[g_layout].tab;
+    if (!t) return NULL;
+    for (int i = 0; t[i].us; i++) if ((unsigned char)t[i].us == us) return &t[i];
+    return NULL;
+}
+
+/* 规范（US）字符：物理位置 -> 该键在 US 布局下打出来的字符 */
+static unsigned char us_char(int code)
 {
     for (int i = 0; i < 26; i++) if (kc_letter[i] == code) return (unsigned char)('a' + i);
     if (code >= KEY_1 && code <= KEY_9) return (unsigned char)('1' + (code - KEY_1));
@@ -332,8 +392,8 @@ unsigned char input_key_char(int code)
     return 0;
 }
 
-/* 第六十轮：Shift 版 ASCII（US 布局）。键码本来就是物理位置，Shift 只改"打出来什么"。 */
-unsigned char input_key_shift(int code)
+/* US 布局下 Shift 出来的符号（字母大写另算） */
+static unsigned char us_shift(int code)
 {
     switch (code) {
     case KEY_1: return '!'; case KEY_2: return '@'; case KEY_3: return '#';
@@ -346,6 +406,69 @@ unsigned char input_key_shift(int code)
     case KEY_DOT: return '>'; case KEY_SLASH: return '?'; case KEY_GRAVE: return '~';
     default: return 0;
     }
+}
+
+/* 物理键 + 布局 + Shift -> UTF-8 串（返回字节数，0 = 这个键不出字符） */
+int input_key_utf8(int code, int shift, char *out, int cap)
+{
+    if (!out || cap < 2) return 0;
+    unsigned char us = us_char(code);
+    if (!us) return 0;
+    const lay_entry_t *e = lay_find(us);
+    const char *t = NULL;
+    if (e) t = shift ? e->shift : e->base;
+    if (!t) {
+        if (shift) {
+            unsigned char sy = us_shift(code);
+            if (sy) { out[0] = (char)sy; out[1] = 0; return 1; }
+            if (us >= 'a' && us <= 'z') { out[0] = (char)(us - 32); out[1] = 0; return 1; }  /* 字母大写 */
+            return 0;
+        }
+        out[0] = (char)us; out[1] = 0; return 1;
+    }
+    int n = (int)strlen(t);
+    if (n <= 0 || n >= cap) return 0;
+    memcpy(out, t, (size_t)n + 1);
+    return n;
+}
+
+/* 布局下的单字节字符（多字节的返回 0，调用方要用 input_key_utf8 拿整串） */
+unsigned char input_key_char(int code) { char b[8]; return (input_key_utf8(code, 0, b, sizeof(b)) == 1) ? (unsigned char)b[0] : 0; }
+unsigned char input_key_shift(int code) { char b[8]; return (input_key_utf8(code, 1, b, sizeof(b)) == 1) ? (unsigned char)b[0] : 0; }
+
+/* 字符 -> 物理键码（AGO_KEYS 回放用）。布局下 'z' 在 DE 是物理 KEY_Y 的位置，
+ * 所以必须反查布局表；大写按小写处理（Shift 由回放侧另设） */
+static int code_for_us_char(unsigned char us)
+{
+    if (us >= 'a' && us <= 'z') return kc_letter[us - 'a'];
+    if (us >= '1' && us <= '9') return KEY_1 + (us - '1');
+    if (us == '0') return KEY_0;
+    if (us == ' ') return KEY_SPACE;
+    switch (us) {
+    case '-': return KEY_MINUS; case '=': return KEY_EQUAL; case '.': return KEY_DOT;
+    case ',': return KEY_COMMA; case '/': return KEY_SLASH; case ';': return KEY_SEMICOLON;
+    case '\'': return KEY_APOSTROPHE; case '[': return KEY_LEFTBRACE; case ']': return KEY_RIGHTBRACE;
+    case '\\': return KEY_BACKSLASH; case '`': return KEY_GRAVE;
+    default: return 0;
+    }
+}
+
+int input_char_key(char c)
+{
+    unsigned char lc = (unsigned char)c;
+    if (lc >= 'A' && lc <= 'Z') lc = (unsigned char)(lc + 32);
+    int code = code_for_us_char(lc);
+    if (!code) return 0;
+    const lay_entry_t *t = g_layouts[g_layout].tab;
+    if (t) {                                     /* 找到"哪个位置会打出这个字符" */
+        for (int i = 0; t[i].us; i++) {
+            if (t[i].base && strlen(t[i].base) == 1 && (unsigned char)t[i].base[0] == lc) {
+                int c2 = code_for_us_char((unsigned char)t[i].us);
+                if (c2) return c2;
+            }
+        }
+    }
+    return code;
 }
 
 int input_key_shifted(kbd_t *kb) { return kb ? kb->last_shift : 0; }

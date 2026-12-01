@@ -85,6 +85,26 @@ menuentry "Install AgentOS to disk (wipes first hard disk)" {
     linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_INSTALL=auto AGO_INSTALL_SRC=/dev/sr0
     initrd /boot/agentos/initramfs.cpio.gz
 }
+menuentry "AgentOS (live, German keyboard)" {
+    set gfxpayload=__GFXPAYLOAD__
+    linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_KBD_LAYOUT=de
+    initrd /boot/agentos/initramfs.cpio.gz
+}
+menuentry "AgentOS (live, French keyboard)" {
+    set gfxpayload=__GFXPAYLOAD__
+    linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_KBD_LAYOUT=fr
+    initrd /boot/agentos/initramfs.cpio.gz
+}
+menuentry "Install AgentOS to disk (German keyboard, wipes first hard disk)" {
+    set gfxpayload=__GFXPAYLOAD__
+    linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_INSTALL=auto AGO_INSTALL_SRC=/dev/sr0 AGO_KBD_LAYOUT=de
+    initrd /boot/agentos/initramfs.cpio.gz
+}
+menuentry "Install AgentOS to disk (French keyboard, wipes first hard disk)" {
+    set gfxpayload=__GFXPAYLOAD__
+    linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_INSTALL=auto AGO_INSTALL_SRC=/dev/sr0 AGO_KBD_LAYOUT=fr
+    initrd /boot/agentos/initramfs.cpio.gz
+}
 menuentry "AgentOS (demo: auto-type nihao and ask)" {
     set gfxpayload=__GFXPAYLOAD__
     linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_SKIP_PROBE=1 AGO_VKBD=nihao,spc,enter AGO_ENGINE_WAIT=1800000

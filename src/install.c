@@ -287,6 +287,16 @@ static int install_gpt(const char *dev, const char *p1, const char *p2,
         unsigned char mk[SECTOR];
         memset(mk, 0, sizeof(mk));
         memcpy(mk, "AGENTOS-DATA-P3", 15);
+        /* 第六十八轮：装机时用户选的键盘布局（AGO_KBD_LAYOUT=de/fr）写进标记扇区偏移 32，
+         * 首次启动 datapart 在 mke2fs 前读它、格式化后落成 /var/agent/kbd-layout。
+         * 不写的话装完就是 us，德国/法国用户打不了字。 */
+        {   const char *kl = getenv("AGO_KBD_LAYOUT");
+            if (kl && *kl) {
+                mk[32] = 0;
+                strncpy((char *)mk + 32, kl, 15);
+                fprintf(stderr, "install: [GPT] 键盘布局标记 = %s\n", kl);
+            }
+        }
         memcpy(mk + 16, "AGENTOS-INSTALLED", 17);   /* 见 looks_installed()：装完立刻可判重装 */
         if (write_full(fd, mk, SECTOR, (long long)p3start * SECTOR) != 0) {
             fprintf(stderr, "install: 写 p3 标记失败\n"); close(fd); return -3;
@@ -495,6 +505,13 @@ int install_to_disk(const char *dev, const char *assets)
         unsigned char mk[SECTOR];
         memset(mk, 0, sizeof(mk));
         memcpy(mk, "AGENTOS-DATA-P3", 15);
+        {   const char *kl = getenv("AGO_KBD_LAYOUT");   /* 第六十八轮：MBR 路径同样带布局 */
+            if (kl && *kl) {
+                mk[32] = 0;
+                strncpy((char *)mk + 32, kl, 15);
+                fprintf(stderr, "install: [MBR] 键盘布局标记 = %s\n", kl);
+            }
+        }
         /* 同一扇区第 16 字节起写"装过了"的标签：BIOS 路径也必须写。
          * 实测漏写这一行的后果：刚装好、还没启动过一次的盘（p3 还没被格式化成 ext4）
          * 再插介质时 looks_installed() 只看得到 DATA-P3 魔数，判成"没装过" → 整盘又擦一遍。 */

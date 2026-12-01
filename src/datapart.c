@@ -171,6 +171,23 @@ void datapart_setup(const char *rootdev)
 
     mkdir("/var", 0755);
     mkdir(MNT, 0755);
+
+    /* 第六十八轮：装盘时选的键盘布局（install.c 写在 p3 首扇区偏移 32）。
+     * 必须在 mke2fs 之前读走 —— 格式化会把标记扇区擦掉。 */
+    char kbd_want[16] = {0};
+    {
+        int f = open(p3, O_RDONLY);
+        if (f >= 0) {
+            unsigned char b[64] = {0};
+            if (pread(f, b, sizeof(b), 0) == (ssize_t)sizeof(b) && memcmp(b, "AGENTOS-DATA-P3", 15) == 0) {
+                int n = 0;
+                while (n < 15 && b[32 + n] >= ' ' && b[32 + n] < 127) { kbd_want[n] = (char)b[32 + n]; n++; }
+                kbd_want[n] = 0;
+            }
+            close(f);
+        }
+        if (kbd_want[0]) logline("datapart: 标记扇区里带键盘布局 %s", kbd_want);
+    }
     if (access(p3, F_OK) != 0) {
         logline("datapart: %s 不存在（单分区盘/旧盘），退回 p1 上的审计", p3);
         return;
@@ -216,6 +233,17 @@ void datapart_setup(const char *rootdev)
         return;
     }
     logline("datapart: 数据分区 %s 已挂到 %s（ext4 可写）", p3, MNT);
+
+    {   /* 装机时选的布局落成持久文件；已存在就不覆盖（用户后来用 /kbd 改过的更重要） */
+        char kp[128];
+        snprintf(kp, sizeof(kp), "%s/kbd-layout", MNT);
+        if (kbd_want[0] && access(kp, F_OK) != 0) {
+            FILE *kf = fopen(kp, "w");
+            if (kf) { fprintf(kf, "%s\n", kbd_want); fclose(kf);
+                      logline("datapart: 装机选的键盘布局 %s 已落成 %s", kbd_want, kp); }
+            else logline("datapart: %s 写不进去 errno=%d", kp, errno);
+        }
+    }
 
     /* ---- 扩容（第二阶段）：分区已经在上一步被内核重读成新大小，
      * 这里只负责让文件系统也长到分区末尾。

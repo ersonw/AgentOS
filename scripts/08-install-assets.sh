@@ -61,6 +61,16 @@ menuentry "AgentOS (debug: serial shell + verbose engine)" {
     linux /boot/agentos/vmlinuz console=ttyS0,115200 AGO_SHELL=1 AGO_ENGINE_LOG=console AGO_ENGINE_WAIT=1800000
     initrd /boot/agentos/initramfs.cpio.gz
 }
+menuentry "AgentOS (keyboard: German)" {
+    set gfxpayload=1024x768x24
+    linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_KBD_LAYOUT=de
+    initrd /boot/agentos/initramfs.cpio.gz
+}
+menuentry "AgentOS (keyboard: French)" {
+    set gfxpayload=1024x768x24
+    linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_KBD_LAYOUT=fr
+    initrd /boot/agentos/initramfs.cpio.gz
+}
 EOF
 
 echo "[2/4] GRUB 两段（BIOS core.img + EFI BOOTX64.EFI），都用同一个内嵌 config"

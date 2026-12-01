@@ -58,7 +58,13 @@ int           input_poll_key(kbd_t *kb);                          /* 返回 KEY_
 int           input_key_shifted(kbd_t *kb);                       /* 刚弹出的那个键是否按住 Shift */
 int           input_key_ctrl(kbd_t *kb);                          /* 刚弹出的那个键是否按住 Ctrl */
 int           input_key_alt(kbd_t *kb);                           /* 刚弹出的那个键是否按住 Alt */
-unsigned char input_key_shift(int code);   /* Shift 版 ASCII（!@#$% 等） */
+unsigned char input_key_shift(int code);   /* Shift 版字符（多字节布局下返回 0） */
+/* 第六十八轮：键盘布局（us / de / fr）。物理位置固定，只有输出变，表项可含 UTF-8。 */
+int  input_layout_set(const char *name);    /* "de"/"DE"/"de_DE.UTF-8" 都认；返回 1=认识 */
+const char *input_layout_get(void);
+int  input_layout_count(void);
+const char *input_layout_name(int i);
+int  input_key_utf8(int code, int shift, char *out, int cap);   /* 返回字节数，0=无字符 */
 unsigned char input_key_char(int code);                           /* 键码 -> ASCII 或 0 */
 int           input_char_key(char c);                             /* ASCII -> 键码 或 0 */
 
