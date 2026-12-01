@@ -119,6 +119,11 @@ if [ -n "${SYSROOT:-}" ]; then
         for m in $(get_needed "$hit"); do
           case "$done_list" in *" $m "*) ;; *) next="$next $m";; esac
         done
+      else
+        # 第五十七轮：这一格原来静默跳过，于是"镜像做出去了、机上一启动就
+        # error while loading shared libraries: libstdc++.so.6"，还以为是引擎坏了。
+        # 找不到就直接喊出来（缺 SYSROOT 里的库时现场就是这条路）。
+        echo "!! 缺运行时依赖 $n（在 $SYSROOT 与 gcc-cross 目录里都没找到）——镜像里的二进制会起不来" >&2
       fi
     done
     pending="$next"

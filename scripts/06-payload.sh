@@ -78,6 +78,8 @@ pack_variant() {
 }
 pack_variant avx2   "${VARIANT_AVX2:-/home/user/agentos/llama.cpp/build-avx2/bin}"
 pack_variant avx512 "${VARIANT_AVX512:-/home/user/agentos/llama.cpp/build-avx512/bin}"
+# arm64 侧：SVE 变体（第五十七轮）。NEON 是所有 arm64 的基线，所以没有单独的 neon 目录。
+pack_variant sve    "${VARIANT_SVE:-/home/user/agentos/llama.cpp/build-arm64-sve/bin}"
 
 # 2b) TLS 下载工具：https 上的 GGUF（HF 等）只能靠有 TLS 栈的客户端拉。
 #     镜像自带的 busybox 1.30.1 wget 实测在 guest 里必 SIGSEGV（账本 E65），

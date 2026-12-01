@@ -193,8 +193,15 @@ const char *hw_pick_backend(char *out, size_t cap, char *why, size_t whycap)
         chain[n++] = (struct pickent){"/opt/agentos/lib/backends/vulkan", "libggml-vulkan", "GPU 后端"};
         break;
     }
+    /* 目录名必须和"真的编出来的变体"一致：x86 侧是 avx512/avx2，
+     * arm64 侧 NEON 是所有 arm64 的基线（等于 base），有 SVE 才有独立变体 sve。
+     * 之前 arm64 也走 avx512/avx2 的名字，加变体后就得靠目录名猜 —— 现在按架构分开。 */
+#if defined(__aarch64__)
+    if (cpu >= HW_CPU_AVX512) chain[n++] = (struct pickent){"/opt/agentos/lib/backends/sve",  "libggml-cpu", "CPU 后端"};
+#else
     if (cpu >= HW_CPU_AVX512) chain[n++] = (struct pickent){"/opt/agentos/lib/backends/avx512", "libggml-cpu", "CPU 后端"};
     if (cpu >= HW_CPU_AVX2)   chain[n++] = (struct pickent){"/opt/agentos/lib/backends/avx2",   "libggml-cpu", "CPU 后端"};
+#endif
     chain[n++] = (struct pickent){"/opt/agentos/lib/backends/base", "libggml-cpu", "CPU 后端"};
     chain[n].dir = NULL;
 

@@ -27,8 +27,23 @@ file "$SRC/build-arm64/agent-init-static" | grep -q aarch64 || { echo "agent-ini
 file "$LLBUILD/bin/llama-server" | grep -q aarch64 || { echo "llama-server 不是 aarch64"; exit 1; }
 
 echo "[1/3] 交叉 payload"
-rm -rf "$PAYLOAD"; mkdir -p "$PAYLOAD"/{bin,share,lib}
+rm -rf "$PAYLOAD"; mkdir -p "$PAYLOAD"/{bin,share,lib/backends}
 cp -a "$LLBUILD/bin/." "$PAYLOAD/bin/"
+
+# CPU 变体后端（第五十七轮）：x86 有 avx2/avx512，arm64 侧 NEON 是基线、SVE 才是真变体。
+# PID1 的 dir_has_backend() 要求目录里"至少 2 个库、且是本机架构的 ELF"，
+# 所以每个目录都同时放 libggml-cpu* 与 libggml-base*。
+LLSVE=${LLSVE:-/home/user/agentos/llama.cpp/build-arm64-sve/bin}
+for pair in "base:$LLBUILD/bin" "sve:$LLSVE"; do
+  name=${pair%%:*}; dir=${pair#*:}
+  [ -f "$dir/libggml-cpu.so.1.1.1" ] || { echo "!! 缺 $dir/libggml-cpu.so.1.1.1，跳过 $name"; continue; }
+  mkdir -p "$PAYLOAD/lib/backends/$name"
+  cp -a "$dir"/libggml-cpu.so* "$dir"/libggml-base.so* "$PAYLOAD/lib/backends/$name"/ 2>/dev/null || true
+  for f in "$PAYLOAD/lib/backends/$name"/*.so*; do
+    patchelf --set-rpath '$ORIGIN' "$f" 2>/dev/null || true
+  done
+  echo "  变体 $name: $(ls -1 "$PAYLOAD/lib/backends/$name" | wc -l) 个库，cpu=$(stat -c%s "$PAYLOAD/lib/backends/$name/libggml-cpu.so.1.1.1") B"
+done
 # 引擎的 .so 必须在同目录（llama-server 的 rpath 是 $ORIGIN）
 cp -a "$SRC/font/latin8x16.fnt" "$SRC/font/cjk16.fnt" "$SRC/font/pinyin.tsv" "$SRC/font/charfreq.tsv" "$PAYLOAD/share/" 2>/dev/null || true
 
