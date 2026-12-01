@@ -49,6 +49,20 @@ else
   echo "!! 没有 aarch64 sshd 或密钥（$SSH_SRV），arm64 镜像将无法 SSH 登入" >&2
 fi
 
+# e2fsprogs（aarch64）：数据分区 p3 首次格式化要 mke2fs。宿主 /usr/sbin/mke2fs 是 x86-64，
+# 直接拷进来 guest 会 rc=127（实测：装机后首启 p3 只回退到内存审计）→ 用 15 脚本取的 arm64 包。
+# .so 放 payload/lib（09 会装到 /opt/agentos/lib），二进制的 rpath 已是 $ORIGIN/../lib。
+E2FS=${E2FS:-/home/user/agentos/arm64/e2fs}
+if [ -x "$E2FS/sbin/mke2fs" ]; then
+  mkdir -p "$PAYLOAD/sbin" "$PAYLOAD/lib"
+  cp -a "$E2FS/sbin/." "$PAYLOAD/sbin/"
+  cp -a "$E2FS/lib/." "$PAYLOAD/lib/"
+  file "$PAYLOAD/sbin/mke2fs" | grep -q aarch64 || { echo "!! mke2fs 不是 aarch64"; exit 1; }
+  echo "  e2fs: mke2fs $(stat -c%s "$PAYLOAD/sbin/mke2fs") B + resize2fs $(stat -c%s "$PAYLOAD/sbin/resize2fs") B + $(ls -1 "$PAYLOAD/lib" | wc -l) 个 .so"
+else
+  echo "!! 没有 arm64 e2fsprogs（$E2FS/sbin/mke2fs），p3 数据分区将无法格式化（先跑 scripts/15-arm64-e2fs.sh）" >&2
+fi
+
 # 客户端（dbclient/scp 改名成 ssh/scp，远端执行要用）
 CLIBUILD=${CLIBUILD:-/home/user/agentos/dropbear/build-arm64-srv}
 if [ -f "$CLIBUILD/dbclient" ] && [ -f "$CLIBUILD/scp" ]; then

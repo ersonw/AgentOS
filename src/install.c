@@ -90,6 +90,252 @@ static long long copy_at(int fd, const char *path, long long off, const char *wh
     return done == sz ? done : -1;
 }
 
+/* ================= GPT / ESP 形态（aarch64） =================
+ * x86 靠 BIOS 的 boot.img(MBR)+core.img 引导，arm64 没有这两段：固件只认 GPT 里
+ * type=ESP 的分区里的 /EFI/BOOT/BOOTAA64.EFI。所以安装器必须自己会写 GPT ——
+ * 不能在宿主上用 parted 预生成盘（那是"给一台机器造盘"，不是"装到任意盘"）。
+ * 分区项：p1 ESP(FAT32)、p2 Linux filesystem(squashfs 根)、p3 剩余空间(ext4 数据)。
+ */
+#define GPT_NENT 128u
+#define GPT_ESZ  128u
+#define GPT_ARR  (GPT_NENT * GPT_ESZ)         /* 16384 B = 32 扇区 */
+
+static unsigned crc32_ieee(const void *buf, size_t n)
+{
+    static unsigned tbl[256];
+    static int ready;
+    if (!ready) {
+        for (unsigned i = 0; i < 256; i++) {
+            unsigned c = i;
+            for (int k = 0; k < 8; k++) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            tbl[i] = c;
+        }
+        ready = 1;
+    }
+    const unsigned char *p = buf;
+    unsigned c = 0xFFFFFFFFu;
+    while (n--) c = tbl[(c ^ *p++) & 0xffu] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+/* type GUID 在 GPT 里前三个字段是小端 */
+static const unsigned char G_ESP[16]   = {0x28,0x73,0x2a,0xc1, 0x1f,0xf8, 0xd2,0x11,
+                                          0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b};
+static const unsigned char G_LINUX[16] = {0xaf,0x3d,0xc6,0x0f, 0x83,0x84, 0x72,0x47,
+                                          0x8e,0x79,0x3d,0x69,0xd8,0x47,0x7d,0xe4};
+
+struct gpt_hdr {
+    char sig[8];
+    unsigned rev, hdrsz, crc, res;
+    unsigned long long mylba, altlba, first, last;
+    unsigned char dguid[16];
+    unsigned long long entlba;
+    unsigned nent, entsz, entcrc;
+} __attribute__((packed));
+
+static void gpt_uid(unsigned char *u, const char *tag)
+{
+    memset(u, 0, 16);
+    memcpy(u, tag, strlen(tag) > 15 ? 15 : strlen(tag));
+}
+
+static void gpt_entry(unsigned char *e, const unsigned char *type, const unsigned char *uniq,
+                      unsigned long long l0, unsigned long long l1, const char *name)
+{
+    memcpy(e, type, 16);
+    memcpy(e + 16, uniq, 16);
+    memcpy(e + 32, &l0, 8);
+    memcpy(e + 40, &l1, 8);
+    memset(e + 48, 0, 72);
+    size_t nl = strlen(name);
+    for (size_t i = 0; i < nl && i < 36; i++) e[56 + i * 2] = (unsigned char)name[i];
+}
+
+static int gpt_write_hdr(int fd, struct gpt_hdr *h, int primary)
+{
+    h->crc = 0;
+    h->crc = crc32_ieee(h, sizeof(*h));
+    return write_full(fd, h, SECTOR, (long long)h->mylba * SECTOR);
+}
+
+static int install_gpt(const char *dev, const char *p1, const char *p2,
+                       long long p1sz, long long p2sz)
+{
+    int fd = open(dev, O_RDWR | O_SYNC);
+    if (fd < 0) { fprintf(stderr, "install: 打不开 %s: %s\n", dev, strerror(errno)); return -1; }
+    unsigned long long cap = 0;
+    if (ioctl(fd, BLKGETSIZE64, &cap) != 0 || cap == 0) {
+        fprintf(stderr, "install: 读不到 %s 容量（不是块设备？）\n", dev); close(fd); return -2;
+    }
+    unsigned long long csec = cap / SECTOR;
+
+    unsigned p1sec = (unsigned)((p1sz + SECTOR - 1) / SECTOR);
+    unsigned p2start = (PART_START + p1sec + ALIGN_SECT - 1) / ALIGN_SECT * ALIGN_SECT;
+    unsigned p2sec = (unsigned)((p2sz + SECTOR - 1) / SECTOR);
+    p2sec = (p2sec + ALIGN_SECT - 1) / ALIGN_SECT * ALIGN_SECT;
+    unsigned p3start = p2start + p2sec, p3sec = 0;
+    unsigned long long tail = csec - 2048;            /* 末尾留 1MB */
+    if ((long long)tail - (long long)p3start >= 2048) p3sec = (unsigned)(tail - (unsigned long long)p3start + 1);
+    long long need = (long long)(p3sec ? (p3start + p3sec) : (p2start + p2sec)) * SECTOR;
+
+    fprintf(stderr, "install: [GPT] 目标 %s 容量 %.1f GB，需要 %.1f GB\n"
+                    "  p1 ESP(FAT32) LBA %u 起，%u 扇区（%.0f MB）\n"
+                    "  p2 squashfs   LBA %u 起，%u 扇区（%.0f MB）\n",
+            dev, (double)cap / 1e9, (double)need / 1e9,
+            PART_START, p1sec, (double)p1sz / 1048576.0,
+            p2start, p2sec, (double)p2sz / 1048576.0);
+    if (p3sec) fprintf(stderr, "  p3 data       LBA %u 起，%u 扇区（%.1f GB，ext4 首次启动格式化）\n",
+                       p3start, p3sec, (double)p3sec * SECTOR / 1e9);
+    if ((long long)cap < need + (long long)GPT_ARR * 2) {
+        fprintf(stderr, "install: 磁盘太小（缺 %.0f MB）\n", (double)(need - (long long)cap) / 1048576.0);
+        close(fd); return -2;
+    }
+
+    long long t0 = now_ms();
+
+    /* ---- 1. 保护性 MBR：只放一个 0xEE 项，覆盖整盘 ---- */
+    unsigned char mbr[SECTOR];
+    memset(mbr, 0, sizeof(mbr));
+    unsigned char *pe = mbr + 446;
+    pe[4] = 0xEE;
+    lba2chs(1, pe + 1);
+    lba2chs((unsigned)(csec > 1023 ? 1023 : csec), pe + 5);
+    unsigned mstart = 1, mlen = (unsigned)(csec > 0xFFFFFFFFull ? 0xFFFFFFFFu : csec - 1);
+    memcpy(pe + 8, &mstart, 4);
+    memcpy(pe + 12, &mlen, 4);
+    mbr[510] = 0x55; mbr[511] = 0xAA;
+    if (write_full(fd, mbr, SECTOR, 0) != 0) {
+        fprintf(stderr, "install: 写保护性 MBR 失败: %s\n", strerror(errno)); close(fd); return -3;
+    }
+
+    /* ---- 2. GPT 分区项（主在 LBA2，备份在倒数第 33 扇区） ---- */
+    unsigned char *arr = calloc(1, GPT_ARR);
+    if (!arr) { close(fd); return -1; }
+    unsigned char uid[16];
+    gpt_uid(uid, "AGENTOS-ESP");  gpt_entry(arr + 0 * GPT_ESZ, G_ESP, uid, PART_START, PART_START + p1sec - 1, "AGENTOS-ESP");
+    gpt_uid(uid, "AGENTOS-ROOT"); gpt_entry(arr + 1 * GPT_ESZ, G_LINUX, uid, p2start, p2start + p2sec - 1, "AGENTOS-ROOT");
+    if (p3sec) {
+        gpt_uid(uid, "AGENTOS-DATA");
+        gpt_entry(arr + 2 * GPT_ESZ, G_LINUX, uid, p3start, p3start + p3sec - 1, "AGENTOS-DATA");
+    }
+    unsigned arrcrc = crc32_ieee(arr, GPT_ARR);
+    if (write_full(fd, arr, GPT_ARR, 2LL * SECTOR) != 0) {
+        fprintf(stderr, "install: 写 GPT 分区项失败\n"); free(arr); close(fd); return -3;
+    }
+
+    struct gpt_hdr h;
+    memset(&h, 0, sizeof(h));
+    memcpy(h.sig, "EFI PART", 8);
+    h.rev = 0x00010000u; h.hdrsz = sizeof(h);
+    h.first = 34; h.last = csec - 34;
+    gpt_uid(h.dguid, "AGENTOS-DISK-001");
+    h.entlba = 2; h.nent = GPT_NENT; h.entsz = GPT_ESZ; h.entcrc = arrcrc;
+    h.mylba = 1; h.altlba = csec - 1;
+    if (gpt_write_hdr(fd, &h, 1) != 0) {
+        fprintf(stderr, "install: 写 GPT 主头失败\n"); free(arr); close(fd); return -3;
+    }
+    /* 备份：先写备份分区项，再写备份头（崩在中间也还能从主头恢复） */
+    if (write_full(fd, arr, GPT_ARR, (long long)(csec - 1 - GPT_ARR / SECTOR) * SECTOR) != 0) {
+        fprintf(stderr, "install: 写 GPT 备份分区项失败\n"); free(arr); close(fd); return -3;
+    }
+    h.mylba = csec - 1; h.altlba = 1;
+    if (gpt_write_hdr(fd, &h, 0) != 0) {
+        fprintf(stderr, "install: 写 GPT 备份头失败\n"); free(arr); close(fd); return -3;
+    }
+    fprintf(stderr, "install: GPT 主/备份头 + %u 项就位（磁盘 %llu 扇区）\n",
+            p3sec ? 3u : 2u, csec);
+
+    /* ---- 3. p3 标记扇区（首次启动只看这个魔数才敢 mke2fs） ---- */
+    if (p3sec) {
+        unsigned char mk[SECTOR];
+        memset(mk, 0, sizeof(mk));
+        memcpy(mk, "AGENTOS-DATA-P3", 15);
+        if (write_full(fd, mk, SECTOR, (long long)p3start * SECTOR) != 0) {
+            fprintf(stderr, "install: 写 p3 标记失败\n"); close(fd); return -3;
+        }
+    }
+
+    /* ---- 4. p1（ESP：BOOTAA64.EFI + 内核 + initrd）与 p2（squashfs 根） ---- */
+    if (copy_at(fd, p1, (long long)PART_START * SECTOR, "p1-ESP", t0) < 0) { close(fd); return -3; }
+    if (copy_at(fd, p2, (long long)p2start * SECTOR, "p2-root", t0) < 0) { close(fd); return -3; }
+
+    fsync(fd);
+    ioctl(fd, BLKFLSBUF, 0);
+    ioctl(fd, BLKRRPART, 0);
+
+    /* ---- 5. 回读校验：GPT 签名 + 头 CRC + 三项几何 + p1/p2 魔数 ---- */
+    int bad = 0;
+    unsigned char chk[SECTOR];
+    if (pread(fd, chk, SECTOR, SECTOR) != (ssize_t)SECTOR || memcmp(chk, "EFI PART", 8) != 0) {
+        fprintf(stderr, "install: 校验失败：LBA1 没有 EFI PART\n"); bad = 1;
+    } else {
+        struct gpt_hdr rh;
+        memcpy(&rh, chk, sizeof(rh));
+        unsigned want = rh.crc, got;
+        rh.crc = 0;
+        got = crc32_ieee(&rh, sizeof(rh));
+        if (want != got) { fprintf(stderr, "install: 校验失败：GPT 头 CRC %08x != %08x\n", want, got); bad = 1; }
+        else fprintf(stderr, "install: GPT 头 CRC ok（%08x，rev %04x，项数 %u）\n", got, (rh.rev >> 16), rh.nent);
+
+        unsigned char *ra = malloc(GPT_ARR);
+        if (!ra || pread(fd, ra, GPT_ARR, 2LL * SECTOR) != (ssize_t)GPT_ARR) {
+            fprintf(stderr, "install: 校验失败：读不回分区项\n"); bad = 1;
+        } else {
+            if (crc32_ieee(ra, GPT_ARR) != rh.entcrc) {
+                fprintf(stderr, "install: 校验失败：分区项 CRC 不符\n"); bad = 1;
+            }
+            unsigned long long l0, l1;
+            memcpy(&l0, ra + 32, 8); memcpy(&l1, ra + 40, 8);
+            if (memcmp(ra, G_ESP, 16) != 0 || l0 != PART_START || l1 + 1 != (unsigned long long)(PART_START + p1sec)) {
+                fprintf(stderr, "install: 校验失败：p1 ESP 项不符（LBA %llu..%llu）\n", l0, l1); bad = 1;
+            } else fprintf(stderr, "install: 分区项 ok  p1 ESP LBA %llu..%llu\n", l0, l1);
+            memcpy(&l0, ra + GPT_ESZ + 32, 8); memcpy(&l1, ra + GPT_ESZ + 40, 8);
+            if (l0 != p2start || l1 + 1 != (unsigned long long)(p2start + p2sec)) {
+                fprintf(stderr, "install: 校验失败：p2 项不符（LBA %llu..%llu）\n", l0, l1); bad = 1;
+            } else fprintf(stderr, "install: 分区项 ok  p2 root LBA %llu..%llu\n", l0, l1);
+            if (p3sec) {
+                memcpy(&l0, ra + 2 * GPT_ESZ + 32, 8); memcpy(&l1, ra + 2 * GPT_ESZ + 40, 8);
+                if (l0 != p3start) { fprintf(stderr, "install: 校验失败：p3 项不符\n"); bad = 1; }
+                else fprintf(stderr, "install: 分区项 ok  p3 data LBA %llu..%llu\n", l0, l1);
+            }
+            /* 分区名回读（固件/系统靠它认盘） */
+            unsigned char nm[72]; memset(nm, 0, sizeof(nm));
+            for (int i = 0; i < 36; i++) nm[i] = ra[56 + i * 2];
+            fprintf(stderr, "install: p1 名字 \"%s\"\n", nm);
+            free(ra);
+        }
+        /* 备份头也能读回来（GPT 冗余的意义就在这） */
+        if (pread(fd, chk, SECTOR, (long long)(csec - 1) * SECTOR) != (ssize_t)SECTOR || memcmp(chk, "EFI PART", 8) != 0) {
+            fprintf(stderr, "install: 校验失败：备份 GPT 头读不回\n"); bad = 1;
+        } else fprintf(stderr, "install: 备份 GPT 头 ok（LBA %llu）\n", csec - 1);
+    }
+    if (!bad) {
+        if (pread(fd, chk, SECTOR, (long long)PART_START * SECTOR) != (ssize_t)SECTOR) bad = 1;
+        else if (memcmp(chk + 0x52, "FAT32", 5) != 0) {
+            fprintf(stderr, "install: 校验失败：p1 首扇区没有 FAT32 标记\n"); bad = 1;
+        } else fprintf(stderr, "install: p1 首扇区 FAT32 标记 ok（OEM=%.8s）\n", chk + 3);
+        if (!bad) {
+            if (pread(fd, chk, SECTOR, (long long)p2start * SECTOR) != (ssize_t)SECTOR) bad = 1;
+            else if (memcmp(chk, "hsqs", 4) != 0) {
+                fprintf(stderr, "install: 校验失败：p2 首扇区不是 squashfs（%02x %02x %02x %02x）\n",
+                        chk[0], chk[1], chk[2], chk[3]); bad = 1;
+            } else fprintf(stderr, "install: p2 首扇区 squashfs 魔数 ok\n");
+        }
+        if (p3sec && !bad) {
+            if (pread(fd, chk, SECTOR, (long long)p3start * SECTOR) != (ssize_t)SECTOR) bad = 1;
+            else if (memcmp(chk, "AGENTOS-DATA-P3", 15) != 0) {
+                fprintf(stderr, "install: 校验失败：p3 标记不对\n"); bad = 1;
+            } else fprintf(stderr, "install: p3 标记扇区回读 ok（%u 扇区）\n", p3sec);
+        }
+    }
+    free(arr);
+    close(fd);
+    if (bad) return -4;
+    fprintf(stderr, "install: [GPT] 完成，用时 %.1f s，共写 %.0f MB\n",
+            (double)(now_ms() - t0) / 1000.0, (double)(need + GPT_ARR) / 1048576.0);
+    return 0;
+}
+
 int install_to_disk(const char *dev, const char *assets)
 {
     char p1[512], p2[512], bp[512], ci[512];
@@ -100,9 +346,15 @@ int install_to_disk(const char *dev, const char *assets)
 
     long long p1sz = file_size(p1), p2sz = file_size(p2);
     long long cisz = file_size(ci), bpsz = file_size(bp);
-    if (p1sz <= 0 || p2sz <= 0 || cisz <= 0 || bpsz != (long long)SECTOR) {
-        fprintf(stderr, "install: 资产不全 (p1=%lld p2=%lld core=%lld boot=%lld)\n", p1sz, p2sz, cisz, bpsz);
+    if (p1sz <= 0 || p2sz <= 0) {
+        fprintf(stderr, "install: 资产不全 (p1=%lld p2=%lld)\n", p1sz, p2sz);
         return -1;
+    }
+    /* 有 BIOS 两段（boot.img 512B + core.img）→ MBR/legacy 路径（x86）；
+     * 没有 → GPT/ESP 路径（aarch64，固件只认 ESP 里的 BOOTAA64.EFI） */
+    if (cisz <= 0 || bpsz != (long long)SECTOR) {
+        fprintf(stderr, "install: 没有 boot.img/core.img，按 GPT+ESP 写入（arm64 形态）\n");
+        return install_gpt(dev, p1, p2, p1sz, p2sz);
     }
     unsigned p1sec = (unsigned)((p1sz + SECTOR - 1) / SECTOR);
     unsigned p2start = (PART_START + p1sec + ALIGN_SECT - 1) / ALIGN_SECT * ALIGN_SECT;

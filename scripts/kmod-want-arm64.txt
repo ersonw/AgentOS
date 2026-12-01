@@ -27,6 +27,7 @@ fs/fat/fat
 fs/fat/vfat
 fs/nls/nls_utf8
 fs/nls/nls_cp437
+fs/nls/nls_iso8859-1
 fs/squashfs/squashfs
 crypto/crc32c_generic
 crypto/crc32_generic

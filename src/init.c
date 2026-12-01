@@ -1578,6 +1578,29 @@ static void ime_sync(ui_state_t *s, ime_t *im)
 
 static void on_term(int sig) { (void)sig; logline("SIGTERM: 落盘并退出"); _exit(0); }
 
+/* 安装介质可能是 iso9660（光驱 / dd 出来的 ISO），也可能是 vfat（GPT 安装盘镜像、
+ * dd 出来的 U 盘 FAT 分区）。只认 iso9660 会把 arm64 的 GPT 安装盘当成"没有资产" ——
+ * 实测那一步日志只有一串 "挂 /dev/vda2 失败 errno=19"，看不出是文件系统猜错。
+ * 成功返回挂上的 fs 名（此时 /install 已挂好且资产可达）。 */
+static const char *medium_mount(const char *dev)
+{
+    /* vfat 必须显式给 iocharset：Debian 内核默认 iso8859-1，initramfs 里没装这个 nls 模块
+     * 时 mount 直接 EINVAL（实测 arm64 安装盘 /dev/vda1 就是 errno=22，跟"分区表错"长得一样） */
+    static const char *fss[]   = {"iso9660", "vfat"};
+    static const char *opts[]  = {NULL, "iocharset=utf8"};
+    for (size_t i = 0; i < sizeof(fss) / sizeof(fss[0]); i++) {
+        errno = 0;
+        if (mount(dev, "/install", fss[i], MS_RDONLY, opts[i]) != 0) {
+            logline("装机: 挂 %s 为 %s 失败 errno=%d (%s)", dev, fss[i], errno, strerror(errno));
+            continue;
+        }
+        if (access("/install/boot/install/p1.img", R_OK) == 0) return fss[i];
+        umount("/install");
+        logline("装机: %s(%s) 上没有安装资产", dev, fss[i]);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -1844,6 +1867,7 @@ int main(int argc, char **argv)
     if (getenv("AGO_INSTALL")) {
         char *tgt = NULL;
         char medium[96] = "";
+        const char *medium_fs = "?";
         char assets[512] = "/install/boot/install";
         int mounted = 0;
 
@@ -1865,11 +1889,9 @@ int main(int argc, char **argv)
         }
         const char *src = getenv("AGO_INSTALL_SRC");   /* 可选：强制指定介质 */
         if (src && !strncmp(src, "/dev/", 5)) {
-            if (mount(src, "/install", "iso9660", MS_RDONLY, NULL) == 0) {
-                char f[128]; snprintf(f, sizeof(f), "/install/boot/install/p1.img");
-                if (access(f, R_OK) == 0) { mounted = 1; snprintf(medium, sizeof(medium), "%s", src); }
-                else { umount("/install"); logline("装机: %s 上没有安装资产", src); }
-            } else logline("装机: 挂载指定介质 %s 失败 (%s)", src, strerror(errno));
+            const char *fs = medium_mount(src);
+            if (fs) { mounted = 1; snprintf(medium, sizeof(medium), "%s", src); medium_fs = fs; }
+            else logline("装机: 指定介质 %s 上没有可读的安装资产", src);
         }
         if (!mounted) {
             DIR *bd = opendir("/sys/block");
@@ -1877,19 +1899,15 @@ int main(int argc, char **argv)
             while (bd && (be = readdir(bd)) && !mounted) {
                 const char *n = be->d_name;
                 if (n[0] == '.' || !strncmp(n, "lo", 2) || !strncmp(n, "ram", 3)) continue;
-                char dev[96], f[160];
-                /* 整盘（sb）与第一分区（sb1）都试：dd 出来的 U 盘两种布局都常见 */
-                for (int k = 0; k < 2 && !mounted; k++) {
-                    snprintf(dev, sizeof(dev), "/dev/%s%s", n, k ? "1" : "");
+                char dev[96];
+                /* 整盘（sb）+ 分区 1..4 都试：x86 ISO 是 iso9660（整盘就挂得上），
+                 * arm64 GPT 安装盘的资产在 p2（/dev/vda2）上，只试 sb1 永远找不到 */
+                for (int k = 0; k <= 4 && !mounted; k++) {
+                    if (k == 0) snprintf(dev, sizeof(dev), "/dev/%s", n);
+                    else        snprintf(dev, sizeof(dev), "/dev/%s%d", n, k);
                     if (k && access(dev, F_OK) != 0) continue;
-                    errno = 0;
-                    if (mount(dev, "/install", "iso9660", MS_RDONLY, NULL) != 0) {
-                        logline("装机: 挂 %s 失败 errno=%d (%s)", dev, errno, strerror(errno));
-                        continue;
-                    }
-                    snprintf(f, sizeof(f), "/install/boot/install/p1.img");
-                    if (access(f, R_OK) == 0) { mounted = 1; snprintf(medium, sizeof(medium), "%s", dev); }
-                    else umount("/install");
+                    const char *fs = medium_mount(dev);
+                    if (fs) { mounted = 1; snprintf(medium, sizeof(medium), "%s", dev); medium_fs = fs; }
                 }
             }
             if (bd) closedir(bd);
@@ -1905,7 +1923,7 @@ int main(int argc, char **argv)
                 close(f);
             } else logline("装机: 打不开 /dev/sr0 (%s)", strerror(errno));
         }
-        if (mounted) logline("装机: 介质 = %s（iso9660）", medium);
+        if (mounted) logline("装机: 介质 = %s（%s）", medium, medium_fs);
         else         logline("装机: 没找到带安装资产的介质（试过全部块设备）");
 
         char *arg = getenv("AGO_INSTALL");
@@ -1920,7 +1938,12 @@ int main(int argc, char **argv)
                 if (strncmp(n, "vd", 2) && strncmp(n, "sd", 2) && strncmp(n, "nvme", 4) && strncmp(n, "hd", 2)) continue;
                 char dev[96], szp[160];
                 snprintf(dev, sizeof(dev), "/dev/%s", n);
-                if (medium[0] && !strcmp(dev, medium)) continue;
+                /* 介质可能是整盘 /dev/vda 也可能是分区 /dev/vda2：两种都要把同一块盘排除，
+                 * 否则"auto"会把安装盘自己当成目标盘（本轮 arm64 装机就是这样会自毁介质） */
+                if (medium[0] && !strncmp(medium, dev, strlen(dev))) {
+                    char nx = medium[strlen(dev)];
+                    if (nx == 0 || (nx >= '0' && nx <= '9')) continue;
+                }
                 snprintf(szp, sizeof(szp), "/sys/block/%s/size", n);
                 FILE *sf = fopen(szp, "r"); long long secs = 0;
                 if (sf) { if (fscanf(sf, "%lld", &secs) != 1) secs = 0; fclose(sf); }
