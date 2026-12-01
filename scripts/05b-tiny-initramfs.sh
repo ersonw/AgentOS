@@ -8,7 +8,7 @@ set -euo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 AGO=/home/user/agentos
 PAYLOAD=${PAYLOAD:-$SRC/build/payload}
-MODEL=${MODEL:-$AGO/models/qwen2.5-0.5b-instruct-q4_k_m.gguf}
+MODEL=${MODEL:-$AGO/models/qwen2.5-1.5b-instruct-q4_k_m.gguf}
 TINY=${TINY:-/tmp/ago-tiny}
 OUT=${OUT:-$AGO/agentos-tiny.cpio.gz}
 

@@ -44,6 +44,7 @@ int  engine_stop (eng_proc_t *ep);
 void engine_set_logger(void (*fn)(const char *));
 
 /* 第六十三轮：把 GGML_BACKEND_PATH 强制切到 CPU 基线（父进程代为重启时用） */
+int  engine_slots_effective(void);   /* 引擎实际并发路数（按内存/核数算，AGO_ENGINE_SLOTS 可覆盖） */
 int  engine_force_base_cpu(void);
 
 extern int g_eng_status, g_eng_raw;

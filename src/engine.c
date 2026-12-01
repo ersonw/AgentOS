@@ -27,6 +27,7 @@
 #include <time.h>
 
 int g_eng_status = -999, g_eng_raw = 0;
+static int g_eff_slots = 1;   /* 引擎实际(或即将)开的并发路数，任务闸门用 */
 
 #include <stdarg.h>
 static void (*g_log)(const char *) = 0;
@@ -261,25 +262,38 @@ static int load_spawn(eng_load_t *L)
         L->state = ENG_LD_OK; L->rc = 0; g_eng_status = 0;
         return 0;
     }
+    /* 第七十七轮：slots 在**父进程**里算好并缓存（engine_slots_effective），
+     * 任务闸门 task_max_par() 直接用它 —— 以前闸门自己假设 slots=2，而引擎在小内存
+     * 机器上已收到 1 路，两者不一致就会把两个 agent 塞进一个槽里。 */
+    long nc = sysconf(_SC_NPROCESSORS_ONLN);
+    long mmb = 0; { struct stat st; if (stat(L->model, &st) == 0) mmb = (long)(st.st_size / (1024 * 1024)); }
+    long avail_mb = 0;
+    { FILE *f = fopen("/proc/meminfo", "r");
+      if (f) { char k[32], u[16]; long v;
+               while (fscanf(f, "%31s %ld %15s", k, &v, u) == 3) {
+                   if (!strcmp(k, "MemAvailable:")) { avail_mb = (long)(v / 1024); break; } }
+               fclose(f); } }
+    int slots = (nc >= 4) ? 2 : 1;
+    /* 1.5B（1.07GB）两路各 2K 上下文在 2GB 机器上是 OOM 配方：MemAvailable 不够时
+     * llama-server 会被内核 kill（exit=-9，看起来和"引擎崩了"一样）。规则：
+     * 模型 >=800MB 且 MemAvailable < 3.5×模型大小 → 只开 1 路。AGO_ENGINE_SLOTS 仍最高。 */
+    if (mmb >= 800 && avail_mb > 0 && avail_mb < mmb * 7 / 2 && slots > 1) {
+        slots = 1;
+        log_eng("模型 %ld MB >800MB 且 MemAvailable %ld MB 不足以开两路 → slots 收到 1", mmb, avail_mb);
+    }
+    if (getenv("AGO_ENGINE_SLOTS")) slots = atoi(getenv("AGO_ENGINE_SLOTS"));
+    if (slots < 1) slots = 1; if (slots > 8) slots = 8;
+    int total_ctx = 2048 * slots / (slots > 2 ? 2 : 1);
+    g_eff_slots = slots;
+    log_eng("引擎 slots=%d 总上下文=%d（核数=%ld 模型=%ldMB MemAvailable=%ldMB）", slots, total_ctx, nc, mmb, avail_mb);
+
     pid_t pid = fork();
     if (pid < 0) { L->state = ENG_LD_FAIL; L->rc = -1; return -1; }
     if (pid == 0) {
         char tb[16], cb[16], pb[16], nb[16];
         snprintf(tb, sizeof(tb), "%d", L->threads);
-        /* 第六十一轮：-np 1 意味着"第二个并发提问只能排队等第一个跑完"。
-         * 子 agent / 多任务并行要求引擎能同时吃多条请求，slots 可配（AGO_ENGINE_SLOTS，默认 2），
-         * 上下文按 slots 分摊，别让每路只剩 512 token 就截断。
-         * 实测（本机 2 核、qwen0.5B-q4km、40 token）：np1 单请求 11.8 s、两并发总计 13.2 s；
-         * np2 单请求 11.9 s、两并发总计 18.3 s（每路都拖到 18 s）。2 核上多 slot 反而更慢，
-         * 所以默认按核数给：>=4 核才开 2 路，否则 1 路；要覆盖自己设 AGO_ENGINE_SLOTS。 */
-        long nc = sysconf(_SC_NPROCESSORS_ONLN);
-        int slots = (nc >= 4) ? 2 : 1;
-        if (getenv("AGO_ENGINE_SLOTS")) slots = atoi(getenv("AGO_ENGINE_SLOTS"));
-        if (slots < 1) slots = 1; if (slots > 8) slots = 8;
-        int total_ctx = 2048 * slots / (slots > 2 ? 2 : 1);
         snprintf(cb, sizeof(cb), "%d", total_ctx);
         snprintf(nb, sizeof(nb), "%d", slots);
-        log_eng("引擎 slots=%d 总上下文=%d（核数=%ld）", slots, total_ctx, nc);
         snprintf(pb, sizeof(pb), "%d", port());
         char *argv[] = {
             ENGINE, "-m", L->model,
@@ -759,6 +773,8 @@ retry:
 
 /* 第六十三轮：父进程替子 agent 换基线时也要改自己的环境变量，
  * 否则父进程还是 fake/avx2 路径，重起出来的子 agent 又撞同一堵墙（实测 t1→t2→t3 无限循环）。 */
+int engine_slots_effective(void) { return g_eff_slots > 0 ? g_eff_slots : 1; }
+
 int engine_force_base_cpu(void) { return fallback_to_base_cpu(); }
 
 int engine_read(eng_proc_t *ep, char *out, size_t cap) { (void)ep; (void)out; (void)cap; return -1; }

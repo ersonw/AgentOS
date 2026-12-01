@@ -12,7 +12,7 @@ set -euo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 AGO=/home/user/agentos
 PAYLOAD=${PAYLOAD:-$SRC/build/payload}
-MODEL=${MODEL:-$AGO/models/qwen2.5-0.5b-instruct-q4_k_m.gguf}
+MODEL=${MODEL:-$AGO/models/qwen2.5-1.5b-instruct-q4_k_m.gguf}
 ROOT=${ROOT:-/tmp/ago-root}
 OUT=${OUT:-$SRC/build/install/p2.img}
 

@@ -1977,12 +1977,17 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     long wait_ms = 120000;
     const char *w = getenv("AGO_ENGINE_WAIT");
     if (w) wait_ms = atol(w);
+    /* 第七十七轮：AGO_ASK_WAIT 在交互路径上曾经形同虚设 —— 问答预算直接借用了
+     * AGO_ENGINE_WAIT（端口等待）。1.5B 在 TCG 里装载要几分钟，20 s 一到就报
+     * "503 轮询结束"。两者本来就该分开：wait=端口/装载，ask=等答复（含装载期轮询）。 */
+    long ask_ms = 240000;
+    { const char *aw = getenv("AGO_ASK_WAIT"); if (aw) ask_ms = atol(aw); }
     /* 线程数按真实核数走：真机上 4 线程硬编码在 2 核机器上就是自伤 */
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpu < 1) ncpu = 1;
     if (ncpu > 8) ncpu = 8;   /* 0.5B 模型用不到更多线程，超过只会抢核 */
     int threads = (int)ncpu;
-    logline("engine_start 调用（wait=%ld ms, threads=%d）", wait_ms, threads);
+    logline("engine_start 调用（wait=%ld ms, ask=%ld ms, threads=%d）", wait_ms, ask_ms, threads);
     /* 第六十七轮：交互式路径下装载也搬出主线程 —— 只 fork 不等待，主循环每轮 poll。
      * 串口/CI 回放与 AGO_ASK_SYNC=1 仍旧整段阻塞，脚本行为不变。 */
     int use_async = have_font && !getenv("AGO_ASK_SYNC");
@@ -2083,7 +2088,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     long t0 = (long)ETICK();
     /* 第六十六轮：交互式路径改成子进程问答（use_async 在上面装载那步就算好，第六十七轮） */
     if (use_async) {
-        int rc = engine_ask_start(&g_ep, model, q, 96, 4, &g_ask, wait_ms);
+        int rc = engine_ask_start(&g_ep, model, q, 96, 4, &g_ask, ask_ms);
         logline("ask 异步启动 q=\"%s\" wait=%ldms rc=%d", q, wait_ms, rc);
         free(A);
         if (rc != 0) {

@@ -263,8 +263,9 @@ int task_max_par(void)
         if (v > 0) return v;
         if (v == 0) return TASK_MAX;       /* 0 = 显式关掉闸门（老行为） */
     }
-    const char *sl = getenv("AGO_ENGINE_SLOTS");
-    int slots = sl ? atoi(sl) : 2;
+    /* 第七十七轮：不再假设 slots=2 —— 直接问引擎实际开了几路。
+     * 1.5B 在 2GB 机器上引擎会收到 1 路，闸门必须跟着收，否则两个 agent 挤一个槽。 */
+    int slots = engine_slots_effective();
     if (slots <= 1) return 1;
     return slots - 1;                      /* 默认 1：一个跑、其余排队 */
 }
