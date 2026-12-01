@@ -87,10 +87,34 @@ static int tcp_ready(int ms)
 
 /* 上一次运行没收干净的引擎会占着端口，让新进程"复用"到旧模型/旧后端上。
  * 这里按 /proc 扫出命令行含该端口号的 llama-server，只杀不是我们自己 fork 的那种。 */
+/* 第五十八轮：后台探测子进程与对话框主线各自都会调 engine_start，两边各跑一次
+ * kill_stale_engine，会互杀。实测（build/r58-c-avx512.log）：主线 @1117ms fork 出的
+ * 引擎在 400ms 内被"信号 15 终止"，随后被判"后端起不来"白退一次基线。
+ * 用 /tmp/.engine.pid 登记"当前在役引擎"，杀残留时跳过它。 */
+#define ENGINE_PIDFILE "/tmp/.engine.pid"
+
+static int engine_owner_pid(void)
+{
+    FILE *f = fopen(ENGINE_PIDFILE, "r");
+    if (!f) return -1;
+    int v = -1;
+    if (fscanf(f, "%d", &v) != 1) v = -1;
+    fclose(f);
+    return v;
+}
+
+static void engine_owner_set(int pid)
+{
+    if (pid > 0) { FILE *f = fopen(ENGINE_PIDFILE, "w"); if (f) { fprintf(f, "%d\n", pid); fclose(f); } }
+}
+
+static void engine_owner_clear(void) { unlink(ENGINE_PIDFILE); }
+
 static void kill_stale_engine(void)
 {
     char pat[32];
     snprintf(pat, sizeof(pat), "--port %d", port());
+    int owner = engine_owner_pid();
     DIR *dp = opendir("/proc");
     if (!dp) return;
     struct dirent *e;
@@ -108,6 +132,7 @@ static void kill_stale_engine(void)
         if (!strstr(cmd, "llama-server") || !strstr(cmd, pat)) continue;
         pid_t pid = (pid_t)atoi(e->d_name);
         if (pid == getpid()) continue;
+        if (pid == owner) { fprintf(stderr, "[engine] 跳过在役引擎 pid=%d（/tmp/.engine.pid 登记）\n", (int)pid); continue; }
         fprintf(stderr, "[engine] 杀掉残留引擎 pid=%d\n", (int)pid);
         kill(pid, SIGTERM);
     }
@@ -123,6 +148,21 @@ int engine_start(eng_proc_t *ep, const char *model, int threads, long timeout_ms
     if (tcp_ready(100) == 0) {                  /* 同一次会话里在跑：复用 */
         return 0;
     }
+    /* 已经有"在役引擎"（可能是后台探测那条路径起的）在装模型：端口还没监听，
+     * 但它占着 18765。这时不能再 fork 一个——两个进程抢同一个端口，后来者必死，
+     * 实测会连锁成"后端起不来 → 白退基线"（build/r58-f-avx512-fixed2.log）。
+     * 正确做法是等它装完直接复用。 */
+    int owner = engine_owner_pid();
+    if (owner > 0 && kill(owner, 0) == 0) {
+        log_eng("在役引擎 pid=%d 正在装配，等端口而不是另起一个", owner);
+        long w = timeout_ms > 0 ? timeout_ms : 20000;
+        for (long spent = 0; spent < w; spent += 500) {
+            if (tcp_ready(500) == 0) { g_eng_status = 0; return 0; }
+            if (kill(owner, 0) != 0) break;      /* 它自己死了，走正常启动 */
+        }
+        log_eng("在役引擎 pid=%d 没等出来，按正常流程接管", owner);
+    }
+
     kill_stale_engine();
     if (tcp_ready(100) == 0) return 0;
 
@@ -158,6 +198,7 @@ int engine_start(eng_proc_t *ep, const char *model, int threads, long timeout_ms
 
     /* 等端口就绪时同时盯着子进程：它要是 exec 失败早退了，
      * 没必要把整段超时耗完（慢机器上默认就是 2 分钟） */
+    engine_owner_set((int)pid);      /* 登记在役引擎，别让另一条路径的 kill_stale 杀掉它 */
     int ok = -1;
     long next_note = 5000;
     for (long spent = 0; spent < timeout_ms; spent += 500) {
@@ -212,6 +253,7 @@ int engine_stop(eng_proc_t *ep)
         int st = 0; waitpid(ep->pid, &st, WNOHANG);   /* 收尸，避免僵尸 */
         ep->pid = 0; ep->master = -1;
     }
+    engine_owner_clear();            /* 停完了就别再登记，免得下次启动跳过一个已死 pid */
     kill_stale_engine();
     return tcp_ready(2000);
 }

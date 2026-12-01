@@ -961,6 +961,27 @@ static void cmd_model_select(ui_state_t *s, fb_t *fb, text_t *tx, int have_font,
     if (have_font) ui_render(fb, tx, s);
 }
 
+/* 按 /proc/<pid>/cmdline 里的关键字找进程（找不到返回 -1）。
+ * 与 engine.c 的 kill_stale_engine 同思路，但这里只查不杀。 */
+static int find_proc_by_cmdline(const char *needle)
+{
+    DIR *dp = opendir("/proc");
+    if (!dp) return -1;
+    struct dirent *e; int hit = -1;
+    while ((e = readdir(dp))) {
+        if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+        char path[64]; snprintf(path, sizeof(path), "/proc/%s/cmdline", e->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        char cmd[512] = {0};
+        size_t r = fread(cmd, 1, sizeof(cmd) - 1, f);
+        fclose(f); (void)r;
+        if (strstr(cmd, needle)) { hit = atoi(e->d_name); break; }
+    }
+    closedir(dp);
+    return hit;
+}
+
 /* 时长：纯数字=秒；后缀 s/m/h/d 分别按秒/分/时/天（/timer 30s、/every 1h） */
 static long parse_dur(const char *a)
 {
@@ -1519,8 +1540,15 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
         /* 真凭实据：从引擎进程自己的 /proc/<pid>/maps 里读出它实际加载的 libggml-cpu。
          * 光设 GGML_BACKEND_PATH 是没用的 —— payload 的 libggml.so 是 link-time NEEDED
          * 依赖 libggml-cpu.so.1，动态链接器只认 LD_LIBRARY_PATH/RPATH 的目录顺序。 */
-        char mp[64]; snprintf(mp, sizeof(mp), "/proc/%d/maps", (int)g_ep.pid);
-        FILE *mf = fopen(mp, "r");
+        /* 第五十八轮：g_ep.pid 只在"这次自己 fork 的引擎"时有效。后台探测（第五十五轮）
+         * 起的引擎被页面复用走 engine_start 的短路分支，pid 就是 0 —— 第五十七轮 arm64
+         * 实测这行因此一次都没打出来，"到底载了哪个变体"没有直接证据。
+         * pid<=0 时按 /proc 里的 cmdline 反查真正的 llama-server 进程。 */
+        int epid = (int)g_ep.pid;
+        if (epid <= 0) epid = find_proc_by_cmdline("llama-server");
+        if (epid > 0) logline("engine 进程 pid=%d（自 fork 的 pid=%d）", epid, (int)g_ep.pid);
+        char mp[64]; snprintf(mp, sizeof(mp), "/proc/%d/maps", epid);
+        FILE *mf = epid > 0 ? fopen(mp, "r") : NULL;
         if (mf) { char ln[512], found[300] = "-";
             while (fgets(ln, sizeof(ln), mf)) {
                 char *q = strstr(ln, "libggml-cpu.so.1");
@@ -1869,7 +1897,27 @@ int main(int argc, char **argv)
             gname[hw_gpu_kind()], hw_gpu_kind(), bdir, nlib, bwhy);
     /* 显式指定优先：调试/取证时可以用 AGO_BACKEND 或 GGML_BACKEND_PATH 覆盖探测结果 */
     if (getenv("GGML_BACKEND_PATH") && strcmp(getenv("GGML_BACKEND_PATH"), "/opt/agentos/bin")) {
-        logline("后端由环境变量指定：%s（跳过探测结果 %s）", getenv("GGML_BACKEND_PATH"), bdir);
+        /* 这里原来只打日志不改 LD_LIBRARY_PATH —— 实测（build/r58-d-avx512-sync.log）
+         * GGML_BACKEND_PATH 写着 .../avx512，而进程 /proc/maps 里载的还是
+         * /opt/agentos/bin/libggml-cpu.so.1：符号链接解析跟着 LD_LIBRARY_PATH 走，
+         * 覆盖分支等于没生效。和第五十六轮给回退补 LD_LIBRARY_PATH 是同一类错误。 */
+        const char *ov = getenv("GGML_BACKEND_PATH");
+        int onl = dir_lib_count(ov);
+        if (onl >= 2) {
+            char lp[512];
+            snprintf(lp, sizeof(lp), "%s:/opt/agentos/bin:/usr/lib/x86_64-linux-gnu", ov);
+            setenv("LD_LIBRARY_PATH", lp, 1);
+            logline("后端由环境变量指定：%s（跳过探测结果 %s）libs=%d LD_LIBRARY_PATH 已同步",
+                    ov, bdir, onl);
+        } else {
+            /* 第一段 initramfs 里 /opt 还没挂（真实镜像的变体库在 squashfs 里），
+             * 这时 libs=0 是"还没挂上"，不是"库不全"。原来在这里直接把 env 改写成
+             * base，导致后面 switch_root 之后再也看不到用户指定的变体
+             * （build/r58-e-avx512-fixed.log：指定 avx512 却落了 base）。
+             * 现在只提示延后，env 原样留给第二段。 */
+            logline("后端由环境变量指定：%s（此阶段只有 %d 个库，可能还没挂载；保留指定，留给下一段判）",
+                    ov, onl);
+        }
     } else if (nlib >= 2) {          /* 库不全就别改路径，免得把能跑的环境弄坏 */
         setenv("GGML_BACKEND_PATH", bdir, 1);
         /* 后端库可能在别的目录，动态链接器要能找到它 */

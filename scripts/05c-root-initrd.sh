@@ -118,14 +118,30 @@ echo "[4/4] 打包"
 mkdir -p "$(dirname "$OUT")"
 # 压缩用 zstd：本机内核 CONFIG_RD_ZSTD=y，实测同样内容 zstd -19 比 gzip -9 小、解压快一个量级
 # （initrd 已涨到 43MB 量级，解压时间直接决定物理机开机到出对话框的时间）。
+# 打包分两步，别用管道：管道里任何一段失败都会留下"看起来有文件、其实没压"的产物。
+TMPCPIO=/tmp/ago-initrd-$$.cpio
+: > "$TMPCPIO"; chmod 666 "$TMPCPIO"
 if command -v cpio >/dev/null; then
-  if command -v zstd >/dev/null; then
-    ( cd "$TINY" && sudo find . -print0 | cpio --null -o --format=newc 2>/dev/null | zstd -19 -T0 -q -f -o "$OUT" )
-  else
-    ( cd "$TINY" && sudo find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9 ) > "$OUT"
-  fi
+  ( cd "$TINY" && sudo find . -print0 | sudo cpio --null -o --format=newc 2>/dev/null ) > "$TMPCPIO"
 else
-  sudo python3 "$SRC/scripts/cpio.py" mk "$TINY" "$OUT" >/dev/null
+  sudo python3 "$SRC/scripts/cpio.py" mk "$TINY" "$TMPCPIO" >/dev/null
 fi
+BYTES=$(stat -c%s "$TMPCPIO" 2>/dev/null || echo 0)
+if [ "$BYTES" -lt 1048576 ]; then echo "!! cpio 只有 ${BYTES}B（find/cpio 失败）" >&2; rm -f "$TMPCPIO"; exit 2; fi
+case "$OUT" in
+  *.zst) /usr/bin/zstd -19 -T0 -q -f -o "$OUT" < "$TMPCPIO" || { echo "!! zstd 压缩失败" >&2; rm -f "$TMPCPIO"; exit 2; } ;;
+  *.gz)  gzip -9 -c "$TMPCPIO" > "$OUT" || { echo "!! gzip 压缩失败" >&2; rm -f "$TMPCPIO"; exit 2; } ;;
+  *)     cp "$TMPCPIO" "$OUT" ;;
+esac
+rm -f "$TMPCPIO"
 chmod 644 "$OUT" 2>/dev/null || true
 ls -lh "$OUT" | awk '{print "  initrd", $5, $9}'
+# 第五十八轮：压缩管道失败过一次（zstd 不在 PATH 时 cpio|zstd 那段会退化成未压缩 cpio，
+# 文件名却仍是 .zst → 内核按 zstd 解压直接 "unsupported format"，initrd 全废）。
+# 这里按扩展名核对魔数，不对就当场报错退出，别让坏包一路传进 ISO。
+magic=$(head -c 4 "$OUT" | od -An -tx1 | tr -d ' \n')
+case "$OUT" in
+  *.zst) [ "$magic" = "28b52ffd" ] || { echo "!! initrd 魔数 $magic 不是 zstd（压缩管道失败？）" >&2; exit 2; } ;;
+  *.gz)  [ "$magic" = "1f8b0800" ] || { echo "!! initrd 魔数 $magic 不是 gzip" >&2; exit 2; } ;;
+esac
+echo "  initrd 魔数 ok（$magic）"
