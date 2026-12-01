@@ -128,14 +128,26 @@ int input_poll_key(kbd_t *kb)
         ssize_t r = read(kb->fd, ev, sizeof(ev));
         if (r > 0) {
             for (size_t i = 0; i < (size_t)r / sizeof(ev[0]); i++) {
-                if (ev[i].type == EV_KEY && ev[i].value == 1 && kb->npend < 64)
-                    kb->pend[kb->npend++] = ev[i].code;
+                if (ev[i].type != EV_KEY) continue;
+                /* 第六十轮：Shift 是状态键。原来只收 value==1 的按下键、把 Shift 当普通键丢掉，
+                 * 结果真机上永远打不出大写和 !@# 这些符号 —— 一路按下去全是小写。
+                 * 这里把按下/松开（含自动重复 value==2）都用来维护状态，并给每个键记住按下瞬间的 Shift。 */
+                if (ev[i].code == KEY_LEFTSHIFT || ev[i].code == KEY_RIGHTSHIFT) {
+                    kb->shift = ev[i].value ? 1 : 0;
+                    continue;
+                }
+                if (ev[i].value == 1 && kb->npend < 64) {
+                    kb->pend[kb->npend] = ev[i].code;
+                    kb->pshift[kb->npend] = kb->shift;
+                    kb->npend++;
+                }
             }
         }
     }
     if (kb->npend == 0) return 0;
     int v = kb->pend[0];
-    for (int i = 1; i < kb->npend; i++) kb->pend[i-1] = kb->pend[i];
+    kb->last_shift = kb->pshift[0];
+    for (int i = 1; i < kb->npend; i++) { kb->pend[i-1] = kb->pend[i]; kb->pshift[i-1] = kb->pshift[i]; }
     kb->npend--;
     return v;
 }
@@ -300,3 +312,21 @@ unsigned char input_key_char(int code)
     if (code == KEY_KP0) return '0';
     return 0;
 }
+
+/* 第六十轮：Shift 版 ASCII（US 布局）。键码本来就是物理位置，Shift 只改"打出来什么"。 */
+unsigned char input_key_shift(int code)
+{
+    switch (code) {
+    case KEY_1: return '!'; case KEY_2: return '@'; case KEY_3: return '#';
+    case KEY_4: return '$'; case KEY_5: return '%'; case KEY_6: return '^';
+    case KEY_7: return '&'; case KEY_8: return '*'; case KEY_9: return '(';
+    case KEY_0: return ')'; case KEY_MINUS: return '_'; case KEY_EQUAL: return '+';
+    case KEY_LEFTBRACE: return '{'; case KEY_RIGHTBRACE: return '}';
+    case KEY_BACKSLASH: return '|'; case KEY_SEMICOLON: return ':';
+    case KEY_APOSTROPHE: return '"'; case KEY_COMMA: return '<';
+    case KEY_DOT: return '>'; case KEY_SLASH: return '?'; case KEY_GRAVE: return '~';
+    default: return 0;
+    }
+}
+
+int input_key_shifted(kbd_t *kb) { return kb ? kb->last_shift : 0; }

@@ -1602,6 +1602,9 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     if (have_font) ui_render(fb, tx, s);
 }
 
+/* 第六十轮：key_dispatch 只拿到键码，Shift 状态由轮询侧在弹出该键时记录下来 */
+static int g_key_shift = 0;
+
 static void ime_sync(ui_state_t *s, ime_t *im);
 
 /* 一个按键的完整处理：IME 组合、退格、候选上屏、回车提交。
@@ -1655,6 +1658,14 @@ static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *t
     }
     unsigned char ch = input_key_char(code);
     if (!ch) return;
+    if (g_key_shift) {
+        if (ch >= 'a' && ch <= 'z') ch = (unsigned char)(ch - 32);
+        else { unsigned char sy = input_key_shift(code); if (sy) ch = sy; }
+    }
+    if (getenv("AGO_KBD_DEBUG"))
+        logline("key 生效 code=%d shift=%d ch=%d('%c')", code, g_key_shift, (int)ch,
+                (ch >= 32 && ch < 127) ? (char)ch : '?');
+    /* 大写不进输入法：Shift+A 就是要一个 A，不是拼音 */
     if (ch >= 'a' && ch <= 'z' && have_ime && !*ascii_mode) {
         ime_feed(im, (char)ch);
         ime_sync(s, im);
@@ -2327,7 +2338,7 @@ kbd_mode:
             }
             for (int i = 0; i < nkbd; i++) {
                 int c = input_poll_key(&kbs[i]);
-                if (c) { code = c; src = i; break; }   /* 多键盘：谁先给就算谁的，按键序不乱 */
+                if (c) { code = c; g_key_shift = input_key_shifted(&kbs[i]); src = i; break; }   /* 多键盘：谁先给就算谁的，按键序不乱 */
             }
             if (!code) {
                 if ((tick % 330) == 0 && sched_next_in(time(NULL)) >= 0) {
