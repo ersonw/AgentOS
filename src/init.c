@@ -2809,6 +2809,21 @@ int main(int argc, char **argv)
         logline("keys replay done hist=%d", ui.hist.n);
     }
 
+    /* ---- 第七十二轮：跨重启续跑 ---- */
+    {
+        char rm[320] = "";
+        int rt;
+        long rcpu = sysconf(_SC_NPROCESSORS_ONLN);
+        if (rcpu < 1) rcpu = 1; if (rcpu > 8) rcpu = 8;
+        rt = (int)rcpu;
+        long rwait = 240000;
+        const char *wms = getenv("AGO_ASK_WAIT"); if (wms) rwait = atol(wms);
+        if (!first_model(rm, sizeof(rm)))
+            logline("跨重启恢复：没找到模型，只恢复任务列表（不能续跑）");
+        task_restore(&ui, rm, rt, rwait);
+        if (have_font) ui_render(&fb, &tx, &ui);
+    }
+
     /* AGO_CMD="/pull http://..."：把一串命令直接塞进输入行并回车。
      * 用途是脚本化验证（ttyS1 交互会丢字符，键盘也没法自动化），走的是同一条 dispatch 路径 */
     {   const char *cmd = getenv("AGO_CMD");
@@ -2833,6 +2848,7 @@ int main(int argc, char **argv)
         cursor_init(&fb, fb.w / 2, fb.h / 2);
         logline("mouse ok %d 个指针设备，光标已显示", nmouse);
     } else logline("mouse none（无指针设备：只用键盘）");
+
     /* ---- 真·对话框事件循环：键盘 → 输入法 → 引擎 → 渲染 ---- */
     /* 真机型实探：i8042 键盘在内核里 ~1.2 s 才枚举完，USB 键盘在 ~2.9 s，
      * 而 PID1 在 ~1 s 就探完了 —— 原来只探一次，于是"键盘永远不存在"。

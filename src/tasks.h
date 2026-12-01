@@ -10,6 +10,7 @@
 #include "ui.h"
 
 #define TASK_MAX 8
+#define TASK_ST_INTERRUPTED 4   /* 第七十二轮：上次运行中被系统重启打断（不是失败，可直接 retry） */
 
 typedef struct {
     int  id;                 /* 递增编号，出现在 UI 与日志里 */
@@ -46,6 +47,9 @@ int  task_stop(int id, ui_state_t *s);      /* 0 成功，-1 没有这个任务�
 int  task_retry(int id, ui_state_t *s);     /* 把失败/取消的任务按原 prompt 再起一个，返回新 id 或负值 */
 void task_save(void);                       /* 把注册表写 <base>/registry.txt（跨重启可读） */
 int  task_dump_prev(char *buf, size_t cap); /* 上一次运行的注册表快照（重启后 /tasks 里可见） */
+/* 第七十二轮：把 registry.txt 读回内存（state=0 记为中断，可直接 /task retry；prompt 取全文）。
+ * 返回恢复条数。model/threads/wait_ms 是重启后新解析出来的引擎参数，续跑时沿用。 */
+int  task_restore(ui_state_t *s, const char *model, int threads, long wait_ms);
 /* 子进程侧：标记"我在子进程里"，engine 走重启分支时会改用写请求文件而不是 engine_stop */
 extern int g_engine_in_child;
 const char *task_child_reqpath(void);       /* 子进程里返回 <base>/tN/restart.req 的路径 */

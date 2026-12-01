@@ -7,6 +7,7 @@
 #include "engine.h"
 #include "tool.h"
 #include <ctype.h>
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <errno.h>
@@ -212,6 +213,37 @@ static int task_child_agent(const char *prompt, const char *model, int threads, 
     return n > 0 ? n : -1;
 }
 
+/* 第七十二轮：整条 prompt 落盘。
+ * registry.txt 里只有 127 字符的摘要，跨重启续跑要原样重起子 agent，
+ * 拿摘要当 prompt 会让"续跑"变成"换一个问题"。所以每个任务目录里单独存一份全文。 */
+static int task_write_prompt(int id, const char *prompt)
+{
+    char dir[96], p[128];
+    task_dir(id, dir, sizeof(dir));
+    snprintf(p, sizeof(p), "%s/prompt.txt", dir);
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) { logline("!! 子任务 t%d 写不了 prompt.txt（%s）", id, p); return -1; }
+    size_t n = strlen(prompt);
+    ssize_t w = write(fd, prompt, n);
+    fsync(fd); close(fd); sync();
+    if (w != (ssize_t)n) { logline("!! t%d prompt.txt 只写了 %d/%d B", id, (int)w, (int)n); return -1; }
+    return 0;
+}
+
+static int task_read_prompt(int id, char *buf, size_t cap)
+{
+    char dir[96], p[128];
+    task_dir(id, dir, sizeof(dir));
+    snprintf(p, sizeof(p), "%s/prompt.txt", dir);
+    FILE *f = fopen(p, "r");
+    if (!f) return -1;
+    size_t n = 0;
+    if (cap > 1) n = fread(buf, 1, cap - 1, f);
+    buf[n] = 0;
+    fclose(f);
+    return (int)n;
+}
+
 int task_spawn(const char *prompt, const char *model, int threads, long wait_ms)
 {
     if (!prompt || !*prompt) return -2;
@@ -221,6 +253,7 @@ int task_spawn(const char *prompt, const char *model, int threads, long wait_ms)
     char dir[96];
     task_dir(id, dir, sizeof(dir));
     mkdir(dir, 0755);
+    task_write_prompt(id, prompt);
 
     pid_t pid = fork();
     if (pid < 0) return -1;
@@ -348,7 +381,10 @@ int task_list(char *buf, size_t cap)
     size_t o = 0; o += snprintf(buf + o, cap - o, "子 agent 任务：%d 个（在跑 %d）\n", g_nt, task_running());
     for (int i = 0; i < g_nt && o < cap; i++) {
         task_t *t = &g_tasks[i];
-        const char *st = t->state == 0 ? "运行中" : (t->state == 1 ? "完成" : (t->state == 3 ? "已取消" : "失败"));
+        const char *st = t->state == 0 ? "运行中"
+                       : (t->state == 1 ? "完成"
+                       : (t->state == 3 ? "已取消"
+                       : (t->state == TASK_ST_INTERRUPTED ? "中断(重启)" : "失败")));
         o += snprintf(buf + o, cap - o, "  t%d %s pid=%d %ld ms %d 字节 工具%d次 第%d次 — %.60s\n",
                       t->id, st, (int)t->pid, (t->state ? t->t1 - t->t0 : 0), t->bytes, t->tools, t->tries, t->prompt);
     }
@@ -400,7 +436,12 @@ int task_retry(int id, ui_state_t *s)
         task_t *t = &g_tasks[i];
         if (t->id != id) continue;
         if (t->state == 0) return -4;     /* 还在跑，先 stop */
-        int nid = task_spawn(t->prompt, t->model, t->threads, t->wait_ms);
+        /* 第七十二轮：跨重启恢复的任务，display 的 prompt 只有 127 字符，
+         * 真正的全文在 t<id>/prompt.txt —— 续跑必须用全文，否则等于换了个问题 */
+        char full[512];
+        const char *pp = t->prompt;
+        if (task_read_prompt(id, full, sizeof(full)) > 0 && full[0]) pp = full;
+        int nid = task_spawn(pp, t->model, t->threads, t->wait_ms);
         if (nid > 0) g_tasks[g_nt - 1].tries = t->tries + 1;
         if (s && nid > 0) {
             char line[300];
@@ -428,7 +469,10 @@ void task_save(void)
         fprintf(f, "%d\t%d\t%d\t%ld\t%d\t%s\n", t->id, t->state, t->tries,
                 t->state ? t->t1 - t->t0 : 0, t->bytes, pr);
     }
+    fflush(f);
+    fsync(fileno(f));          /* 第七十二轮：E204 同款——只 fclose 会留「inode 在、size=0」的空注册表 */
     fclose(f);
+    sync();
 }
 
 int task_dump_prev(char *buf, size_t cap)
@@ -450,6 +494,77 @@ int task_dump_prev(char *buf, size_t cap)
     }
     fclose(f);
     return (int)o;
+}
+
+/* ---------- 第七十二轮：跨重启续跑 ----------
+ * 缺陷：父进程（PID1）一死，子 agent 立刻变孤儿——更糟的是重启之后 g_tasks 是空的，
+ * registry.txt 里那条 state=0 的记录只在 /tasks 里显示成"中断(上次运行未回收)"，
+ * 既没有任务号可 retry（内存里没有），prompt 也只有 127 字符的摘要（拿摘要重跑 = 换了个问题）。
+ * 这里把 registry 真正读回内存：state 0 一律记成"中断"（可直接 /task retry），
+ * prompt 从每任务目录的 prompt.txt 取全文，已产出的 out.txt 也带回来给用户看。 */
+int task_restore(ui_state_t *s, const char *model, int threads, long wait_ms)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "%s/registry.txt", task_base());
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+
+    char ln[512];
+    int restored = 0, interrupted = 0;
+    while (fgets(ln, sizeof(ln), f) && g_nt < TASK_MAX) {
+        if (ln[0] == '#') continue;
+        int id, st, tries, bytes; long dt;
+        char pr[200] = "";
+        if (sscanf(ln, "%d\t%d\t%d\t%ld\t%d\t%199[^\n]", &id, &st, &tries, &dt, &bytes, pr) < 5) continue;
+        task_t *t = &g_tasks[g_nt];
+        memset(t, 0, sizeof(*t));
+        t->id = id;
+        t->pid = 0;
+        t->state = (st == 0) ? TASK_ST_INTERRUPTED : st;   /* 上次没回收 = 中断（与失败区分开） */
+        t->tries = tries > 0 ? tries : 1;
+        t->t1 = dt;
+        t->threads = threads;
+        t->wait_ms = wait_ms;
+        snprintf(t->model, sizeof(t->model), "%s", model ? model : "");
+
+        char full[512];
+        if (task_read_prompt(id, full, sizeof(full)) > 0)
+            snprintf(t->prompt, sizeof(t->prompt), "%s", full);   /* 全文不太可能超过 127，超了也算有内容 */
+        else
+            snprintf(t->prompt, sizeof(t->prompt), "%s", pr);
+
+        char dir[96], op[128];
+        task_dir(id, dir, sizeof(dir));
+        snprintf(op, sizeof(op), "%s/out.txt", dir);
+        FILE *of = fopen(op, "r");
+        if (of) {
+            size_t n = fread(t->out, 1, sizeof(t->out) - 1, of);
+            t->out[n] = 0; t->bytes = (int)n;
+            fclose(of);
+        }
+        if (st == 0) {
+            interrupted++;
+            char note[260];
+            snprintf(note, sizeof(note), "\n(上次运行中被系统重启打断，已产出 %d 字节；/task retry %d 可续跑)",
+                     t->bytes, id);
+            size_t have = strlen(t->out);
+            if (have + strlen(note) + 1 < sizeof(t->out)) strcat(t->out, note);
+            else snprintf(t->out, sizeof(t->out), "%s", note + 1);
+        }
+        if (id >= g_next_id) g_next_id = id + 1;
+        g_nt++;
+        restored++;
+    }
+    fclose(f);
+    if (restored)
+        logline("跨重启恢复注册表 %d 条（其中被打断 %d 条，可 /task retry 续跑）", restored, interrupted);
+    if (s && restored) {
+        char line[240];
+        snprintf(line, sizeof(line), "AI> 已恢复 %d 个子任务记录（被打断 %d 个，/tasks 查看，/task retry <号> 续跑）",
+                 restored, interrupted);
+        ui_hist_add(s, line, interrupted ? C_WARN : C_TEXT);
+    }
+    return restored;
 }
 
 const char *task_child_reqpath(void)
