@@ -868,6 +868,21 @@ static int tab_complete(ui_state_t *s)
     return 0;
 }
 
+/* 第七十轮：OS 内剪贴板。之前整个系统没有剪贴板 —— 复制一段答案只能靠眼睛重抄，
+ * Ctrl+C 在空闲态只会"作废本行输入"。Ctrl/Alt 键位已经在 65 轮打通，这里补语义：
+ *   Ctrl+C 空闲态 = 复制（输入行有字就复制输入行，没有就复制历史最后一行）
+ *   Ctrl+X = 剪切当前输入行
+ *   Ctrl+V = 把剪贴板插到光标处（UTF-8 整串插入，不切半） */
+static char g_clip[4096];
+static int  g_clip_len;
+
+static void clip_put(const char *t, size_t n)
+{
+    if (n > sizeof(g_clip)) n = sizeof(g_clip);
+    memcpy(g_clip, t, n);
+    g_clip_len = (int)n;
+}
+
 static void push_utf8(ui_state_t *s, const char *u)
 {
     size_t l = strlen(s->input), add = strlen(u);
@@ -1735,12 +1750,32 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 ui_hist_add(s, l2, C_ACCENT);
                 logline("kbd 布局切换 -> %s", input_layout_get());
                 /* 持久化：写进 DATA 分区（/var/agent），下次开机 kb_layout_boot 读它 */
-                FILE *kf = fopen("/var/agent/kbd-layout", "w");
-                if (kf) { fprintf(kf, "%s\n", input_layout_get()); fclose(kf); }
-                else logline("kbd 布局没能写进 /var/agent/kbd-layout（DATA 分区只读或没挂）");
+                /* 第六十九轮教训：只 fclose 不 fsync，掉电会留下"文件在、内容空"，
+                 * 下次开机读成空布局退回 us。这里也补 fsync。 */
+                int kfd = open("/var/agent/kbd-layout", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (kfd >= 0) {
+                    char kl2[24];
+                    int ln2 = snprintf(kl2, sizeof(kl2), "%s\n", input_layout_get());
+                    int wr2 = (int)write(kfd, kl2, (size_t)ln2);
+                    fsync(kfd); close(kfd); sync();
+                    logline("kbd 布局已写进 /var/agent/kbd-layout（%d B）", wr2);
+                } else logline("kbd 布局没能写进 /var/agent/kbd-layout（DATA 分区只读或没挂）");
             } else {
                 snprintf(line, sizeof(line), "AI> 不认识的布局 \"%s\"（可用 us / de / fr）", a);
                 ui_hist_add(s, line, C_WARN);
+            }
+        } else if (!strncmp(q, "/clip", 5)) {
+            char line[240];
+            if (!g_clip_len) {
+                ui_hist_add(s, "AI> 剪贴板是空的（Ctrl+C 复制输入行/历史末行，Ctrl+X 剪切，Ctrl+V 粘贴）", C_TEXT);
+            } else {
+                char prev[64];
+                int n = g_clip_len < 48 ? g_clip_len : 48;
+                memcpy(prev, g_clip, (size_t)n); prev[n] = 0;
+                for (int i = 0; i < n; i++) if (prev[i] == '\n') prev[i] = ' ';
+                snprintf(line, sizeof(line), "AI> 剪贴板 %d 字节：%.48s%s", g_clip_len, prev,
+                         g_clip_len > 48 ? "…" : "");
+                ui_hist_add(s, line, C_ACCENT);
             }
         } else if (!strncmp(q, "/devices", 8)) {
             cmd_devices(s);
@@ -1761,7 +1796,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 logline("bench dt=%ldms", dt);
             }
         } else {
-            ui_hist_add(s, "AI> 可用命令：/model [/n]  /pull <url>  /git <repo>  /gh <repo> [资产]  /apps  /provider  /version  /update [/apply]  /timer  /every  /sched  /mcp  /cdp  /sh  /memory  /recall  /devices  /kbd  /bench  /clear", C_WARN);
+            ui_hist_add(s, "AI> 可用命令：/model [/n]  /pull <url>  /git <repo>  /gh <repo> [资产]  /apps  /provider  /version  /update [/apply]  /timer  /every  /sched  /mcp  /cdp  /sh  /memory  /recall  /devices  /kbd  /clip  /bench  /clear", C_WARN);
         }
         s->busy = 0;
         ui_set_status(s, "就绪");
@@ -2010,7 +2045,46 @@ static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *t
                 if (have_font) ui_render(fb, tx, s);
                 return;
             }
-            s->input[0] = 0; cur = 0; name = "Ctrl+C(作废本行输入)"; s->pinyin[0] = 0; s->ncand = 0; ime_reset(im); break;
+            /* 空闲态 Ctrl+C = 复制：输入行有字就复制它，否则复制历史最后一行 */
+            s->pinyin[0] = 0; s->ncand = 0; ime_reset(im); ime_sync(s, im);
+            if (l > 0) {
+                clip_put(s->input, l);
+                ui_set_status(s, "已复制输入行 %d 字节（Ctrl+V 粘贴）", g_clip_len);
+                logline("clip: 复制 %d 字节（来源=输入行）", g_clip_len);
+            } else if (s->hist.n > 0) {
+                const char *last = s->hist.text[(s->hist.n - 1) % UI_MAXLINE];
+                clip_put(last, strlen(last));
+                ui_set_status(s, "已复制最后一行 %d 字节（Ctrl+V 粘贴）", g_clip_len);
+                logline("clip: 复制 %d 字节（来源=历史末行）", g_clip_len);
+            } else {
+                ui_set_status(s, "剪贴板为空：输入行和历史都没有东西可复制");
+                logline("clip: 空闲 Ctrl+C 但没有可复制内容");
+            }
+            name = "Ctrl+C(复制)"; break;
+        case KEY_X: {     /* 剪切当前输入行 */
+            clip_put(s->input, l);
+            s->input[0] = 0; cur = 0;
+            ui_set_status(s, "已剪切 %d 字节到剪贴板", g_clip_len);
+            logline("clip: 剪切 %d 字节，输入行已清空", g_clip_len);
+            name = "Ctrl+X(剪切)"; break;
+        }
+        case KEY_V: {     /* 把剪贴板插到光标处 */
+            if (g_clip_len <= 0) {
+                ui_set_status(s, "剪贴板为空（先用 Ctrl+C 或 Ctrl+X）");
+                logline("clip: 粘贴失败，剪贴板为空");
+                return;
+            }
+            size_t room = sizeof(s->input) - 1 - l;
+            size_t add = (size_t)g_clip_len < room ? (size_t)g_clip_len : room;
+            /* 裁剪必须落在 UTF-8 边界上：否则末尾留半个多字节字符，渲染成乱码 */
+            while (add > 0 && add < (size_t)g_clip_len && ((unsigned char)g_clip[add] & 0xC0) == 0x80) add--;
+            memmove(s->input + cur + add, s->input + cur, l - cur + 1);
+            memcpy(s->input + cur, g_clip, add);
+            cur += add;
+            ui_set_status(s, "已粘贴 %zu 字节", add);
+            logline("clip: 粘贴 %zu/%d 字节 -> 输入行 %zu 字节", add, g_clip_len, l + add);
+            name = "Ctrl+V(粘贴)"; break;
+        }
         case KEY_L:     name = "Ctrl+L(重绘)"; break;
         default:
             if (getenv("AGO_KBD_DEBUG")) logline("Ctrl 忽略键 %d（不产生字符）", code);
@@ -2090,12 +2164,18 @@ static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *t
     unsigned char ch = (kbn == 1) ? (unsigned char)kbch[0] : 0;
     if (getenv("AGO_KBD_DEBUG"))
         logline("key 生效 code=%d shift=%d bytes=%d '%s'", code, g_key_shift, kbn, kbch);
+    /* 第七十轮实测缺陷（/tmp/r70d.log）：输入行以 '/' 开头时，眼睛看着打 "/kbd de"，
+     * 空格却把拼音缓冲 "de" 当候选上屏成「地」——命令参数全被输入法吃掉，
+     * /kbd de、/pull <url>、/task !ls 这类纯 ASCII 命令根本打不中。
+     * 规则：斜杠命令整行走 ASCII，字母不进输入法、空格就是空格。 */
+    int cmd_mode = (s->input[0] == '/');
     /* 大写不进输入法：Shift+A 就是要一个 A，不是拼音 */
-    if (ch >= 'a' && ch <= 'z' && have_ime && !*ascii_mode) {
+    if (ch >= 'a' && ch <= 'z' && have_ime && !*ascii_mode && !cmd_mode) {
         ime_feed(im, (char)ch);
         ime_sync(s, im);
     } else if (ch == ' ') {
-        if (s->ncand) {                           /* 有候选：空格上屏首选 */
+        if (cmd_mode) { push_utf8(s, " "); }
+        else if (s->ncand) {                           /* 有候选：空格上屏首选 */
             const char *r = ime_top(im);
             if (r) push_utf8(s, r);
             ime_sync(s, im);

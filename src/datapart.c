@@ -182,11 +182,16 @@ void datapart_setup(const char *rootdev)
             if (pread(f, b, sizeof(b), 0) == (ssize_t)sizeof(b) && memcmp(b, "AGENTOS-DATA-P3", 15) == 0) {
                 /* 第六十八轮：安装器把布局写在偏移 40（16..32 是 INSTALLED 标签，
                  * 写 32 会把标签最后一个字符盖掉，判重装就失效）。老盘落在 32，做一次兼容。 */
-                for (int off = 40; off >= 32 && !kbd_want[0]; off -= 8) {
-                    int n = 0;
-                    while (n < 15 && b[off + n] >= ' ' && b[off + n] < 127) { kbd_want[n] = (char)b[off + n]; n++; }
+                /* 第七十轮实测缺陷：偏移 40 为空的老盘/默认盘，会继续退到偏移 32 ——
+                 * 而偏移 32 正是 "AGENTOS-INSTALLED" 的最后一个字母 'D'，
+                 * 结果装出 /var/agent/kbd-layout = "D\n"，每次开机都"不认识，退回 us"。
+                 * 修法：只认偏移 40，且必须是真实存在的布局名。 */
+                {   int n = 0;
+                    while (n < 15 && b[40 + n] >= ' ' && b[40 + n] < 127) { kbd_want[n] = (char)b[40 + n]; n++; }
                     kbd_want[n] = 0;
                 }
+                if (strcmp(kbd_want, "us") && strcmp(kbd_want, "de") && strcmp(kbd_want, "fr"))
+                    kbd_want[0] = 0;
             }
             close(f);
         }

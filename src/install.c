@@ -293,7 +293,8 @@ static int install_gpt(const char *dev, const char *p1, const char *p2,
          * 顺序很重要：INSTALLED 标签占 16..32（含结尾 \0），先写它再写布局，
          * 否则偏移 32 那个字节会被标签的结尾 NUL 盖掉，布局就"丢了一半"（实测踩到）。 */
         {   const char *kl = getenv("AGO_KBD_LAYOUT");
-            if (kl && *kl) {
+            if (!kl || !*kl) kl = "us";   /* 默认也要写：否则 datapart 在偏移 32 会读到 INSTALLED 标签的末字母 'D' */
+            {
                 strncpy((char *)mk + 40, kl, 15);   /* 偏移 40：16..32 已被 INSTALLED 标签占满 */
                 mk[40 + 15] = 0;
                 fprintf(stderr, "install: [GPT] 键盘布局标记 = %s\n", kl);
@@ -512,7 +513,8 @@ int install_to_disk(const char *dev, const char *assets)
         memcpy(mk + 16, "AGENTOS-INSTALLED", 17);
         /* 第六十八轮：布局必须写在标签之后（标签 16..32 含结尾 NUL，先写布局会被盖掉） */
         {   const char *kl = getenv("AGO_KBD_LAYOUT");
-            if (kl && *kl) {
+            if (!kl || !*kl) kl = "us";
+            {
                 strncpy((char *)mk + 40, kl, 15);   /* 偏移 40：16..32 已被 INSTALLED 标签占满 */
                 mk[40 + 15] = 0;
                 fprintf(stderr, "install: [MBR] 键盘布局标记 = %s\n", kl);
