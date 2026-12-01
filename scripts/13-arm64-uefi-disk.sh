@@ -19,6 +19,17 @@
 #       code.fd/vars.fd 必须 truncate 到 64M，否则 qemu 报
 #       "device requires 67108864 bytes, block backend provides 2097152 bytes"
 set -euo pipefail
+
+# 第七十八轮：1.1GB 的 p2 用 bs=512 写要 7 分钟（实测），bs=1M 只要几秒。
+# 只有偏移是 1MB 整倍数才换块大小，否则保持 512（seek 单位跟着 bs 走，不能只改 bs）。
+dd_sect() {  # $1=源 $2=目标 $3=目标内偏移(扇区)
+  local src=$1 dst=$2 seek=$3
+  if (( seek % 2048 == 0 )); then
+    dd if="$src" of="$dst" bs=1M seek=$(( seek / 2048 )) conv=notrunc status=none
+  else
+    dd if="$src" of="$dst" bs=512 seek="$seek" conv=notrunc status=none
+  fi
+}
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${OUT:-$SRC/build/install-arm64}
 KREL=${KREL:-6.1.0-50-arm64}
@@ -79,9 +90,9 @@ parted -s "$OUT/agentos-arm64.img" mklabel gpt \
   mkpart ESP fat32 2048s $((ESP_END - 1))s set 1 esp on \
   mkpart root $((P2_START))s $((P2_END - 1))s \
   mkpart data $((P3_START))s $((P3_END - 1))s
-dd if="$OUT/esp.img" of="$OUT/agentos-arm64.img" bs=512 seek=2048 conv=notrunc status=none
-dd if="$P2" of="$OUT/agentos-arm64.img" bs=512 seek=$P2_START conv=notrunc status=none
-dd if="$OUT/p3.img" of="$OUT/agentos-arm64.img" bs=512 seek=$P3_START conv=notrunc status=none
+dd_sect "$OUT/esp.img" "$OUT/agentos-arm64.img" 2048
+dd_sect "$P2" "$OUT/agentos-arm64.img" "$P2_START"
+dd_sect "$OUT/p3.img" "$OUT/agentos-arm64.img" "$P3_START"
 parted -s "$OUT/agentos-arm64.img" unit s print | sed -n '1,9p'
 
 echo "[4/4] 固件 pflash（2MB QEMU_EFI.fd → 64MB）"

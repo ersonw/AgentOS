@@ -13,6 +13,17 @@
 # 产出：
 #   build/install-arm64/arm64-installer.img
 set -euo pipefail
+
+# 第七十八轮：1.1GB 的 p2 用 bs=512 写要 7 分钟（实测），bs=1M 只要几秒。
+# 只有偏移是 1MB 整倍数才换块大小，否则保持 512（seek 单位跟着 bs 走，不能只改 bs）。
+dd_sect() {  # $1=源 $2=目标 $3=目标内偏移(扇区)
+  local src=$1 dst=$2 seek=$3
+  if (( seek % 2048 == 0 )); then
+    dd if="$src" of="$dst" bs=1M seek=$(( seek / 2048 )) conv=notrunc status=none
+  else
+    dd if="$src" of="$dst" bs=512 seek="$seek" conv=notrunc status=none
+  fi
+}
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${OUT:-$SRC/build/install-arm64}
 KREL=${KREL:-6.1.0-50-arm64}
@@ -79,8 +90,8 @@ truncate -s $(( TOTAL * 512 )) "$IMG"
 parted -s "$IMG" mklabel gpt \
   mkpart ESP fat32 2048s $((ESPEND - 1))s set 1 esp on \
   mkpart assets $((P2START))s $((P2END - 1))s
-dd if="$WORK/esp.img" of="$IMG" bs=512 seek=2048 conv=notrunc status=none
-dd if="$WORK/pay.img" of="$IMG" bs=512 seek=$P2START conv=notrunc status=none
+dd_sect "$WORK/esp.img" "$IMG" 2048
+dd_sect "$WORK/pay.img" "$IMG" "$P2START"
 parted -s "$IMG" unit s print | sed -n '1,8p'
 
 echo "[4/4] 完成"
