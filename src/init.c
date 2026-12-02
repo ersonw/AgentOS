@@ -1625,12 +1625,15 @@ static int  g_ld_tried_base = 0;
 
 /* 第七十六轮：状态栏的后端口径要跟着事实走。
  * 开局 probe 只等 5 s，装不完就写"loading"，更早的版本还会写"engine-fail"；
- * 一旦真的答出话来，就不能继续挂着这句错话（用户看到红字会以为整机不能用）。 */
+ * 一旦真的答出话来，就不能继续挂着这句错话（用户看到红字会以为整机不能用）。
+ * 第九十四轮：AGO_SKIP_PROBE 根本不启动探测，"CPU xN - 探测中（后台）"没人收尾；
+ * 装载完成/答完后同样要改成 ready，否则顶栏与底栏互相矛盾。 */
 static void backend_note_ready(ui_state_t *s)
 {
     if (!s) return;
     if (s->backend[0] == 0 || strstr(s->backend, "engine-fail") ||
-        strstr(s->backend, "loading") || strstr(s->backend, "no-model")) {
+        strstr(s->backend, "loading") || strstr(s->backend, "no-model") ||
+        strstr(s->backend, "探测中")) {
         long nc = sysconf(_SC_NPROCESSORS_ONLN);
         if (nc < 1) nc = 1;
         snprintf(s->backend, sizeof(s->backend), "CPU x%ld - ready", nc);
