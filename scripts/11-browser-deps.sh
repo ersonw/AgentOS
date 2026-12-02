@@ -84,6 +84,24 @@ if [ -d /usr/lib/x86_64-linux-gnu/nss ]; then
     done
 fi
 
+# 第九十九轮 QEMU 实测：CEF 的 NSS 会运行时 dlopen libsqlite3.so.0，
+# 它不在 cefclient 的 ldd 闭包里。漏收时 Chrome 日志先是
+# `Error initializing NSS ... libsqlite3.so.0: cannot open shared object file`，
+# 随后 `FATAL:crypto/nss_util.cc` 触发 libcef.so 的 trap int3，CDP 9222 永远不响应。
+# 按宿主 ldconfig 的真实路径收，不写死宿主路径；有则收，没有保持可诊断的缺失。
+SQLITE=$(ldconfig -p 2>/dev/null | awk '$1 == "libsqlite3.so.0" {print $NF; exit}')
+if [ -z "$SQLITE" ]; then
+    SQLITE=$(find /usr/lib /lib -name 'libsqlite3.so.0*' -type f 2>/dev/null | head -n1)
+fi
+if [ -n "$SQLITE" ] && [ -e "$SQLITE" ]; then
+    cp -Lf "$SQLITE" "$LIBDIR/libsqlite3.so.0"
+    chmod 755 "$LIBDIR/libsqlite3.so.0"
+    echo "11-browser-deps: 收 libsqlite3.so.0 -> $(basename "$SQLITE")"
+else
+    echo "11-browser-deps: !! 宿主找不到 libsqlite3.so.0（CEF NSS 会 FATAL）" >&2
+    exit 1
+fi
+
 install -m 755 "$(command -v Xvfb)" "$OUT/bin/Xvfb"
 install -m 755 "$(command -v xauth)" "$OUT/bin/xauth"
 install -m 755 "$(command -v xvfb-run)" "$OUT/bin/xvfb-run"
