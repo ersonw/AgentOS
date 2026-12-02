@@ -448,8 +448,13 @@ int skills_probe(const char *name, char *out, size_t cap)
     char q[420];
     snprintf(q, sizeof(q), "%s --help", cmd);
     tool_result_t *r = tool_sh(q, out, cap, 5000);
-    if (!r || r->bytes == 0) {
-        snprintf(out, cap, "%s --help 没有输出（rc=%d）", cmd, r ? r->rc : -1);
+    /* --help 的退出码必须是命令真的执行过。guest 实测 /usr/bin/ls 不存在时
+     * shell 返回 127，但 stderr 仍有 "sh: /usr/bin/ls: not found" 字节；
+     * 旧逻辑只看 bytes > 0，于是把不存在的命令也写成 ls.md，之后
+     * skills_ensure 见文件存在就短路，agent 会一直以为它能用。 */
+    if (!r || r->bytes == 0 || r->rc == 127 || r->rc == 126 || r->rc < 0) {
+        snprintf(out, cap, "%s --help 不可用（rc=%d，未写入 skill）", cmd, r ? r->rc : -1);
+        logline("skill: 拒绝 %s（rc=%d）", cmd, r ? r->rc : -1);
         return -1;
     }
     char hdr[256];
@@ -531,8 +536,15 @@ int skills_ensure(const char *cmd, char *out, size_t cap)
     }
     if (skill_is_shell_builtin(lookup)) return 0;
     char sp[512];
+    /* 先验命令是否存在，再认已有 skill。第九十九轮实测 /usr/bin/ls 不存在，
+     * 但 /bin/ls 的 ls.md 已存在；若先看文件就会把不存在的绝对路径短路成可用。
+     * 这里不删除同名 skill：它可能确实属于 /bin/ls，删除会毁掉正常技能。 */
+    if (!skill_command_exists(n)) {
+        if (skill_path(lookup, sp, sizeof(sp)) == 0 && access(sp, R_OK) == 0)
+            logline("skill: %s 不存在，已有同名 skill 不当作可用入口", n);
+        return -1;
+    }
     if (skill_path(lookup, sp, sizeof(sp)) == 0 && access(sp, R_OK) == 0) return 0;
-    if (!skill_command_exists(n)) return -1;   /* 命令本身不存在，不能凭空造 skill */
     return skills_probe(n, out, cap);
 }
 

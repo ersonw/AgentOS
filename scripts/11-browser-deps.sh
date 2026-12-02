@@ -91,7 +91,7 @@ fi
 # 按宿主 ldconfig 的真实路径收，不写死宿主路径；有则收，没有保持可诊断的缺失。
 SQLITE=$(ldconfig -p 2>/dev/null | awk '$1 == "libsqlite3.so.0" {print $NF; exit}')
 if [ -z "$SQLITE" ]; then
-    SQLITE=$(find /usr/lib /lib -name 'libsqlite3.so.0*' -type f 2>/dev/null | head -n1)
+    SQLITE=$(find /usr/lib /lib -name 'libsqlite3.so.0*' -type f -print -quit 2>/dev/null)
 fi
 if [ -n "$SQLITE" ] && [ -e "$SQLITE" ]; then
     cp -Lf "$SQLITE" "$LIBDIR/libsqlite3.so.0"

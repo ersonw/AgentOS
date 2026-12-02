@@ -95,7 +95,7 @@ fi
 if [ -x "$CURL_SRC" ]; then
     install -m 755 "$CURL_SRC" "$OUT/bin/curl"
     install -m 644 "$ROOT/vendor/ca-certificates.crt" "$OUT/share/ca-certificates.crt"
-    echo "-- curl: $("$OUT/bin/curl" -V 2>/dev/null | head -1)"
+    echo "-- curl: $("$OUT/bin/curl" -V 2>/dev/null | sed -n '1p')"
 else
     echo "!! 缺 $CURL_SRC，https 下载不可用" >&2
 fi
@@ -107,7 +107,7 @@ SSH_BIN_DIR=${SSH_BIN_DIR:-/home/user/agentos/dropbear/build-x86}
 if [ -x "$SSH_BIN_DIR/dbclient" ]; then
     install -m 755 "$SSH_BIN_DIR/dbclient" "$OUT/bin/ssh"
     [ -x "$SSH_BIN_DIR/scp" ] && install -m 755 "$SSH_BIN_DIR/scp" "$OUT/bin/scp"
-    echo "-- ssh: $("$OUT/bin/ssh" -V 2>&1 | head -1)（$OUT/bin/ssh $(stat -c%s "$OUT/bin/ssh") B）"
+    echo "-- ssh: $("$OUT/bin/ssh" -V 2>&1 | sed -n '1p')（$OUT/bin/ssh $(stat -c%s "$OUT/bin/ssh") B）"
 else
     echo "!! 缺 $SSH_BIN_DIR/dbclient，远端登录不可用" >&2
 fi
@@ -174,4 +174,4 @@ ls -1 "$OUT/sbin" 2>/dev/null | tr '\n' ' '; echo
 OUT="$OUT" bash "$(cd "$(dirname "$0")" && pwd)/11-browser-deps.sh"
 
 echo "-- payload: $(du -sh "$OUT" | cut -f1)  $(find "$OUT" -type f | wc -l) 个文件"
-ls -1 "$OUT/bin" | head -8
+ls -1 "$OUT/bin" | sed -n '1,8p'

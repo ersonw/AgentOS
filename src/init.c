@@ -1616,9 +1616,9 @@ static void render_answer(ui_state_t *s, const char *A)
  * 前台，并让内置斜杠命令走同一条执行器，而不是只把命令名写进提示词。
  */
 #define MAIN_TOOL_ROUNDS 4
-#define MAIN_TOOL_CTX    1600
-#define MAIN_TOOL_OUT    900
-#define MAIN_TOOL_PROMPT 3200
+#define MAIN_TOOL_CTX    1200
+#define MAIN_TOOL_OUT    600
+#define MAIN_TOOL_PROMPT 2400
 
 typedef struct {
     int  active;
@@ -1658,13 +1658,16 @@ static void main_tool_begin(const char *q, const char *model, int threads, long 
     snprintf(g_mt.model, sizeof(g_mt.model), "%s", model ? model : "");
     g_mt.threads = threads;
     g_mt.ask_ms = ask_ms;
-    char cat[600];
-    skills_catalog(cat, sizeof(cat));
+    /* 1.5B 在 TCG 上实测：把完整技能目录塞进每轮提示会让首轮 prompt eval
+     * 超过 300 s，连一个 token 都出不来。工具提示只保留可执行规则；命令名
+     * 不确定时让模型自己先 RUN: /skill list，目录仍然可查，不再每轮重复。 */
     snprintf(g_mt.sys, sizeof(g_mt.sys),
-             "可执行命令。需系统信息时只输出 RUN: <命令>，最多3条；收到结果再答。"
-             "内置/命令和应用命令都可 RUN。技能：%s", cat);
+             "需要系统信息时只输出 RUN: <命令>，最多3条；结果回来再答。"
+             "内置/应用命令都可 RUN；不知道命令名时先 RUN: /skill list。");
+    logline("main tool begin q=%.80s sys_len=%zu ctx_cap=%d out_cap=%d",
+            g_mt.base, strlen(g_mt.sys), (int)MAIN_TOOL_CTX, (int)MAIN_TOOL_OUT);
 #ifdef AGO_DEBUG_MAIN_TOOL
-    logline("main tool begin q=%.80s sys=%.200s", g_mt.base, g_mt.sys);
+    logline("main tool sys=%.200s", g_mt.sys);
 #endif
 }
 
@@ -1677,6 +1680,8 @@ static void main_tool_prompt(char *out, size_t cap)
                  "%s\n问题：%s\n已执行工具结果：\n%s\n请根据以上结果给出最终答复，不要再说 RUN。",
                  g_mt.sys, g_mt.base, g_mt.ctx);
     out[cap - 1] = 0;
+    logline("main tool prompt round=%d len=%zu ctx=%zu sys=%zu q=%zu",
+            g_mt.round, strlen(out), strlen(g_mt.ctx), strlen(g_mt.sys), strlen(g_mt.base));
 }
 
 /* 执行模型要的 RUN，把结果塞进上下文，并给用户留一行可核对记录。
@@ -2665,10 +2670,10 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     long t0 = (long)ETICK();
     /* 第六十六轮：交互式路径改成子进程问答（use_async 在上面装载那步就算好，第六十七轮） */
     if (use_async) {
-        main_tool_begin(q, model, 4, ask_ms);
+        main_tool_begin(q, model, threads, ask_ms);
         char qbuf[MAIN_TOOL_PROMPT];
         main_tool_prompt(qbuf, sizeof(qbuf));
-        int rc = engine_ask_start(&g_ep, model, qbuf, 96, 4, &g_ask, ask_ms);
+        int rc = engine_ask_start(&g_ep, model, qbuf, 96, threads, &g_ask, ask_ms);
         logline("ask 异步启动 q=\"%s\" wait=%ldms rc=%d", q, wait_ms, rc);
         free(A);
         if (rc != 0) {
@@ -2685,7 +2690,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     }
     /* 同步/串口路径：AGO_ASK_SYNC 下仍然要工作，只是工具执行会阻塞主线程。
      * 与异步路径共用 main_tool_*，保证两条路的 RUN 语义完全一样。 */
-    main_tool_begin(q, model, 4, ask_ms);
+    main_tool_begin(q, model, threads, ask_ms);
     for (int round = 0; round < MAIN_TOOL_ROUNDS; round++) {
         char qbuf[MAIN_TOOL_PROMPT];
         main_tool_prompt(qbuf, sizeof(qbuf));
