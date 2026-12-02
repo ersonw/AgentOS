@@ -135,7 +135,10 @@ tool_result_t *tool_sh(const char *cmd, char *out, size_t cap, long timeout_ms)
 
 /* 第九十六轮：RUN 行解析从 tasks.c 抽到这里。
  * 模型（qwen2.5-0.5b 实测）经常一口气给两条 RUN，只取第一条等于丢掉它想要的第二问；
- * 但同时执行多条也要去重，否则同一条命令会被跑两遍。 */
+ * 但同时执行多条也要去重，否则同一条命令会被跑两遍。
+ * 第一百零二轮：1.5B 还会把 RUN 写成“1. Version: RUN: /version”。旧解析只认
+ * 行首 RUN:，整条链会被当成普通回答、一个工具都不执行；这里改成行内定位，
+ * 仍只取 RUN: 之后的命令部分，不把编号/说明带进 shell。 */
 int tool_collect_runs(const char *ans, char cmd[][300], int max)
 {
     int nc = 0;
@@ -143,10 +146,12 @@ int tool_collect_runs(const char *ans, char cmd[][300], int max)
     while (p && *p && nc < max) {
         const char *nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
-        size_t skip = 0;
-        while (skip < len && (p[skip] == ' ' || p[skip] == '\t')) skip++;
-        if (len - skip >= 4 && !strncasecmp(p + skip, "RUN:", 4)) {
-            const char *q = p + skip + 4;
+        const char *run = NULL;
+        for (size_t i = 0; i + 4 <= len; i++) {
+            if (!strncasecmp(p + i, "RUN:", 4)) { run = p + i; break; }
+        }
+        if (run) {
+            const char *q = run + 4;
             while (q < p + len && (*q == ' ' || *q == '\t' || *q == '`')) q++;
             size_t cl = 0;
             while (q < p + len && cl + 1 < 300) {

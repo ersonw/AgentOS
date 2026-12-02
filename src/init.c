@@ -1626,6 +1626,8 @@ typedef struct {
     char ctx[MAIN_TOOL_CTX];
     int  round;
     int  tools;
+    int  ndone;
+    char done[MAIN_TOOL_ROUNDS * 3][300];
     char model[320];
     int  threads;
     long ask_ms;
@@ -1662,8 +1664,8 @@ static void main_tool_begin(const char *q, const char *model, int threads, long 
      * 超过 300 s，连一个 token 都出不来。工具提示只保留可执行规则；命令名
      * 不确定时让模型自己先 RUN: /skill list，目录仍然可查，不再每轮重复。 */
     snprintf(g_mt.sys, sizeof(g_mt.sys),
-             "需要系统信息时只输出 RUN: <命令>，最多3条；结果回来再答。"
-             "内置/应用命令都可 RUN；不知道命令名时先 RUN: /skill list。");
+             "需要系统信息时只输出一行 RUN: <命令>，一次一条，不要编号或解释；"
+             "结果回来再决定下一条。内置/应用命令都可 RUN；不知道命令名时先 RUN: /skill list。");
     logline("main tool begin q=%.80s sys_len=%zu ctx_cap=%d out_cap=%d",
             g_mt.base, strlen(g_mt.sys), (int)MAIN_TOOL_CTX, (int)MAIN_TOOL_OUT);
 #ifdef AGO_DEBUG_MAIN_TOOL
@@ -1673,19 +1675,40 @@ static void main_tool_begin(const char *q, const char *model, int threads, long 
 
 static void main_tool_prompt(char *out, size_t cap)
 {
+    char done[420] = "";
+    size_t dl = 0;
+    for (int i = 0; i < g_mt.ndone && dl + 1 < sizeof(done); i++) {
+        snprintf(done + dl, sizeof(done) - dl, "%s%s",
+                 i ? ", " : "", g_mt.done[i]);
+        dl += strlen(done + dl);
+    }
     if (g_mt.round == 0)
         snprintf(out, cap, "%s\n问题：%s", g_mt.sys, g_mt.base);
+    else if (g_mt.round + 1 < MAIN_TOOL_ROUNDS)
+        /* 第九十六轮的旧提示在第一次工具后就写“给出最终答复，不要再说 RUN”，
+         * 1.5B 会照字面收尾，四轮工具链永远到不了第二轮。中间轮必须允许
+         * “还需要信息就再给一条 RUN”，只有最后一轮才强制收口。
+         * 第一百零二轮实测：模型在第二轮会重复已执行过的 uname，白烧 529 s；
+         * 这里把已执行命令单独列出来，并在执行器里对重复命令做历史去重。 */
+        snprintf(out, cap,
+                 "%s\n问题：%s\n已执行工具结果：\n%s\n已执行命令：%s\n"
+                 "如果还需要系统信息，只输出一行 RUN: <命令>，一次一条；"
+                 "不要重复已执行过的命令。如果信息已足够，给出最终答复。",
+                 g_mt.sys, g_mt.base, g_mt.ctx, done[0] ? done : "（无）");
     else
         snprintf(out, cap,
-                 "%s\n问题：%s\n已执行工具结果：\n%s\n请根据以上结果给出最终答复，不要再说 RUN。",
-                 g_mt.sys, g_mt.base, g_mt.ctx);
+                 "%s\n问题：%s\n已执行工具结果：\n%s\n已执行命令：%s\n"
+                 "请根据以上结果给出最终答复，不要再说 RUN。",
+                 g_mt.sys, g_mt.base, g_mt.ctx, done[0] ? done : "（无）");
     out[cap - 1] = 0;
-    logline("main tool prompt round=%d len=%zu ctx=%zu sys=%zu q=%zu",
-            g_mt.round, strlen(out), strlen(g_mt.ctx), strlen(g_mt.sys), strlen(g_mt.base));
+    logline("main tool prompt round=%d len=%zu ctx=%zu sys=%zu q=%zu done=%d",
+            g_mt.round, strlen(out), strlen(g_mt.ctx), strlen(g_mt.sys),
+            strlen(g_mt.base), g_mt.ndone);
 }
 
 /* 执行模型要的 RUN，把结果塞进上下文，并给用户留一行可核对记录。
- * 返回实际执行的命令条数；没有 RUN 返回 0。 */
+ * 返回可继续推理的请求条数；重复命令只记一条“已执行过”，不再落 shell。
+ * 没有 RUN 或一条都没执行时返回 0。 */
 static int main_tool_run(ui_state_t *s, const char *ans)
 {
     char cmds[3][300];
@@ -1694,6 +1717,20 @@ static int main_tool_run(ui_state_t *s, const char *ans)
     for (int i = 0; i < nc; i++) {
         if (strlen(g_mt.ctx) + 400 >= sizeof(g_mt.ctx)) break;
         char line[420];
+
+        int dup = 0;
+        for (int d = 0; d < g_mt.ndone; d++)
+            if (!strcmp(g_mt.done[d], cmds[i])) { dup = 1; break; }
+        if (dup) {
+            snprintf(line, sizeof(line), "AI> 工具跳过（已执行过）：%.220s", cmds[i]);
+            ui_hist_add(s, line, C_DIM);
+            snprintf(g_mt.ctx + strlen(g_mt.ctx), sizeof(g_mt.ctx) - strlen(g_mt.ctx),
+                     "[工具] $ %s\n（此前已执行，结果见上方；不要重复）\n", cmds[i]);
+            logline("main agent RUN %s skipped=dup", cmds[i]);
+            ran++;               /* 让上层继续推理，不把原始 RUN 当终答 */
+            continue;
+        }
+
         snprintf(line, sizeof(line), "AI> RUN: %.240s", cmds[i]);
         ui_hist_add(s, line, C_ACCENT);
 
@@ -1722,6 +1759,8 @@ static int main_tool_run(ui_state_t *s, const char *ans)
                  "[工具 #%d] $ %s\n退出码=%d 耗时=%ldms%s\n%.*s\n",
                  ++g_mt.tools, cmds[i], rc, ms, trunc ? "（输出已截断）" : "",
                  (int)MAIN_TOOL_OUT / 2, out);
+        if (g_mt.ndone < (int)(sizeof(g_mt.done) / sizeof(g_mt.done[0])))
+            snprintf(g_mt.done[g_mt.ndone++], sizeof(g_mt.done[0]), "%s", cmds[i]);
         logline("main agent RUN %s rc=%d %ldms internal=%d out=%.100s",
                 cmds[i], rc, ms, internal, first);
         ran++;
