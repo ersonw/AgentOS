@@ -566,6 +566,7 @@ static int probe_backends(char *summary, size_t cap);   /* 定义在下面，这
 static pid_t g_probe_pid;
 static int g_probe_seen;
 static int g_load_busy;                      /* 第八十六轮：提前声明，后端探测回调也要看"是否正在装载" */
+static int g_ep_ready;                       /* 第九十轮：同样提前声明，探测回调要判断引擎是否已就绪 */
 static void ui_status_idle(ui_state_t *s, const char *why);
 
 static void probe_deferred_start(void)
@@ -599,6 +600,14 @@ static int probe_collect(ui_state_t *ui, fb_t *fb, text_t *tx, int have_font)
     g_probe_seen = 1;
     if (r < 1) return 1;
     logline("backends(后台) n=%d [%s]", ok, sum);
+    /* 第九十轮：预热/前台装载已经把引擎装好并写了 ready，探测子进程的结论只是
+     * 它那一次尝试的快照；晚到时会把顶栏从 ready 盖回 loading、底栏盖回
+     * "就绪 - 后端 CPU x4 - loading…"，用户看到的就是"装完了又变回装载中"。
+     * 引擎已就绪时，以真实装载状态为准，不让探测结论覆盖 UI。 */
+    if (g_ep_ready) {
+        logline("probe: 引擎已就绪，忽略后台探测结论（不覆盖 ready）");
+        return 1;
+    }
     snprintf(ui->backend, sizeof(ui->backend), "%s", sum[0] ? sum : "-");
     if (g_load_busy) ui_status_idle(ui, NULL);
     else ui_set_status(ui, "就绪 - 后端 %s", sum[0] ? sum : "-");
@@ -1032,7 +1041,6 @@ static void push_utf8(ui_state_t *s, const char *u)
 static void eng_log_bridge(const char *m) { logline("[engine] %s", m); }
 
 extern eng_proc_t g_ep;         /* 定义在 tasks.c（子 agent 也要用它），这里只声明 */
-static int        g_ep_ready = 0;
 
 /* ---------------- 斜杠命令 ----------------
  * 之前 UI 上挂着 /model /pull 这些提示，但代码里一条都没实现（只是启动那句问候语里的文字），
