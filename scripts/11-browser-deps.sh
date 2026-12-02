@@ -104,4 +104,33 @@ if [ -d /usr/share/X11/xkb ]; then
     cp -a /usr/share/X11/xkb "$OUT/browser/xkb"
 fi
 
+# 第九十八轮 QEMU 实测：external 模式直接 exec cefclient 时，CEF 在
+# x11::InitXlib() 里 trap int3；只加 Xvfb 仍不够，必须同时带 Chromium 的
+# --headless=new --ozone-platform=headless。反过来只加 headless 也不行：
+# cefclient 的 GTK 窗口在 DevTools 起来后仍报 "cannot open display" 退出。
+# 两者同时具备才能从 /json/list 读回真实页面标题（CEF_PAGE_OK_97）。
+# 生成一个可执行包装器，供 custombrowser 的 CUSTOMBROWSER_CEFCLIENT 使用。
+cat > "$OUT/bin/agent-cefclient" <<'CEFWRAP'
+#!/bin/sh
+# AgentOS 的 CEF 启动包装：给 GTK 一个私有 Xvfb，同时强制 headless 渲染。
+# 真实 CEF 路径优先取环境变量，默认是数据盘的 /var/agent/cb/cef/cefclient。
+CEF=${AGENTOS_CEFCLIENT:-/var/agent/cb/cef/cefclient}
+[ -x "$CEF" ] || { echo "agent-cefclient: CEF 不存在: $CEF" >&2; exit 127; }
+XVFB_PID=
+if [ -z "${DISPLAY:-}" ]; then
+    XVFB=${AGENTOS_XVFB:-/opt/agentos/bin/Xvfb}
+    [ -x "$XVFB" ] || XVFB=$(command -v Xvfb 2>/dev/null || true)
+    [ -x "$XVFB" ] || { echo "agent-cefclient: 缺少 Xvfb" >&2; exit 127; }
+    "$XVFB" :99 -screen 0 1280x800x24 -nolisten tcp >/var/agent/xvfb.log 2>&1 &
+    XVFB_PID=$!
+    export DISPLAY=:99
+    sleep 2
+fi
+"$CEF" --headless=new --ozone-platform=headless "$@" &
+CEF_PID=$!
+trap 'kill "$XVFB_PID" 2>/dev/null' EXIT INT TERM
+wait "$CEF_PID"
+CEFWRAP
+chmod 755 "$OUT/bin/agent-cefclient"
+
 echo "11-browser-deps: 已收 $(find "$LIBDIR" -maxdepth 1 -type f | wc -l) 个库，$(du -sh "$LIBDIR" | cut -f1)；Xvfb/xauth/xvfb-run/xkbcomp + xkb $(du -sh "$OUT/browser/xkb" 2>/dev/null | cut -f1 || echo 0)"

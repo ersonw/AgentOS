@@ -73,6 +73,11 @@ tool_result_t *tool_sh(const char *cmd, char *out, size_t cap, long timeout_ms)
             snprintf(nl, sizeof(nl), "/opt/agentos/lib/custombrowser:/var/agent/apps/lib:/var/agent/apps/bin:/opt/agentos/lib:/opt/agentos/bin%s%s",
                      (oldl && *oldl) ? ":" : "", (oldl && *oldl) ? oldl : "");
             setenv("LD_LIBRARY_PATH", nl, 1);
+            /* 第九十八轮：custombrowser 的 external 模式会直接 exec CEF；
+             * 没有 Xvfb + headless 时 cefclient 在 libcef.so 内 trap int3。
+             * 把包装器作为默认外部浏览器，用户显式设置时不覆盖。 */
+            if (!getenv("CUSTOMBROWSER_CEFCLIENT"))
+                setenv("CUSTOMBROWSER_CEFCLIENT", "/opt/agentos/bin/agent-cefclient", 0);
         }
         execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
         _exit(127);
