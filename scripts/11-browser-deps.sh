@@ -73,6 +73,7 @@ copy_deps() {
 copy_deps "$CEF"
 copy_deps "$(command -v Xvfb)"
 copy_deps "$(command -v xauth)"
+copy_deps "$(command -v xkbcomp)"
 
 # NSS 的 softokn/freebl 是 libnss3 运行时 dlopen 的，不会出现在 ldd 闭包里；
 # 真浏览器做 TLS 时会需要，按目录一并收进来（有就收，没有不硬造）。
@@ -86,6 +87,10 @@ fi
 install -m 755 "$(command -v Xvfb)" "$OUT/bin/Xvfb"
 install -m 755 "$(command -v xauth)" "$OUT/bin/xauth"
 install -m 755 "$(command -v xvfb-run)" "$OUT/bin/xvfb-run"
+# Xvfb 在启动虚拟键盘时按绝对路径 exec /usr/bin/xkbcomp；只把 xkb 数据带进
+# /usr/share/X11/xkb 不够，缺 xkbcomp 会直接 Fatal server error、xvfb-run 返回 1。
+# 09-rootfs-squashfs.sh 会把 /usr/bin/xkbcomp 软链到 /opt/agentos/bin/xkbcomp。
+install -m 755 "$(command -v xkbcomp)" "$OUT/bin/xkbcomp"
 # xvfb-run 用 mcookie 生成 Xauthority 的 MIT-MAGIC-COOKIE；BusyBox 没有这个 applet，
 # 缺它时在 guest 里实测只报 `line 155: mcookie: not found`，Xvfb 根本不会启动。
 if command -v mcookie >/dev/null; then
@@ -99,4 +104,4 @@ if [ -d /usr/share/X11/xkb ]; then
     cp -a /usr/share/X11/xkb "$OUT/browser/xkb"
 fi
 
-echo "11-browser-deps: 已收 $(find "$LIBDIR" -maxdepth 1 -type f | wc -l) 个库，$(du -sh "$LIBDIR" | cut -f1)；Xvfb/xauth/xvfb-run + xkb $(du -sh "$OUT/browser/xkb" 2>/dev/null | cut -f1 || echo 0)"
+echo "11-browser-deps: 已收 $(find "$LIBDIR" -maxdepth 1 -type f | wc -l) 个库，$(du -sh "$LIBDIR" | cut -f1)；Xvfb/xauth/xvfb-run/xkbcomp + xkb $(du -sh "$OUT/browser/xkb" 2>/dev/null | cut -f1 || echo 0)"

@@ -33,6 +33,13 @@ if [ -d "$PAYLOAD/browser/xkb" ]; then
   sudo cp -a "$PAYLOAD/browser/xkb" "$ROOT/usr/share/X11/"
   echo "  Xvfb 键位数据：$(du -sh "$ROOT/usr/share/X11/xkb" | cut -f1) → /usr/share/X11/xkb"
 fi
+# Xvfb 按绝对路径 /usr/bin/xkbcomp 调键位编译器；root 的 /bin 已软链到 /usr/bin，
+# 但 xkbcomp 本身在 /opt/agentos/bin，必须补这一根软链，否则 Xvfb 直接 Fatal server error。
+if [ -x "$ROOT/opt/agentos/bin/xkbcomp" ]; then
+  sudo mkdir -p "$ROOT/usr/bin"
+  sudo ln -sf /opt/agentos/bin/xkbcomp "$ROOT/usr/bin/xkbcomp"
+  echo "  /usr/bin/xkbcomp → /opt/agentos/bin/xkbcomp"
+fi
 # e2fsprogs（mke2fs/resize2fs）：数据分区首次格式化与云主机扩容都要用
 [ -d "$PAYLOAD/sbin" ] && sudo cp -a "$PAYLOAD/sbin" "$ROOT/opt/agentos/" || echo "!! payload 里没有 sbin"
 
