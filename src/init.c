@@ -2778,6 +2778,31 @@ static void ime_sync(ui_state_t *s, ime_t *im)
 
 static void on_term(int sig) { (void)sig; logline("SIGTERM: 落盘并退出"); _exit(0); }
 
+/* 装机后自检：从 sysfs 枚举目标盘的分区，不靠设备名猜。
+ * 之前这里按 "/dev/%s1" 拼，NVMe 上拼成 /dev/nvme0n11（真实是 nvme0n1p1），
+ * 装盘成功却打"内核没看到新分区"，把正常盘误报成坏盘。 */
+static int log_disk_parts(const char *disk)
+{
+    const char *base = strrchr(disk, '/');
+    base = base ? base + 1 : disk;
+    char pdir[240];
+    snprintf(pdir, sizeof(pdir), "/sys/block/%s", base);
+    DIR *pd = opendir(pdir);
+    if (!pd) { logline("装机: 自检打不开 %s errno=%d", pdir, errno); return 0; }
+    int n = 0;
+    struct dirent *pe;
+    while ((pe = readdir(pd))) {
+        if (pe->d_name[0] == '.' || !strcmp(pe->d_name, base)) continue;
+        char sysp[320], devp[160];
+        snprintf(sysp, sizeof(sysp), "%s/%s/partition", pdir, pe->d_name);
+        if (access(sysp, F_OK) != 0) continue;      /* 非分区项 */
+        snprintf(devp, sizeof(devp), "/dev/%s", pe->d_name);
+        if (access(devp, F_OK) == 0) { logline("装机: 新分区就绪 %s", devp); n++; }
+    }
+    closedir(pd);
+    return n;
+}
+
 /* 安装介质可能是 iso9660（光驱 / dd 出来的 ISO），也可能是 vfat（GPT 安装盘镜像、
  * dd 出来的 U 盘 FAT 分区）。只认 iso9660 会把 arm64 的 GPT 安装盘当成"没有资产" ——
  * 实测那一步日志只有一串 "挂 /dev/vda2 失败 errno=19"，看不出是文件系统猜错。
@@ -3231,16 +3256,8 @@ int main(int argc, char **argv)
         }
         if (rc == 0) {
             sync(); sync();
-            DIR *bd = opendir("/sys/block");
-            struct dirent *be; int n1 = 0;
-            while (bd && (be = readdir(bd))) {
-                if (be->d_name[0] == '.') continue;
-                if (strstr(be->d_name, "1") == NULL && strncmp(be->d_name, "vd", 2) && strncmp(be->d_name, "sd", 2)) continue;
-                char p[96]; snprintf(p, sizeof(p), "/dev/%s1", be->d_name);
-                if (access(p, F_OK) == 0) { logline("装机: 新分区就绪 %s", p); n1++; }
-            }
-            if (bd) closedir(bd);
-            if (!n1) logline("装机: 内核没看到新分区（BLKRRPART 可能被占用）");
+            int n1 = tgt ? log_disk_parts(tgt) : 0;
+            if (!n1) logline("装机: 目标盘 %s 上还没看到分区节点（BLKRRPART 可能被占用）", tgt ? tgt : "(无)");
         }
         if (rc != 0 && rc != 2) {
             /* 装机失败（尤其是 auto 没找到硬盘：NVMe/USB 桥/RAID 都可能认不出来）时
