@@ -1886,8 +1886,8 @@ static void main_tool_prompt(char *out, size_t cap)
  * 0 表示没有 RUN，当前输出就是终答。 */
 static int main_tool_run(ui_state_t *s, const char *ans)
 {
-    char cmds[3][300];
-    int nc = tool_collect_runs(ans, cmds, 3);
+    char cmds[4][300];
+    int nc = tool_collect_runs(ans, cmds, 4);
     int ran = 0, dup = 0;
     for (int i = 0; i < nc; i++) {
         if (strlen(g_mt.ctx) + 400 >= sizeof(g_mt.ctx)) break;
@@ -1981,8 +1981,8 @@ static int main_tool_run(ui_state_t *s, const char *ans)
  * 正常终答（不带 RUN）不能再被这句旧提示盖住。 */
 static int main_tool_answer_wants_run(const char *ans)
 {
-    char cmds[3][300];
-    return tool_collect_runs(ans, cmds, 3) > 0;
+    char cmds[4][300];
+    return tool_collect_runs(ans, cmds, 4) > 0;
 }
 
 static ask_job_t g_ask;

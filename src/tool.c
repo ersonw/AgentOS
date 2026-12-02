@@ -133,6 +133,31 @@ tool_result_t *tool_sh(const char *cmd, char *out, size_t cap, long timeout_ms)
     return &g_tr;
 }
 
+/* 第 107 轮：1.5B 会把两条无参数内置命令塞进同一行 RUN，例如
+ * “RUN: /version /model\nRUN: uname -r”。原来整行被当成一条命令，/version
+ * 后面的 /model 直接丢掉，三件套只剩两项。只在“每个 token 都是独立无参数
+ * 内置命令”时拆行；df -h /、/sh /bin/date、/model 3 这类带参数命令保持原样。 */
+static int tool_simple_builtin(const char *s)
+{
+    static const char *names[] = {
+        "/version", "/model", "/apps", "/skill", "/tasks",
+        "/devices", "/bench", "/clear", "/kbd", NULL
+    };
+    if (!s || !*s) return 0;
+    for (int i = 0; names[i]; i++)
+        if (!strcmp(s, names[i])) return 1;
+    return 0;
+}
+
+static void tool_push_cmd(char cmd[][300], int *nc, int max, const char *s)
+{
+    if (!s || !*s || *nc >= max) return;
+    for (int i = 0; i < *nc; i++)
+        if (!strcmp(cmd[i], s)) return;
+    snprintf(cmd[*nc], 300, "%s", s);
+    (*nc)++;
+}
+
 /* 第九十六轮：RUN 行解析从 tasks.c 抽到这里。
  * 模型（qwen2.5-0.5b 实测）经常一口气给两条 RUN，只取第一条等于丢掉它想要的第二问；
  * 但同时执行多条也要去重，否则同一条命令会被跑两遍。
@@ -162,9 +187,29 @@ int tool_collect_runs(const char *ans, char cmd[][300], int max)
             while (cl && (cmd[nc][cl-1] == ' ' || cmd[nc][cl-1] == '\r')) cl--;
             cmd[nc][cl] = 0;
             if (cl) {
-                int dup = 0;
-                for (int i = 0; i < nc; i++) if (!strcmp(cmd[i], cmd[nc])) dup = 1;
-                if (!dup) nc++;
+                char one[300];
+                snprintf(one, sizeof(one), "%s", cmd[nc]);
+                char tmp[300];
+                snprintf(tmp, sizeof(tmp), "%s", one);
+                char *save = NULL;
+                char *tok = strtok_r(tmp, " \t", &save);
+                char *toks[3];
+                int nt = 0, all_simple = 1;
+                while (tok) {
+                    if (nt >= (int)(sizeof(toks) / sizeof(toks[0])) ||
+                        !tool_simple_builtin(tok)) {
+                        all_simple = 0;
+                        break;
+                    }
+                    toks[nt++] = tok;
+                    tok = strtok_r(NULL, " \t", &save);
+                }
+                if (all_simple && nt >= 2) {
+                    for (int t = 0; t < nt; t++)
+                        tool_push_cmd(cmd, &nc, max, toks[t]);
+                } else {
+                    tool_push_cmd(cmd, &nc, max, one);
+                }
             }
         }
         p = nl ? nl + 1 : NULL;
