@@ -89,8 +89,40 @@ int ui_hist_load(ui_state_t *s, const char *path)
     return got;
 }
 
+/* 第九十六轮：内部命令捕获。submit_turn 的斜杠分支全部通过 ui_hist_add 写结果，
+ * 这里加一个临时 sink，就能把同一份命令分发原样变成“工具输出”，不必再造一套命令实现。 */
+static char  *g_cap_out;
+static size_t g_cap_cap, g_cap_n;
+
+void ui_capture_begin(char *out, size_t cap)
+{
+    g_cap_out = out;
+    g_cap_cap = cap;
+    g_cap_n = 0;
+    if (out && cap) out[0] = 0;
+}
+
+size_t ui_capture_end(void)
+{
+    size_t n = g_cap_n;
+    g_cap_out = NULL;
+    g_cap_cap = 0;
+    g_cap_n = 0;
+    return n;
+}
+
 void ui_hist_add(ui_state_t *s, const char *text, uint32_t color)
 {
+    if (g_cap_out && g_cap_cap) {
+        size_t l = strlen(text);
+        if (g_cap_n + l + 1 < g_cap_cap) {
+            memcpy(g_cap_out + g_cap_n, text, l);
+            g_cap_n += l;
+            g_cap_out[g_cap_n++] = '\n';
+            g_cap_out[g_cap_n] = 0;
+        }
+        return;
+    }
     if (s->hist.n >= UI_MAXHIST) {           /* 环形覆盖，保留最近 */
         memmove(&s->hist.text[0][0], &s->hist.text[1][0], (UI_MAXHIST - 1) * sizeof(s->hist.text[0]));
         memmove(&s->hist.color[0], &s->hist.color[1], (UI_MAXHIST - 1) * sizeof(uint32_t));

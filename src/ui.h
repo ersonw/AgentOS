@@ -49,6 +49,11 @@ void ui_set_status(ui_state_t *s, const char *fmt, ...);
 void ui_hist_set_store(const char *path);
 int  ui_hist_load(ui_state_t *s, const char *path);
 
+/* 第九十六轮：agent 执行自身斜杠命令时，把 ui_hist_add 的输出截到缓冲区，
+ * 不污染真实对话历史；用于把 /version、/skill list 等结果喂回模型。 */
+void ui_capture_begin(char *out, size_t cap);
+size_t ui_capture_end(void);
+
 /* 渲染整帧到 fb（含状态栏、历史、输入区、候选条） */
 void ui_render(fb_t *fb, text_t *t, ui_state_t *s);
 /* 「发送」按钮矩形（与 draw_input 里的绘制保持同源）；返回 1 表示 (x,y) 命中 */

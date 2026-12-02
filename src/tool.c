@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <errno.h>
 #include <stdio.h>
 #include <signal.h>
@@ -58,7 +59,7 @@ tool_result_t *tool_sh(const char *cmd, char *out, size_t cap, long timeout_ms)
             const char *oldl = getenv("LD_LIBRARY_PATH");
             char np[900];
             snprintf(np, sizeof(np),
-                     "/var/agent/apps/bin:/opt/agentos/bin:/bin:/sbin:/usr/bin:/usr/sbin%s%s",
+                     "/var/agent/apps/bin:/opt/agentos/bin:/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin%s%s",
                      (oldp && *oldp) ? ":" : "", (oldp && *oldp) ? oldp : "");
             setenv("PATH", np, 1);
             char nl[700];
@@ -125,6 +126,40 @@ tool_result_t *tool_sh(const char *cmd, char *out, size_t cap, long timeout_ms)
     if (g_tr.rc == 127)   /* 第八十八轮：127 就是"找不到命令"，把 PATH 写进日志，别再靠猜 */
         logline("tool: 127 命令找不到（PATH=%s）", getenv("PATH") ? getenv("PATH") : "-");
     return &g_tr;
+}
+
+/* 第九十六轮：RUN 行解析从 tasks.c 抽到这里。
+ * 模型（qwen2.5-0.5b 实测）经常一口气给两条 RUN，只取第一条等于丢掉它想要的第二问；
+ * 但同时执行多条也要去重，否则同一条命令会被跑两遍。 */
+int tool_collect_runs(const char *ans, char cmd[][300], int max)
+{
+    int nc = 0;
+    const char *p = ans;
+    while (p && *p && nc < max) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        size_t skip = 0;
+        while (skip < len && (p[skip] == ' ' || p[skip] == '\t')) skip++;
+        if (len - skip >= 4 && !strncasecmp(p + skip, "RUN:", 4)) {
+            const char *q = p + skip + 4;
+            while (q < p + len && (*q == ' ' || *q == '\t' || *q == '`')) q++;
+            size_t cl = 0;
+            while (q < p + len && cl + 1 < 300) {
+                char c = *q++;
+                if (c == '`') break;
+                cmd[nc][cl++] = c;
+            }
+            while (cl && (cmd[nc][cl-1] == ' ' || cmd[nc][cl-1] == '\r')) cl--;
+            cmd[nc][cl] = 0;
+            if (cl) {
+                int dup = 0;
+                for (int i = 0; i < nc; i++) if (!strcmp(cmd[i], cmd[nc])) dup = 1;
+                if (!dup) nc++;
+            }
+        }
+        p = nl ? nl + 1 : NULL;
+    }
+    return nc;
 }
 
 void tool_line(char *s)

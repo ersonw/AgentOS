@@ -348,6 +348,7 @@ typedef struct {
 } skill_builtin_t;
 
 static const skill_builtin_t g_skill_builtins[] = {
+    {"help",     "显示内置命令与用法"},
     {"sh",       "执行任意 shell 命令：/sh <cmd>"},
     {"apps",     "列出已装应用与入口"},
     {"git",      "从 GitHub 拉源码并编译/解包"},
@@ -464,17 +465,15 @@ int skills_probe(const char *name, char *out, size_t cap)
     return 0;
 }
 
-/* 常见 shell 内建命令不探测：它们没有 --help，探测会刷一堆无关 skill */
+/* 真正的 shell 内建命令不探测：它们没有 --help，探测只会刷无关 skill。
+ * 第九十六轮把 ls/cat/grep 等外部命令从这里移走——用户要求“首次调用没有说明
+ * 也要探测”，这些命令都有 --help，不能因为“常用”就跳过建 skill。 */
 static int skill_is_shell_builtin(const char *n)
 {
     static const char *list[] = {
         "cd","echo","export","set","unset","test","true","false","read","printf",
         "exec","exit","return","shift","ulimit","umask","wait","trap","eval","source",
         ".",":","alias","unalias","type","command","hash","jobs","fg","bg","pwd","let",
-        "ls","cat","cp","mv","rm","mkdir","rmdir","ln","chmod","chown","touch","df","du",
-        "mount","umount","ps","kill","sleep","date","grep","sed","awk","cut","tr","head",
-        "tail","wc","sort","uniq","tar","gzip","gunzip","zcat","wget","nc","ping","ip",
-        "ifconfig","route","hostname","free","uptime","dmesg","sync","reboot","poweroff",
         NULL
     };
     for (int i = 0; list[i]; i++) if (!strcmp(list[i], n)) return 1;
@@ -484,23 +483,31 @@ static int skill_is_shell_builtin(const char *n)
 static int skill_command_exists(const char *n)
 {
     if (strchr(n, '/')) return access(n, X_OK) == 0;
-    char p[512];
-    const char *dirs[] = { NULL, "/opt/agentos/bin", "/bin", "/usr/bin", "/sbin", "/usr/sbin" };
-    dirs[0] = NULL;
-    for (int i = 0; i < 6; i++) {
-        const char *d = i ? dirs[i] : NULL;
-        if (i == 0) {
-            snprintf(p, sizeof(p), "%s/bin/%s", apps_root(), n);
-        } else {
-            snprintf(p, sizeof(p), "%s/%s", d, n);
+    char probe[512];
+    snprintf(probe, sizeof(probe), "%s/bin/%s", apps_root(), n);
+    if (access(probe, X_OK) == 0) return 1;
+    if (access("/opt/agentos/bin", F_OK) == 0) {
+        snprintf(probe, sizeof(probe), "/opt/agentos/bin/%s", n);
+        if (access(probe, X_OK) == 0) return 1;
+    }
+    /* PATH 里的命令一律认：/usr/local/bin、/opt/...、用户自己装的目录
+     * 不一定在旧版写死的几个目录里，漏掉会让 agent 误判“命令不存在”而不建 skill。 */
+    const char *path = getenv("PATH");
+    if (path) {
+        char copy[900], *save = NULL;
+        snprintf(copy, sizeof(copy), "%s", path);
+        for (char *d = strtok_r(copy, ":", &save); d; d = strtok_r(NULL, ":", &save)) {
+            if (!d[0]) d = "/";
+            snprintf(probe, sizeof(probe), "%s/%s", d, n);
+            if (access(probe, X_OK) == 0) return 1;
         }
-        if (access(p, X_OK) == 0) return 1;
     }
     return 0;
 }
 
 int skills_ensure(const char *cmd, char *out, size_t cap)
 {
+    if (out && cap) out[0] = 0;
     if (!cmd) return -1;
     const char *p = cmd;
     while (*p == ' ' || *p == '\t') p++;
@@ -508,9 +515,23 @@ int skills_ensure(const char *cmd, char *out, size_t cap)
     while (*p && *p != ' ' && *p != '\t' && *p != '\n' && l + 1 < sizeof(n)) n[l++] = *p++;
     n[l] = 0;
     if (!n[0]) return -1;
-    if (skill_builtin_find(n) || skill_is_shell_builtin(n)) return 0;
+
+    /* 内部命令以 / 开头；/usr/bin/ls 也以 / 开头，但第一个 token 里还有第二根斜杠，
+     * 那是绝对路径，不能剥成 "usr/bin/ls" 去查内置表。 */
+    const char *lookup = n;
+    if (n[0] == '/' && !strchr(n + 1, '/')) lookup = n + 1;
+
+    const skill_builtin_t *b = skill_builtin_find(lookup);
+    if (b) {
+        char sp[512];
+        if (skill_path(lookup, sp, sizeof(sp)) == 0 && access(sp, R_OK) == 0) return 0;
+        /* 内置命令第一次被 agent 调用时，把它的真实说明落成 skill 文件：
+         * /skill show version 之后就能直接读到，不用再猜。 */
+        return skills_probe(lookup, out, cap);
+    }
+    if (skill_is_shell_builtin(lookup)) return 0;
     char sp[512];
-    if (skill_path(n, sp, sizeof(sp)) == 0 && access(sp, R_OK) == 0) return 0;
+    if (skill_path(lookup, sp, sizeof(sp)) == 0 && access(sp, R_OK) == 0) return 0;
     if (!skill_command_exists(n)) return -1;   /* 命令本身不存在，不能凭空造 skill */
     return skills_probe(n, out, cap);
 }

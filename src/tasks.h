@@ -61,4 +61,11 @@ int  task_restore(ui_state_t *s, const char *model, int threads, long wait_ms);
 extern int g_engine_in_child;
 const char *task_child_reqpath(void);       /* 子进程里返回 <base>/tN/restart.req 的路径 */
 int  task_child_write_req(void);            /* 写 restart.req；成功 0 */
+
+/* 第九十六轮：把“agent 自身的斜杠命令”接进子 agent 的工具循环。
+ * PID1 在进入交互前注册一个执行器；task_spawn fork 后子进程继承这个函数指针，
+ * 于是子 agent 的 RUN: /version 和 RUN: /skill list 不再被当成 shell 命令而失败。 */
+typedef int (*agent_cmd_exec_fn)(const char *cmd, char *out, size_t cap);
+void task_set_cmd_exec(agent_cmd_exec_fn fn);
+
 #endif

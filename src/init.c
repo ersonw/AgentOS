@@ -1610,8 +1610,122 @@ static void render_answer(ui_state_t *s, const char *A)
     }
 }
 
-/* 第六十六轮：异步问答的状态。ask 子进程在跑时 g_ask_busy=1，主循环每轮 poll 一次，
- * 这样 UI 线程不再被 HTTP 请求钉住 —— Ctrl+C 才有机会真的把这一轮打断。 */
+/* ---------- 第九十六轮：主对话自动工具循环 ----------
+ * 第九十五轮只把技能清单做出来了，主对话仍然“问一句、答一句”：模型即使写了
+ * RUN: 也没人执行。这里把 /task 子 agent 已经验证过的“RUN → 执行 → 再问”搬到
+ * 前台，并让内置斜杠命令走同一条执行器，而不是只把命令名写进提示词。
+ */
+#define MAIN_TOOL_ROUNDS 4
+#define MAIN_TOOL_CTX    1600
+#define MAIN_TOOL_OUT    900
+#define MAIN_TOOL_PROMPT 3200
+
+typedef struct {
+    int  active;
+    char base[256];
+    char ctx[MAIN_TOOL_CTX];
+    int  round;
+    int  tools;
+    char model[320];
+    int  threads;
+    long ask_ms;
+    char sys[900];
+} main_tool_t;
+
+static main_tool_t g_mt;
+
+static int agent_internal_exec(ui_state_t *s, const char *cmd, char *out, size_t cap);
+static int agent_exec_one(ui_state_t *s, const char *cmd, char *out, size_t cap,
+                          long timeout_ms, long *ms, int *truncated, int *internal);
+
+/* 与 tasks.c 同一判定：/skill 是内置命令，/usr/bin/ls 是绝对路径外部命令。
+ * 只看首字符会把绝对路径全部误送进内置分发。 */
+static int agent_is_internal_cmd(const char *cmd)
+{
+    if (!cmd) return 0;
+    while (*cmd == ' ' || *cmd == '\t') cmd++;
+    if (*cmd != '/') return 0;
+    for (cmd++; *cmd && *cmd != ' ' && *cmd != '\t' && *cmd != '\n'; cmd++)
+        if (*cmd == '/') return 0;
+    return 1;
+}
+
+static void main_tool_begin(const char *q, const char *model, int threads, long ask_ms)
+{
+    memset(&g_mt, 0, sizeof(g_mt));
+    g_mt.active = 1;
+    snprintf(g_mt.base, sizeof(g_mt.base), "%s", q ? q : "");
+    snprintf(g_mt.model, sizeof(g_mt.model), "%s", model ? model : "");
+    g_mt.threads = threads;
+    g_mt.ask_ms = ask_ms;
+    char cat[600];
+    skills_catalog(cat, sizeof(cat));
+    snprintf(g_mt.sys, sizeof(g_mt.sys),
+             "可执行命令。需系统信息时只输出 RUN: <命令>，最多3条；收到结果再答。"
+             "内置/命令和应用命令都可 RUN。技能：%s", cat);
+#ifdef AGO_DEBUG_MAIN_TOOL
+    logline("main tool begin q=%.80s sys=%.200s", g_mt.base, g_mt.sys);
+#endif
+}
+
+static void main_tool_prompt(char *out, size_t cap)
+{
+    if (g_mt.round == 0)
+        snprintf(out, cap, "%s\n问题：%s", g_mt.sys, g_mt.base);
+    else
+        snprintf(out, cap,
+                 "%s\n问题：%s\n已执行工具结果：\n%s\n请根据以上结果给出最终答复，不要再说 RUN。",
+                 g_mt.sys, g_mt.base, g_mt.ctx);
+    out[cap - 1] = 0;
+}
+
+/* 执行模型要的 RUN，把结果塞进上下文，并给用户留一行可核对记录。
+ * 返回实际执行的命令条数；没有 RUN 返回 0。 */
+static int main_tool_run(ui_state_t *s, const char *ans)
+{
+    char cmds[3][300];
+    int nc = tool_collect_runs(ans, cmds, 3);
+    int ran = 0;
+    for (int i = 0; i < nc; i++) {
+        if (strlen(g_mt.ctx) + 400 >= sizeof(g_mt.ctx)) break;
+        char line[420];
+        snprintf(line, sizeof(line), "AI> RUN: %.240s", cmds[i]);
+        ui_hist_add(s, line, C_ACCENT);
+
+        char out[MAIN_TOOL_OUT]; out[0] = 0;
+        long ms = 0; int trunc = 0, internal = 0;
+        int rc = agent_exec_one(s, cmds[i], out, sizeof(out), 60000, &ms, &trunc, &internal);
+        if (trunc) {
+            size_t l = strlen(out);
+            if (l + 24 < sizeof(out)) snprintf(out + l, sizeof(out) - l, "\n…（输出截断）");
+        }
+
+        char first[260] = "（无输出）";
+        if (out[0]) {
+            const char *p = out;
+            while (*p == '\n' || *p == ' ') p++;
+            size_t l = 0;
+            while (p[l] && p[l] != '\n' && l + 1 < sizeof(first)) { first[l] = p[l]; l++; }
+            first[l] = 0;
+            if (!first[0]) snprintf(first, sizeof(first), "（无输出）");
+        }
+        snprintf(line, sizeof(line), "AI> 工具%s rc=%d %ldms：%.180s",
+                 internal ? "(内置)" : "", rc, ms, first);
+        ui_hist_add(s, line, rc == 0 ? C_TEXT : C_WARN);
+
+        snprintf(g_mt.ctx + strlen(g_mt.ctx), sizeof(g_mt.ctx) - strlen(g_mt.ctx),
+                 "[工具 #%d] $ %s\n退出码=%d 耗时=%ldms%s\n%.*s\n",
+                 ++g_mt.tools, cmds[i], rc, ms, trunc ? "（输出已截断）" : "",
+                 (int)MAIN_TOOL_OUT / 2, out);
+        logline("main agent RUN %s rc=%d %ldms internal=%d out=%.100s",
+                cmds[i], rc, ms, internal, first);
+        ran++;
+    }
+    if (ran) g_mt.round++;
+    return ran;
+}
+
+
 static ask_job_t g_ask;
 static int  g_ask_busy = 0;
 
@@ -1717,9 +1831,34 @@ static int ask_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     if (g_ask.ctx_tokens > 0) s->ctx_used = (int)g_ask.ctx_tokens;
     s->ctx_total = engine_ctx_total();
     if (r < 0) {
+        g_mt.active = 0;
         ui_hist_add(s, "AI> 问答子进程异常（看串口 engine 行）", C_WARN);
     } else {
         logline("chat done bytes=%zu dt=%ldms text=%.60s", strlen(A), dt, A);
+        /* 第九十六轮：先看模型是不是要工具。还有轮次就执行、带着结果再问；
+         * 没有 RUN 或轮次用完才把这段当终答画出来。 */
+        if (g_mt.active && g_mt.round + 1 < MAIN_TOOL_ROUNDS) {
+            int ran = main_tool_run(s, A);
+            if (ran > 0) {
+                char qbuf[MAIN_TOOL_PROMPT];
+                main_tool_prompt(qbuf, sizeof(qbuf));
+                int rc = engine_ask_start(&g_ep, g_mt.model, qbuf, 96,
+                                          g_mt.threads, &g_ask, g_mt.ask_ms);
+                logline("main tool round %d -> 再问（%d 条，结果 %zu 字节）rc=%d",
+                        g_mt.round, ran, strlen(g_mt.ctx), rc);
+                if (rc == 0) {
+                    g_ask_busy = 1;
+                    s->busy = 1;
+                    ui_set_status(s, "工具完成，继续推理…（Ctrl+C 中断）");
+                    if (have_font) ui_render(fb, tx, s);
+                    return 1;
+                }
+                ui_hist_add(s, "AI> 工具已执行，但后续推理起不来（看串口）", C_WARN);
+            }
+        }
+        if (g_mt.active && g_mt.round + 1 >= MAIN_TOOL_ROUNDS)
+            ui_hist_add(s, "AI> （已到工具轮上限，上面这段未再执行）", C_DIM);
+        g_mt.active = 0;
         render_answer(s, A);
         backend_note_ready(s);
         vram_refresh(s);
@@ -2239,6 +2378,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
             } else if (!strncmp(p, "retry ", 6)) {
                 const char *np = p + 6; while (*np == ' ' || *np == 't') np++;
                 int id = atoi(np);
+                if (!g_ep_ready && remote_current()) { g_ep_ready = 1; logline("/task 使用远端 provider，跳过本地引擎"); }
                 if (!g_ep_ready) {
                     char model[320];
                     if (first_model(model, sizeof(model))) {
@@ -2263,6 +2403,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 if (!first_model(model, sizeof(model))) ui_hist_add(s, "AI> 缺模型，先 /pull", C_WARN);
                 else {
                     /* 子 agent 只连已就绪的引擎；没起过就先起一次，避免多个子进程同时抢端口 */
+                    if (!g_ep_ready && remote_current()) { g_ep_ready = 1; logline("/task 使用远端 provider，跳过本地引擎"); }
                     if (!g_ep_ready) {
                         if (engine_start(&g_ep, model, threads, 120000) == 0) g_ep_ready = 1;
                         else logline("/task 引擎起不来 status=%d", engine_reap(&g_ep));
@@ -2343,7 +2484,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 logline("bench dt=%ldms", dt);
             }
         } else {
-            ui_hist_add(s, "AI> 可用命令：/model [/n]  /pull <url>  /git <repo>  /gh <repo> [资产]  /apps  /skill  /provider  /version  /update [/apply]  /timer  /every  /sched  /mcp  /cdp  /sh  /memory  /recall  /devices  /kbd  /clip  /bench  /clear", C_WARN);
+            ui_hist_add(s, "AI> 可用命令：/help  /model [/n]  /pull <url>  /git <repo>  /gh <repo> [资产]  /apps  /skill  /provider  /version  /update [/apply]  /timer  /every  /sched  /mcp  /cdp  /sh  /memory  /recall  /devices  /kbd  /clip  /bench  /clear", C_WARN);
         }
         s->busy = 0;
         ui_set_status(s, "就绪");
@@ -2362,6 +2503,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     s->pinyin[0] = 0;
     s->ncand = 0;
     s->busy = 1;
+    g_mt.active = 0;                  /* 新一轮：清掉上一轮可能残留的工具上下文 */
     ui_set_status(s, "推理中…");
     if (have_font) ui_render(fb, tx, s);
 
@@ -2389,6 +2531,13 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     }
 
     logline("submit_turn enter model=%s", model);
+    /* 远端 provider 已启用时不要为了“本地兜底”先把 1.1G 模型装进 TCG：
+     * engine_ask 的 remote 分支直接发 HTTP，本地引擎只会在远端失败时才需要。
+     * 把 g_ep_ready 置 1 只是跳过本段本地装载，engine_ask 仍会在真正回退时自己拉起。 */
+    if (remote_current()) {
+        g_ep_ready = 1;
+        logline("submit_turn 使用远端 provider=%s，跳过本地引擎装载", remote_current());
+    }
     engine_set_logger(eng_log_bridge);   /* 引擎日志并进串口，真机上唯一可见窗口 */
     long wait_ms = 120000;
     const char *w = getenv("AGO_ENGINE_WAIT");
@@ -2516,10 +2665,14 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     long t0 = (long)ETICK();
     /* 第六十六轮：交互式路径改成子进程问答（use_async 在上面装载那步就算好，第六十七轮） */
     if (use_async) {
-        int rc = engine_ask_start(&g_ep, model, q, 96, 4, &g_ask, ask_ms);
+        main_tool_begin(q, model, 4, ask_ms);
+        char qbuf[MAIN_TOOL_PROMPT];
+        main_tool_prompt(qbuf, sizeof(qbuf));
+        int rc = engine_ask_start(&g_ep, model, qbuf, 96, 4, &g_ask, ask_ms);
         logline("ask 异步启动 q=\"%s\" wait=%ldms rc=%d", q, wait_ms, rc);
         free(A);
         if (rc != 0) {
+            g_mt.active = 0;
             ui_hist_add(s, "AI> 问答子进程起不来（看串口 engine 行）", C_WARN);
             s->busy = 0; ui_set_status(s, "引擎失败");
             if (have_font) ui_render(fb, tx, s);
@@ -2530,16 +2683,106 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
         if (have_font) ui_render(fb, tx, s);
         return;
     }
-    engine_ask(&g_ep, model, q, 96, 4, A, ACAP, wait_ms);
-    logline("ask q=\"%s\" wait=%ldms", q, wait_ms);
+    /* 同步/串口路径：AGO_ASK_SYNC 下仍然要工作，只是工具执行会阻塞主线程。
+     * 与异步路径共用 main_tool_*，保证两条路的 RUN 语义完全一样。 */
+    main_tool_begin(q, model, 4, ask_ms);
+    for (int round = 0; round < MAIN_TOOL_ROUNDS; round++) {
+        char qbuf[MAIN_TOOL_PROMPT];
+        main_tool_prompt(qbuf, sizeof(qbuf));
+        int n = engine_ask(&g_ep, model, qbuf, 96, 4, A, ACAP, ask_ms);
+        logline("ask q=\"%s\" wait=%ldms", q, wait_ms);
+        if (n <= 0) break;
+        logline("chat done bytes=%zu text=%.60s", strlen(A), A);
+        if (g_mt.round + 1 < MAIN_TOOL_ROUNDS) {
+            int ran = main_tool_run(s, A);
+            if (ran > 0) {
+                logline("main tool sync round %d -> 继续（%d 条）", g_mt.round, ran);
+                continue;
+            }
+        }
+        if (g_mt.round + 1 >= MAIN_TOOL_ROUNDS)
+            ui_hist_add(s, "AI> （已到工具轮上限，上面这段未再执行）", C_DIM);
+        break;
+    }
+    g_mt.active = 0;
     long dt = (long)ETICK() - t0;
-    logline("chat done bytes=%zu dt=%ldms text=%.60s", strlen(A), dt, A);
     render_answer(s, A);
     free(A);
     backend_note_ready(s);
     s->busy = 0;
     ui_set_status(s, "就绪 - %ld ms", dt);
     if (have_font) ui_render(fb, tx, s);
+}
+
+/* ---------- 第九十六轮：内置命令变成可执行工具 ----------
+ * 不另写一套 /version、/skill 的实现：submit_turn 的斜杠分支本来就是完整的命令分发，
+ * 这里用 ui_capture 临时把 ui_hist_add 的输出接到缓冲区，执行一次原生命令，
+ * 再把结果返回给模型。这样新增/修改一个斜杠命令，主对话和子 agent 自动同时获得。
+ */
+static ui_state_t *g_cmd_ui;
+
+static int agent_internal_exec(ui_state_t *s, const char *cmd, char *out, size_t cap)
+{
+    if (!s || !cmd || cmd[0] != '/') return -1;
+    char save_input[sizeof(s->input)];
+    char save_pinyin[sizeof(s->pinyin)];
+    char save_status[sizeof(s->status)];
+    int save_icur = s->icur, save_ncand = s->ncand, save_sel = s->sel;
+    int save_busy = s->busy, save_scroll = s->hist.scroll;
+    snprintf(save_input, sizeof(save_input), "%s", s->input);
+    snprintf(save_pinyin, sizeof(save_pinyin), "%s", s->pinyin);
+    snprintf(save_status, sizeof(save_status), "%s", s->status);
+
+    ui_capture_begin(out, cap);
+    s->input[0] = 0;
+    snprintf(s->input, sizeof(s->input), "%s", cmd);
+    s->icur = (int)strlen(s->input);
+    s->pinyin[0] = 0; s->ncand = 0;
+    s->busy = 0;
+    submit_turn(s, NULL, NULL, 0);
+    size_t n = ui_capture_end();
+
+    /* 捕获的第一行是 submit_turn 写下的 "你> /cmd"，工具结果从下一行开始 */
+    if (n && out[0]) {
+        char *nl = strchr(out, '\n');
+        if (nl) memmove(out, nl + 1, strlen(nl + 1) + 1);
+        else out[0] = 0;
+    }
+    out[cap ? cap - 1 : 0] = 0;
+
+    snprintf(s->input, sizeof(s->input), "%s", save_input);
+    snprintf(s->pinyin, sizeof(s->pinyin), "%s", save_pinyin);
+    snprintf(s->status, sizeof(s->status), "%s", save_status);
+    s->icur = save_icur; s->ncand = save_ncand; s->sel = save_sel;
+    s->busy = save_busy; s->hist.scroll = save_scroll;
+    return 0;
+}
+
+static int agent_exec_one(ui_state_t *s, const char *cmd, char *out, size_t cap,
+                          long timeout_ms, long *ms, int *truncated, int *internal)
+{
+    *internal = agent_is_internal_cmd(cmd);
+    char pbuf[800];
+    if (skills_ensure(cmd, pbuf, sizeof(pbuf)) == 0 && pbuf[0])
+        logline("main agent skill：%.120s", pbuf);
+
+    if (*internal) {
+        long t0 = (long)ETICK();
+        int rc = agent_internal_exec(s, cmd, out, cap);
+        *ms = (long)ETICK() - t0;
+        *truncated = 0;
+        return rc;
+    }
+    tool_result_t *r = tool_sh(cmd, out, cap, timeout_ms);
+    *ms = r->ms;
+    *truncated = r->truncated;
+    return r->rc;
+}
+
+/* 子 agent fork 后继承这个指针；它指向父进程栈上的 ui 状态，fork 后是 COW 副本，地址仍有效。 */
+static int agent_internal_exec_global(const char *cmd, char *out, size_t cap)
+{
+    return agent_internal_exec(g_cmd_ui, cmd, out, cap);
 }
 
 /* 第六十轮：key_dispatch 只拿到键码，Shift 状态由轮询侧在弹出该键时记录下来 */
@@ -2630,6 +2873,7 @@ static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *t
             if (g_ask_busy) {                 /* 第六十六轮：真的把这一轮推理打断 */
                 engine_ask_cancel(&g_ask);
                 g_ask_busy = 0;
+                g_mt.active = 0;
                 s->busy = 0;
                 ui_hist_add(s, "AI> 已中断（Ctrl+C，本轮生成作废）", C_WARN);
                 ui_set_status(s, "就绪");
@@ -3014,6 +3258,8 @@ int main(int argc, char **argv)
     }
     snprintf(ui.backend, sizeof(ui.backend), "%s", nb ? backends : "-");
     apps_ensure();   /* 应用目录 + PATH（/var/agent 可写时落盘，否则 /tmp） */
+    g_cmd_ui = &ui;
+    task_set_cmd_exec(agent_internal_exec_global);   /* 子 agent 也能 RUN 内置 /命令 */
     { int np = remote_init(); logline("remote: 配置里 %d 个平台，当前=%s", np, remote_current() ? remote_current() : "本地"); }
     sched_init();
     mcp_init();

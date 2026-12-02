@@ -23,6 +23,11 @@ typedef struct {
  * 不要在多线程里同时调（单进程单次执行足够；子 agent 各自在独立进程里）。 */
 tool_result_t *tool_sh(const char *cmd, char *out, size_t cap, long timeout_ms);
 
+/* 第九十六轮：主对话与子 agent 共用同一套 RUN 解析。
+ * 从模型回复里收集独立成行的 "RUN: <命令>"（一次最多 max 条，去重），返回条数。
+ * 这样“模型要工具”只有一个口径，不会主对话能跑、子 agent 又退回旧实现。 */
+int tool_collect_runs(const char *ans, char cmd[][300], int max);
+
 /* 把命令里出现的 bad 字符（\n \t）压成空格，便于写进 meta/registry 单行字段 */
 void tool_line(char *s);
 

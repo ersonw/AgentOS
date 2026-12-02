@@ -79,41 +79,47 @@ int task_running(void)
 
 static const char *TASK_SYS =
     "你可以执行系统命令。规则：\n"
-    "1) 需要系统信息时，只输出一行：RUN: <一条 shell 命令>\n"
-    "2) 收到执行结果后直接给最终答复，不要再说 RUN。\n";
+    "1) 需要系统信息时，只输出一行：RUN: <一条命令>\n"
+    "2) 内置 /命令和应用命令都能这样调用；收到结果后直接给最终答复，不要再说 RUN。\n";
 
-/* 从模型回复里收集 "RUN: xxx" 行（一次最多 max 条，去重）：
- * 模型（实测 qwen2.5-0.5b）经常一口气给两条 RUN，只取第一条等于丢掉它想要的第二问。 */
-static int task_collect_runs(const char *ans, char cmd[][300], int max)
+static agent_cmd_exec_fn g_cmd_exec;
+
+void task_set_cmd_exec(agent_cmd_exec_fn fn) { g_cmd_exec = fn; }
+
+/* /skill 是 agent 自身命令；/usr/bin/ls 是绝对路径的外部命令。
+ * 用“第一个 token 里还有没有第二个 /”区分，单靠首字符会把所有绝对路径都误判。 */
+static int task_is_internal_cmd(const char *cmd)
 {
-    int nc = 0;
-    const char *p = ans;
-    while (p && *p && nc < max) {
-        const char *nl = strchr(p, '\n');
-        size_t len = nl ? (size_t)(nl - p) : strlen(p);
-        size_t skip = 0;
-        while (skip < len && (p[skip] == ' ' || p[skip] == '\t')) skip++;
-        if (len - skip >= 4 && !strncasecmp(p + skip, "RUN:", 4)) {
-            const char *q = p + skip + 4;
-            while (q < p + len && (*q == ' ' || *q == '\t' || *q == '`')) q++;
-            size_t cl = 0;
-            while (q < p + len && cl + 1 < 300) {
-                char c = *q++;
-                if (c == '`') break;
-                cmd[nc][cl++] = c;
-            }
-            while (cl && (cmd[nc][cl-1] == ' ' || cmd[nc][cl-1] == '\r')) cl--;
-            cmd[nc][cl] = 0;
-            if (cl) {
-                int dup = 0;
-                for (int i = 0; i < nc; i++) if (!strcmp(cmd[i], cmd[nc])) dup = 1;
-                if (!dup) nc++;
-            }
-        }
-        p = nl ? nl + 1 : NULL;
-    }
-    return nc;
+    if (!cmd) return 0;
+    while (*cmd == ' ' || *cmd == '\t') cmd++;
+    if (*cmd != '/') return 0;
+    for (cmd++; *cmd && *cmd != ' ' && *cmd != '\t' && *cmd != '\n'; cmd++)
+        if (*cmd == '/') return 0;
+    return 1;
 }
+
+/* 子 agent 的工具执行：内置斜杠命令走 PID1 注册的执行器，其余走 tool_sh。 */
+static int task_exec_tool(const char *cmd, char *out, size_t cap, long timeout_ms,
+                          long *ms, int *truncated, int id)
+{
+    char pbuf[800];
+    if (skills_ensure(cmd, pbuf, sizeof(pbuf)) == 0 && pbuf[0])
+        logline("子 agent t%d skill：%.120s", id, pbuf);
+    if (task_is_internal_cmd(cmd) && g_cmd_exec) {
+        long t0 = (long)ETICK();
+        int rc = g_cmd_exec(cmd, out, cap);
+        *ms = (long)ETICK() - t0;
+        *truncated = 0;
+        return rc;
+    }
+    tool_result_t *r = tool_sh(cmd, out, cap, timeout_ms);
+    *ms = r->ms;
+    *truncated = r->truncated;
+    return r->rc;
+}
+
+
+/* 从模型回复里收集 RUN 行的实现已抽到 tool.c（主对话和子 agent 共用）。 */
 
 /* 子 agent 主循环：预执行 !命令 → 多轮 engine_ask（带 RUN 工具轮）→ 写 out.txt/trace.txt。
  * 返回最终答复字节数；引擎要求重启时返回 -2（调用方以退出码 3 结束）。 */
@@ -138,8 +144,8 @@ static int task_child_agent(const char *prompt, const char *model, int threads, 
     skills_catalog(cat, sizeof(cat));
     snprintf(sys, sizeof(sys),
              "%s\n可用技能（应用即技能）：%s\n"
-             "内置斜杠命令只列出说明、不能直接 RUN；应用/可执行命令一律 RUN: <命令>。\n"
-             "第一次用到没有 skill 说明的命令时，先 RUN: <命令> --help，系统会把它写成 skill。",
+             "内置斜杠命令与应用/可执行命令都直接 RUN: <命令>；"
+             "第一次遇到没有 skill 说明的命令，先 RUN: <命令> --help 探测，系统会把它写成 skill。",
              TASK_SYS, cat);
 
     const char *question = prompt;
@@ -151,17 +157,15 @@ static int task_child_agent(const char *prompt, const char *model, int threads, 
         size_t n = sep ? (size_t)(sep - prompt - 1) : strlen(prompt + 1);
         if (n >= sizeof(cmd)) n = sizeof(cmd) - 1;
         memcpy(cmd, prompt + 1, n); cmd[n] = 0;
-        char pbuf[800];
-        if (skills_ensure(cmd, pbuf, sizeof(pbuf)) == 0 && pbuf[0])
-            logline("子 agent t%d skill：%.120s", id, pbuf);
-        tool_result_t *r = tool_sh(cmd, tbuf, 1800, 30000);
+        long ms = 0; int trunc = 0;
+        int rc = task_exec_tool(cmd, tbuf, 1800, 30000, &ms, &trunc, id);
         snprintf(ctx + strlen(ctx), TASK_CTX_CAP - strlen(ctx),
                  "[工具 #%d] $ %s\n退出码=%d 耗时=%ldms%s\n%.*s\n",
-                 ++tools, cmd, r->rc, r->ms, r->truncated ? "（输出已截断）" : "",
+                 ++tools, cmd, rc, ms, trunc ? "（输出已截断）" : "",
                  TASK_TOOL_CAP, tbuf);
-        if (tr) fprintf(tr, "== 预执行 $ %s (rc=%d %ldms)\n%.*s\n", cmd, r->rc, r->ms, 1800, tbuf);
+        if (tr) fprintf(tr, "== 预执行 $ %s (rc=%d %ldms)\n%.*s\n", cmd, rc, ms, 1800, tbuf);
         question = sep ? sep + 4 : "(只执行命令，然后简述结果)";
-        logline("子 agent t%d 预执行 $%.120s rc=%d %ldms", id, cmd, r->rc, r->ms);
+        logline("子 agent t%d 预执行 $%.120s rc=%d %ldms", id, cmd, rc, ms);
     }
 
     int n = -1;
@@ -184,20 +188,18 @@ static int task_child_agent(const char *prompt, const char *model, int threads, 
         if (tr) fprintf(tr, "== 第%d轮答复（%d 字节）\n%s\n", round + 1, n, ans);
 
         char cmds[3][300];
-        int nc = (round + 1 < TASK_TOOL_ROUNDS) ? task_collect_runs(ans, cmds, 3) : 0;
+        int nc = (round + 1 < TASK_TOOL_ROUNDS) ? tool_collect_runs(ans, cmds, 3) : 0;
         if (nc > 0) {
             for (int ci = 0; ci < nc; ci++) {
                 if (strlen(ctx) + 400 > TASK_CTX_CAP) break;   /* 上下文满了就别再塞，免得撑爆引擎 */
-                char pbuf[800];
-                if (skills_ensure(cmds[ci], pbuf, sizeof(pbuf)) == 0 && pbuf[0])
-                    logline("子 agent t%d skill：%.120s", id, pbuf);
-                tool_result_t *r = tool_sh(cmds[ci], tbuf, 1800, 30000);
+                long ms = 0; int trunc = 0;
+                int rc = task_exec_tool(cmds[ci], tbuf, 1800, 30000, &ms, &trunc, id);
                 snprintf(ctx + strlen(ctx), TASK_CTX_CAP - strlen(ctx),
                          "[工具 #%d] $ %s\n退出码=%d 耗时=%ldms%s\n%.*s\n",
-                         ++tools, cmds[ci], r->rc, r->ms, r->truncated ? "（输出已截断）" : "",
+                         ++tools, cmds[ci], rc, ms, trunc ? "（输出已截断）" : "",
                          TASK_TOOL_CAP, tbuf);
-                if (tr) fprintf(tr, "== 执行 $ %s (rc=%d %ldms)\n%.*s\n", cmds[ci], r->rc, r->ms, 1800, tbuf);
-                logline("子 agent t%d 第%d轮要求 RUN，执行 $%.120s rc=%d %ldms", id, round + 1, cmds[ci], r->rc, r->ms);
+                if (tr) fprintf(tr, "== 执行 $ %s (rc=%d %ldms)\n%.*s\n", cmds[ci], rc, ms, 1800, tbuf);
+                logline("子 agent t%d 第%d轮要求 RUN，执行 $%.120s rc=%d %ldms", id, round + 1, cmds[ci], rc, ms);
             }
             continue;
         }
