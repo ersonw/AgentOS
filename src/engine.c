@@ -663,10 +663,14 @@ static void sse_feed_line(sse_state_t *st, char *line, long now_ms)
 int engine_ask(eng_proc_t *ep, const char *model, const char *prompt,
                int n_predict, int threads, char *out, size_t cap, long timeout_ms)
 {
+    /* timeout_ms<=0 是交互式的"不设总时限"：GUI 可一直等首 token，
+     * 用户按 Ctrl+C 中断；远端 HTTP 仍有自己的连接上限，不能被 0 变成 10 s。 */
+    int no_deadline = timeout_ms <= 0;
     /* 用户选了远端平台（/provider use 某平台）时不碰本地引擎：
      * 这是"本机算不动就上云"的开关，切换点只有一个，不做魔改式并存。 */
     if (remote_current()) {
-        int n = remote_ask(prompt, n_predict, out, cap, timeout_ms);
+        long rto = no_deadline ? 600000 : timeout_ms;
+        int n = remote_ask(prompt, n_predict, out, cap, rto);
         if (n > 0) return n;
         logline("remote: %s 没出正文，回退本地引擎", remote_current());
         out[0] = 0;
@@ -746,7 +750,10 @@ engine_up:
     /* 总预算要扣掉"等端口"花掉的时间，否则 boot_wait + 503 轮询会叠加：
      * 实测 TCG 上端口 20s 才通，探测就拖到 40.5s，界面被卡在后面。 */
     long elapsed = (t_req.tv_sec - t_all0.tv_sec) * 1000 + (t_req.tv_nsec - t_all0.tv_nsec) / 1000000;
-    logline("engine: 等端口/启动 %ld ms，总预算 %ld ms，剩余 %ld ms", elapsed, timeout_ms, timeout_ms - elapsed);
+    if (no_deadline)
+        logline("engine: 等端口/启动 %ld ms，总预算不限（交互式，Ctrl+C 可断）", elapsed);
+    else
+        logline("engine: 等端口/启动 %ld ms，总预算 %ld ms，剩余 %ld ms", elapsed, timeout_ms, timeout_ms - elapsed);
     int attempt = 0;
 retry:
     /* 上限按时间算，不按次数算：大模型在慢盘上装载可能要好几分钟，
@@ -758,7 +765,7 @@ retry:
     {
         struct timespec tn; clock_gettime(CLOCK_MONOTONIC, &tn);
         long used = (tn.tv_sec - t_all0.tv_sec) * 1000 + (tn.tv_nsec - t_all0.tv_nsec) / 1000000;
-        if (used >= timeout_ms) {
+        if (!no_deadline && used >= timeout_ms) {
             logline("engine: 503 轮询结束，总用时 %ld ms（attempt=%d）", used, attempt);
             free(body);
             snprintf(out, cap, "(引擎装载超时：%ld ms 内一直 503)", timeout_ms);
@@ -792,10 +799,22 @@ retry:
     st.acc = acc; st.accn = 0; st.acc[0] = 0; st.acccap = sizeof(acc);
     st.pp = getenv("AGO_ASK_PROG");
     struct pollfd pfd = { .fd = fd, .events = POLLIN };
-    while (spent < timeout_ms) {
+    long last_wait_note = 0;
+    while (no_deadline || spent < timeout_ms) {
         int pr = poll(&pfd, 1, 100);
         spent += 100;
-        if (pr <= 0) continue;
+        if (pr <= 0) {
+            if (no_deadline) {
+                struct timespec tnw; clock_gettime(CLOCK_MONOTONIC, &tnw);
+                long noww = (tnw.tv_sec - t_req.tv_sec) * 1000 + (tnw.tv_nsec - t_req.tv_nsec) / 1000000;
+                if (noww - last_wait_note >= 30000) {
+                    last_wait_note = noww;
+                    log_eng("等待首 token：已等 %ld s，收到 %d 字节（SSE 保活，交互式不设总时限）",
+                            noww / 1000, used);
+                }
+            }
+            continue;
+        }
         char buf[4096];
         ssize_t n = read(fd, buf, sizeof(buf));
         if (n <= 0) break;
@@ -820,16 +839,22 @@ retry:
             st.nt, st.prompt_n, st.pred_n, st.pps, used);
     if (st.pp && st.pp[0]) prog_f(st.pp, st.cache_n, st.prompt_n, st.pred_n, st.pps);
 
-    /* llama-server 在模型装载期间对请求回 503，这里等它装完再来 */
-    if (strstr(resp, "503") || strstr(resp, "Loading model")) {
+    /* llama-server 在模型装载期间对请求回 503，这里等它装完再来。
+     * 不能对整段原始响应 strstr("503")：SSE 是 chunked，chunk-size 十六进制
+     * 里完全可能出现 503（本轮实测 11,595 字节响应里就有），会把一次已经
+     * 成功出 37 个 token 的请求误判成 503 再重发，白白多等 454 s。 */
+    int http_status = 0;
+    if (sscanf(resp, "HTTP/%*d.%*d %d", &http_status) != 1) http_status = 0;
+    if (http_status == 503 || (http_status >= 400 && strstr(resp, "Loading model"))) {
         struct timespec tn; clock_gettime(CLOCK_MONOTONIC, &tn);
         long used = (tn.tv_sec - t_all0.tv_sec) * 1000 + (tn.tv_nsec - t_all0.tv_nsec) / 1000000;
-        long remain = timeout_ms - used;
+        long remain = no_deadline ? 1000 : timeout_ms - used;
         if (remain > 0) {
             long nap = remain < 500 ? remain : (remain < 3000 ? 300 : 1000);   /* 末尾别死等 */
             struct timespec ts = { .tv_sec = nap / 1000, .tv_nsec = (nap % 1000) * 1000000L };
             nanosleep(&ts, NULL);
-            log_eng("503 装载中（第 %d 次，剩 %lds）", attempt, (timeout_ms - used) / 1000);
+            if (no_deadline) log_eng("503 装载中（第 %d 次，交互式不设总时限）", attempt);
+            else log_eng("503 装载中（第 %d 次，剩 %lds）", attempt, (timeout_ms - used) / 1000);
             /* 第五十九轮：变体后端"装不完"要能自救。arm64 实测（r58-i-arm64-boot.log）
              * 选中 backends/sve 后引擎一直 503，188s 都没等到 finish_reason，用户拿到空白；
              * 而同机 backends/base 46s 就出词了（r58-j-arm64-base.log）。

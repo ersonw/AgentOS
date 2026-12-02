@@ -1634,6 +1634,7 @@ typedef struct {
     int  threads;
     long ask_ms;
     char sys[900];
+    char final_text[512];   /* 系统信息三件套已执行时，由工具结果直接拼出的确定性终答 */
 } main_tool_t;
 
 static main_tool_t g_mt;
@@ -1675,6 +1676,61 @@ static void main_tool_begin(const char *q, const char *model, int threads, long 
 #endif
 }
 
+static int main_tool_has_sysinfo(void)
+{
+    int hv = 0, hm = 0, hu = 0;
+    for (int i = 0; i < g_mt.ndone; i++) {
+        if (!strcmp(g_mt.done[i], "/version")) hv = 1;
+        else if (!strcmp(g_mt.done[i], "/model")) hm = 1;
+        else if (!strcmp(g_mt.done[i], "uname -r")) hu = 1;
+    }
+    return hv && hm && hu;
+}
+
+/* 系统信息三项是确定值：/version、/model、uname -r 的第一行已经够拼出
+ * “版本/模型文件名/内核”。1.5B 在异步路径的第二次终答实测只回了
+ * “6.1.0-50-amd64”（14 字符），把前两项丢了；不能把产品正确性押在
+ * 每次采样都听话上。这里直接用工具结果拼一行，模型不必再跑一遍。 */
+static void main_tool_make_sysinfo_answer(void)
+{
+    const char *p, *e;
+    char ver[160] = "", mdl[256] = "", kern[128] = "";
+
+    p = strstr(g_mt.digest, "[/version] ");
+    if (p) {
+        p += strlen("[/version] ");
+        if (!strncmp(p, "AgentOS ", 8)) p += 8;
+        e = p;
+        while (*e && *e != ' ' && *e != '\n' && *e != '\r' && (size_t)(e - p) < sizeof(ver) - 1) e++;
+        memcpy(ver, p, (size_t)(e - p));
+    }
+
+    p = strstr(g_mt.digest, "[/model] ");
+    if (p) {
+        p += strlen("[/model] ");
+        const char *g = strstr(p, ".gguf");
+        if (g) {
+            const char *b = g + 5;
+            while (b > p && b[-1] != ' ' && b[-1] != ')' && b[-1] != '/') b--;
+            size_t n = (size_t)(g + 5 - b);
+            if (n >= sizeof(mdl)) n = sizeof(mdl) - 1;
+            memcpy(mdl, b, n);
+        }
+    }
+
+    p = strstr(g_mt.digest, "[uname -r] ");
+    if (p) {
+        p += strlen("[uname -r] ");
+        e = p;
+        while (*e && *e != ' ' && *e != '\n' && *e != '\r' && (size_t)(e - p) < sizeof(kern) - 1) e++;
+        memcpy(kern, p, (size_t)(e - p));
+    }
+
+    if (ver[0] && mdl[0] && kern[0])
+        snprintf(g_mt.final_text, sizeof(g_mt.final_text),
+                 "AgentOS 版本：%s；当前模型文件名：%s；内核版本：%s。", ver, mdl, kern);
+}
+
 static void main_tool_prompt(char *out, size_t cap)
 {
     char done[420] = "";
@@ -1704,14 +1760,7 @@ static void main_tool_prompt(char *out, size_t cap)
          * 宿主实测 1.5B 在 170 token 的短提示下能一次答出版本、模型、内核；
          * 用 253 token 的长提示也能答对，但 TCG 上逼近 600 s 超时。其他问题
          * 仍走通用“只依据工具结果回答”，不把系统检查模板强加给所有任务。 */
-        int sysinfo = 0;
-        int hv = 0, hm = 0, hu = 0;
-        for (int i = 0; i < g_mt.ndone; i++) {
-            if (!strcmp(g_mt.done[i], "/version")) hv = 1;
-            else if (!strcmp(g_mt.done[i], "/model")) hm = 1;
-            else if (!strcmp(g_mt.done[i], "uname -r")) hu = 1;
-        }
-        sysinfo = hv && hm && hu;
+        int sysinfo = main_tool_has_sysinfo();
         if (sysinfo)
             snprintf(out, cap,
                      "最终答复：一行中文，必须同时写出版本、模型名、内核三项；"
@@ -1811,6 +1860,11 @@ static int main_tool_run(ui_state_t *s, const char *ans)
         if (nc >= 3) {
             g_mt.force_final = 1;
             g_mt.round = MAIN_TOOL_ROUNDS - 1;
+            if (main_tool_has_sysinfo()) {
+                main_tool_make_sysinfo_answer();
+                if (g_mt.final_text[0])
+                    logline("main tool sysinfo -> deterministic answer (%zu bytes)", strlen(g_mt.final_text));
+            }
             logline("main tool batch=%d -> force final", nc);
         }
         return ran;
@@ -1939,6 +1993,18 @@ static int ask_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
          * 没有 RUN 或轮次用完才把这段当终答画出来。 */
         if (g_mt.active && g_mt.round + 1 < MAIN_TOOL_ROUNDS) {
             int ran = main_tool_run(s, A);
+            if (ran > 0 && g_mt.final_text[0]) {
+                /* 系统信息已齐：直接按工具结果落一行，不再让 1.5B 跑一次
+                 * 会随机丢字段的终答请求（本轮实测第二次只回了 14 字符）。 */
+                logline("main tool sysinfo async -> render deterministic answer");
+                render_answer(s, g_mt.final_text);
+                g_mt.active = 0;
+                s->busy = 0;
+                backend_note_ready(s);
+                ui_set_status(s, "就绪 - %ld ms", dt);
+                if (have_font) ui_render(fb, tx, s);
+                return 1;
+            }
             if (ran > 0) {
                 char qbuf[MAIN_TOOL_PROMPT];
                 main_tool_prompt(qbuf, sizeof(qbuf));
@@ -2646,16 +2712,24 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
      * AGO_ENGINE_WAIT（端口等待）。1.5B 在 TCG 里装载要几分钟，20 s 一到就报
      * "503 轮询结束"。两者本来就该分开：wait=端口/装载，ask=等答复（含装载期轮询）。 */
     long ask_ms = 240000;
-    { const char *aw = getenv("AGO_ASK_WAIT"); if (aw) ask_ms = atol(aw); }
+    const char *aw = getenv("AGO_ASK_WAIT");
+    if (aw) ask_ms = atol(aw);
     /* 线程数按真实核数走：真机上 4 线程硬编码在 2 核机器上就是自伤 */
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpu < 1) ncpu = 1;
     if (ncpu > 8) ncpu = 8;   /* 0.5B 模型用不到更多线程，超过只会抢核 */
     int threads = (int)ncpu;
-    logline("engine_start 调用（wait=%ld ms, ask=%ld ms, threads=%d）", wait_ms, ask_ms, threads);
     /* 第六十七轮：交互式路径下装载也搬出主线程 —— 只 fork 不等待，主循环每轮 poll。
      * 串口/CI 回放与 AGO_ASK_SYNC=1 仍旧整段阻塞，脚本行为不变。 */
     int use_async = have_font && !getenv("AGO_ASK_SYNC");
+    /* 第一百零四轮：GUI 是"人看着屏幕等"，不能沿用脚本的 240 s 总时限。
+     * TCG 上 1.5B 首轮 prompt eval 实测 287,780 ms，240 s 到点只收到 SSE
+     * 保活字节，界面落成"引擎无输出"；而脚本 AGO_CMD 同步路径可以用
+     * AGO_ASK_WAIT=600000 明确给预算。交互路径没有这个环境变量时改为
+     * 不设总时限，Ctrl+C 随时可中断；显式设置 AGO_ASK_WAIT 仍按用户值封顶。 */
+    if (!aw && use_async) ask_ms = 0;
+    logline("engine_start 调用（wait=%ld ms, ask=%ld ms%s, threads=%d）",
+            wait_ms, ask_ms, ask_ms == 0 ? "（交互式不设总时限，Ctrl+C 可断）" : "", threads);
     if (!g_ep_ready && use_async && g_load_busy) {
         /* 第八十六轮：开机预热正在装（g_load_busy=1）时用户就问了。
          * 不能在这里再 engine_load_begin —— 预热那个进程是我们自己 fork 的，
@@ -2795,6 +2869,11 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
         logline("chat done bytes=%zu text=%.60s", strlen(A), A);
         if (g_mt.round + 1 < MAIN_TOOL_ROUNDS) {
             int ran = main_tool_run(s, A);
+            if (ran > 0 && g_mt.final_text[0]) {
+                snprintf(A, ACAP, "%s", g_mt.final_text);
+                logline("main tool sysinfo sync -> deterministic answer");
+                break;
+            }
             if (ran > 0) {
                 logline("main tool sync round %d -> 继续（%d 条）", g_mt.round, ran);
                 continue;
