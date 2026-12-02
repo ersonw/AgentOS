@@ -1298,7 +1298,13 @@ static void cmd_model_select(ui_state_t *s, fb_t *fb, text_t *tx, int have_font,
     long t_stop = (long)ETICK() - t0;
     const char *w = getenv("AGO_ENGINE_WAIT");
     long boot_wait = w ? atol(w) : 180000;
-    int rc = engine_start(&g_ep, path, 4, boot_wait);
+    int rc_thr = 1;
+    {   /* 第八十五轮：这里原来写死 4，2 核机上就等于超订线程；跟开机路径一样按核数算 */
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpu < 1) ncpu = 1; if (ncpu > 8) ncpu = 8;
+        rc_thr = (int)ncpu;
+    }
+    int rc = engine_start(&g_ep, path, rc_thr, boot_wait);
     long dt = (long)ETICK() - t0;
     if (rc != 0) {
         snprintf(line, sizeof(line), "AI> 切换失败（status=%d，%.1f s），旧模型已停", g_eng_status, dt / 1000.0);

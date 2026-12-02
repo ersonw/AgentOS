@@ -273,6 +273,15 @@ static int load_spawn(eng_load_t *L)
                while (fscanf(f, "%31s %ld %15s", k, &v, u) == 3) {
                    if (!strcmp(k, "MemAvailable:")) { avail_mb = (long)(v / 1024); break; } }
                fclose(f); } }
+    /* 第八十五轮：线程数在这里统一钳到核数上限。原来 /model 切换写死 -t 4，
+     * 2 核机上 llama.cpp 会开 4 个线程抢 2 个核（实测 qemu -smp 2 里
+     * /proc/<pid>/cmdline 是 `-t 4 -c 2048`），装载反而更慢。
+     * 钳在唯一入口，所有调用方（开机、/model、/task）都受保护。 */
+    if (L->threads < 1) L->threads = 1;
+    if (nc > 0 && L->threads > nc) {
+        log_eng("线程数 %d > 核数 %ld → 收到 %ld", L->threads, nc, nc);
+        L->threads = (int)nc;
+    }
     int slots = (nc >= 4) ? 2 : 1;
     /* 1.5B（1.07GB）两路各 2K 上下文在 2GB 机器上是 OOM 配方：MemAvailable 不够时
      * llama-server 会被内核 kill（exit=-9，看起来和"引擎崩了"一样）。规则：
@@ -285,7 +294,8 @@ static int load_spawn(eng_load_t *L)
     if (slots < 1) slots = 1; if (slots > 8) slots = 8;
     int total_ctx = 2048 * slots / (slots > 2 ? 2 : 1);
     g_eff_slots = slots;
-    log_eng("引擎 slots=%d 总上下文=%d（核数=%ld 模型=%ldMB MemAvailable=%ldMB）", slots, total_ctx, nc, mmb, avail_mb);
+    log_eng("引擎 slots=%d 总上下文=%d 线程=%d（核数=%ld 模型=%ldMB MemAvailable=%ldMB）",
+            slots, total_ctx, L->threads, nc, mmb, avail_mb);
 
     pid_t pid = fork();
     if (pid < 0) { L->state = ENG_LD_FAIL; L->rc = -1; return -1; }
