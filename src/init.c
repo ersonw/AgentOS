@@ -528,6 +528,8 @@ static int probe_backends(char *summary, size_t cap);   /* 定义在下面，这
 #define PROBE_RESULT "/tmp/.probe"
 static pid_t g_probe_pid;
 static int g_probe_seen;
+static int g_load_busy;                      /* 第八十六轮：提前声明，后端探测回调也要看"是否正在装载" */
+static void ui_status_idle(ui_state_t *s, const char *why);
 
 static void probe_deferred_start(void)
 {
@@ -561,7 +563,8 @@ static int probe_collect(ui_state_t *ui, fb_t *fb, text_t *tx, int have_font)
     if (r < 1) return 1;
     logline("backends(后台) n=%d [%s]", ok, sum);
     snprintf(ui->backend, sizeof(ui->backend), "%s", sum[0] ? sum : "-");
-    ui_set_status(ui, "就绪 - 后端 %s", sum[0] ? sum : "-");
+    if (g_load_busy) ui_status_idle(ui, NULL);
+    else ui_set_status(ui, "就绪 - 后端 %s", sum[0] ? sum : "-");
     if (have_font) ui_render(fb, tx, ui);
     return 1;
 }
@@ -1498,7 +1501,6 @@ static int  g_ask_busy = 0;
  * 装载过程中 Ctrl+C 直接 SIGTERM 掉自己 fork 的 llama-server。
  * g_pend_q 存"装完要接着问的那句话"，g_resume 让 submit_turn 别再写一遍"你>"。 */
 static eng_load_t g_load;
-static int  g_load_busy = 0;
 static char g_pend_q[256];
 static int  g_resume = 0;
 static int  g_ld_tried_base = 0;
@@ -1515,6 +1517,17 @@ static void backend_note_ready(ui_state_t *s)
         if (nc < 1) nc = 1;
         snprintf(s->backend, sizeof(s->backend), "CPU x%ld - ready", nc);
     }
+}
+
+/* 第八十六轮：底栏状态不能"撒谎"。预热装载还在进行时，底栏原来一律写
+ * "就绪 - 回车发送"，用户看到"就绪"就会以为能立刻答，实际第一条问题要等装载完。
+ * 这里把"装载中"与否做成唯一口径，首屏、后端探测回调都走它。 */
+static void ui_status_idle(ui_state_t *s, const char *why)
+{
+    if (!s) return;
+    if (g_load_busy) ui_set_status(s, "装载引擎…（后台预热中，装完可直接提问）");
+    else if (why && *why) ui_set_status(s, "就绪 - %s", why);
+    else ui_set_status(s, "就绪 - 回车发送");
 }
 
 /* 主循环每轮调用：子进程结束就把答复画上去，返回 1 表示本轮画过 */
@@ -1599,12 +1612,18 @@ static int load_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     }
     g_ep.pid = g_load.pid;
     g_ep_ready = 1;
+    backend_note_ready(s);   /* 第八十六轮：顶栏从 loading/空 变成 CPU xN - ready */
     logline("装载完成 pid=%d 用时 %ld ms，接着问：%s", (int)g_ep.pid, dt, g_pend_q);
     s->busy = 0;
     ui_set_status(s, "就绪 - 装载 %ld ms", dt);
     snprintf(s->input, sizeof(s->input), "%s", g_pend_q);
     s->icur = (int)strlen(s->input);
     g_resume = 1;
+    /* 第八十六轮实测缺陷：装载完成时界面还停在"装载中"。
+     * 因为接下来 submit_turn 在"没有待问的话"时会第一行就 return，
+     * 全屏重绘根本没发生，状态栏字符串改了但屏幕没刷新。
+     * 这里先画一帧，把顶栏 ready / 底栏"就绪 - 装载 X ms"真正落到屏幕上。 */
+    if (have_font) ui_render(fb, tx, s);
     submit_turn(s, fb, tx, have_font);
     return 1;
 }
@@ -2163,6 +2182,18 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     /* 第六十七轮：交互式路径下装载也搬出主线程 —— 只 fork 不等待，主循环每轮 poll。
      * 串口/CI 回放与 AGO_ASK_SYNC=1 仍旧整段阻塞，脚本行为不变。 */
     int use_async = have_font && !getenv("AGO_ASK_SYNC");
+    if (!g_ep_ready && use_async && g_load_busy) {
+        /* 第八十六轮：开机预热正在装（g_load_busy=1）时用户就问了。
+         * 不能在这里再 engine_load_begin —— 预热那个进程是我们自己 fork 的，
+         * 端口还没绑上时 begin 会走 load_spawn→kill_stale_engine 把它杀掉重装，
+         * 白丢已装好的权重。只把问题挂起来，装完由 load_poll_ui 接着问。 */
+        snprintf(g_pend_q, sizeof(g_pend_q), "%s", q);
+        s->busy = 1;
+        ui_set_status(s, "预热装载中…（装完自动接着问）");
+        logline("预热装载中，问题排队：\"%.60s\"", q);
+        if (have_font) ui_render(fb, tx, s);
+        return;
+    }
     if (!g_ep_ready && use_async) {
         if (engine_load_begin(&g_load, model, threads, wait_ms) != 0) {
             ui_hist_add(s, "AI> 装载子进程起不来（看串口 engine 行）", C_WARN);
@@ -3171,6 +3202,38 @@ int main(int argc, char **argv)
         if (have_font) ui_render(&fb, &tx, &ui);
     }
 
+    /* ---- 第八十六轮：开机预热引擎（后台装载默认模型，不阻塞 UI）----
+     * 之前盘上直启后到几十秒都没有任何 [engine] 行（第八十五轮取证），
+     * 用户第一条问题要先把整个模型装一遍才开算；真机上就是"开机看着像没反应"。
+     * 这里只 fork 不等待，交给主循环的 load_poll_ui 收尾；AGO_PRELOAD=0 可关。
+     * AGO_CMD 同时存在时不预热，免得脚本化测试的时序被预热改写（脚本自己会装）。 */
+    { const char *pl = getenv("AGO_PRELOAD");
+      int force_pre = pl && !strcmp(pl, "1");   /* AGO_PRELOAD=1 时连 AGO_CMD 场景也预热，用于验证"预热中提问" */
+      if (have_font && !(pl && !strcmp(pl, "0")) && !g_ep_ready && !g_load_busy
+          && !getenv("AGO_ASK_SYNC") && (force_pre || !getenv("AGO_CMD"))) {
+          char model[320];
+          if (first_model(model, sizeof(model))) {
+              long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+              if (ncpu < 1) ncpu = 1; if (ncpu > 8) ncpu = 8;
+              logline("预热：后台装载 %s（线程 %ld，不阻塞输入）", model, ncpu);
+              if (engine_load_begin(&g_load, model, (int)ncpu, 240000) == 0) {
+                  if (!engine_load_poll(&g_load)) {
+                      g_load_busy = 1;
+                      if (g_load.pid > 0) g_ep.pid = g_load.pid;
+                      { long nc = sysconf(_SC_NPROCESSORS_ONLN); if (nc < 1) nc = 1;
+                        snprintf(ui.backend, sizeof(ui.backend), "CPU x%ld - loading", nc); }
+                      ui_set_status(&ui, "装载引擎…（后台预热，Ctrl+C 取消）");
+                      if (have_font) ui_render(&fb, &tx, &ui);
+                  } else if (g_load.rc == 0) {
+                      g_ep.pid = g_load.pid; g_ep_ready = 1;
+                      backend_note_ready(&ui);
+                      ui_set_status(&ui, "就绪 - 引擎已预热 %ld ms", (long)ETICK() - g_load.t0);
+                      if (have_font) ui_render(&fb, &tx, &ui);
+                  }
+              } else logline("预热：装载子进程起不来 status=%d", g_eng_status);
+          } else logline("预热：没找到 *.gguf，跳过（/pull 后需重启或 /model）");
+      } }
+
     /* AGO_CMD="/pull http://..."：把一串命令直接塞进输入行并回车。
      * 用途是脚本化验证（ttyS1 交互会丢字符，键盘也没法自动化），走的是同一条 dispatch 路径 */
     {   const char *cmd = getenv("AGO_CMD");
@@ -3202,7 +3265,7 @@ int main(int argc, char **argv)
      * 所以 idle 分支每 2 s 再扫一遍，一旦扫到就跳回这里接管键盘。 */
 kbd_mode:
     if (nkbd > 0 && have_font) {
-        ui_set_status(&ui, "就绪 - 回车发送 %s", bwhy);
+        ui_status_idle(&ui, bwhy);
         ui_render(&fb, &tx, &ui);
         logline("interactive ready（键盘 %d 个，首个 %s）", nkbd, kbs[0].name);
         /* 每 2 s 扫一次 /dev/input：USB 键盘后插也能用，不要求开机时就插着 */
