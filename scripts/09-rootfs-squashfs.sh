@@ -31,11 +31,12 @@ sudo cp -a "$PAYLOAD/lib/." "$ROOT/opt/agentos/lib/" 2>/dev/null || true
 
 VER=$(cd "$SRC" && git describe --tags --always --dirty 2>/dev/null || echo unknown)
 VER=${AGENTOS_VERSION:-$VER}
-printf '%s %s %s\n' "$VER" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(uname -m)" | sudo tee "$ROOT/opt/agentos/VERSION" >/dev/null
+ARCH_LABEL=${AGENTOS_ARCH:-$(uname -m)}
+printf '%s %s %s\n' "$VER" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$ARCH_LABEL" | sudo tee "$ROOT/opt/agentos/VERSION" >/dev/null
 echo "  版本标记：$(cat "$ROOT/opt/agentos/VERSION")"
 
 echo "[2/4] PID1 与 busybox"
-sudo install -m 755 "$SRC/build/agent-init-static" "$ROOT/opt/agentos/bin/agent-init"
+sudo install -m 755 "${AGENT_INIT:-$SRC/build/agent-init-static}" "$ROOT/opt/agentos/bin/agent-init"
 # /init 必须是普通文件，不能是符号链接：switch_root 前的 access("/newroot/init") 会把
 # 绝对符号链接按"当前 initramfs 根"解析，指向 /opt/... 的链在这里永远是 ENOENT。
 sudo install -m 755 "${AGENT_INIT:-$SRC/build/agent-init-static}" "$ROOT/init"

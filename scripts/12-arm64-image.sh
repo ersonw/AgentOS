@@ -90,7 +90,7 @@ ls "$PAYLOAD/bin" | head -5
 du -sh "$PAYLOAD"
 
 echo "[2/3] squashfs 根（p2）"
-PAYLOAD="$PAYLOAD" SYSROOT="$SYSROOT" \
+PAYLOAD="$PAYLOAD" SYSROOT="$SYSROOT" AGENTOS_ARCH=aarch64 \
 AGENT_INIT="$SRC/build-arm64/agent-init-static" BB="$AGO/bb/bin/busybox" \
 ROOT=/tmp/ago-root-arm64 OUT="$OUTDIR/p2.img" bash "$SRC/scripts/09-rootfs-squashfs.sh"
 
