@@ -37,6 +37,14 @@ cp "$INITRD" "$WORK/iso/boot/agentos/initramfs.cpio.gz"
 # 不塞进 initramfs，避免 700MB 分区镜像被装两遍。装机时 init 会把它们原样写到目标盘。
 ASSETS=${ASSETS:-$SRC/build/install}
 if [ -f "$ASSETS/p1.img" ]; then
+  # 第九十一轮：p1 必须内嵌**本次**构建的 kernel/initrd。07 原来只拷贝现成的 p1，
+  # 只要 08 没跟着重跑，ISO 和装出来的磁盘就会带着几小时前（甚至上一版）的 boot 阶段
+  # initrd：实测 14:16 打的对照 ISO，p1 里 initrd 还是 00:13 的 27,320,038 B
+  # （sha256 06b227a3…），而本次 05c 产的是 22,956,895 B（sha256 50c9e346…），
+  # 装到盘上后 p1 与源 initrd 仍逐字节不同——早期 init（模块加载/找根/datapart）的
+  # 修复就这么静默丢了。现在打 ISO 前用同一套 KERNEL/INITRD 重造 p1。
+  echo "[0/4] 重打 p1.img：内嵌本次 kernel/initrd（避免装出来的盘带旧 boot 阶段）"
+  ARCH=$ARCH KERNEL=$KERNEL INITRD=$INITRD OUTDIR=$ASSETS bash "$SRC/scripts/08-install-assets.sh"
   mkdir -p "$WORK/iso/boot/install"
   # p1 = FAT32 启动分区（内核+initrd+GRUB），p2 = squashfs 根（引擎+模型+init）
   for a in p1.img p2.img boot.img core.img; do
