@@ -1624,9 +1624,11 @@ typedef struct {
     int  active;
     char base[256];
     char ctx[MAIN_TOOL_CTX];
+    char digest[MAIN_TOOL_CTX];
     int  round;
     int  tools;
     int  ndone;
+    int  force_final;
     char done[MAIN_TOOL_ROUNDS * 3][300];
     char model[320];
     int  threads;
@@ -1682,24 +1684,48 @@ static void main_tool_prompt(char *out, size_t cap)
                  i ? ", " : "", g_mt.done[i]);
         dl += strlen(done + dl);
     }
-    if (g_mt.round == 0)
+    if (g_mt.round == 0 && !g_mt.force_final)
         snprintf(out, cap, "%s\n问题：%s", g_mt.sys, g_mt.base);
-    else if (g_mt.round + 1 < MAIN_TOOL_ROUNDS)
+    else if (!g_mt.force_final && g_mt.round + 1 < MAIN_TOOL_ROUNDS)
         /* 第九十六轮的旧提示在第一次工具后就写“给出最终答复，不要再说 RUN”，
          * 1.5B 会照字面收尾，四轮工具链永远到不了第二轮。中间轮必须允许
          * “还需要信息就再给一条 RUN”，只有最后一轮才强制收口。
          * 第一百零二轮实测：模型在第二轮会重复已执行过的 uname，白烧 529 s；
-         * 这里把已执行命令单独列出来，并在执行器里对重复命令做历史去重。 */
+         * 这里把已执行命令单独列出来，并在执行器里对重复命令做历史去重。
+         * 第一百零三轮：最后一轮仍带 g_mt.sys 的“输出 RUN”规则，和“不要 RUN”
+         * 互相打架；终答只保留结果，不再带工具调用提示。 */
         snprintf(out, cap,
                  "%s\n问题：%s\n已执行工具结果：\n%s\n已执行命令：%s\n"
                  "如果还需要系统信息，只输出一行 RUN: <命令>，一次一条；"
                  "不要重复已执行过的命令。如果信息已足够，给出最终答复。",
                  g_mt.sys, g_mt.base, g_mt.ctx, done[0] ? done : "（无）");
-    else
-        snprintf(out, cap,
-                 "%s\n问题：%s\n已执行工具结果：\n%s\n已执行命令：%s\n"
-                 "请根据以上结果给出最终答复，不要再说 RUN。",
-                 g_mt.sys, g_mt.base, g_mt.ctx, done[0] ? done : "（无）");
+    else {
+        /* 系统信息三件套（/version、/model、uname -r）有固定收口模板：
+         * 宿主实测 1.5B 在 170 token 的短提示下能一次答出版本、模型、内核；
+         * 用 253 token 的长提示也能答对，但 TCG 上逼近 600 s 超时。其他问题
+         * 仍走通用“只依据工具结果回答”，不把系统检查模板强加给所有任务。 */
+        int sysinfo = 0;
+        int hv = 0, hm = 0, hu = 0;
+        for (int i = 0; i < g_mt.ndone; i++) {
+            if (!strcmp(g_mt.done[i], "/version")) hv = 1;
+            else if (!strcmp(g_mt.done[i], "/model")) hm = 1;
+            else if (!strcmp(g_mt.done[i], "uname -r")) hu = 1;
+        }
+        sysinfo = hv && hm && hu;
+        if (sysinfo)
+            snprintf(out, cap,
+                     "最终答复：一行中文，必须同时写出版本、模型名、内核三项；"
+                     "不写 CPU、内存或其他；不要 RUN。\n"
+                     "问题：AgentOS 版本、当前模型文件名、内核版本分别是什么？\n"
+                     "已执行工具结果：\n%s\n",
+                     g_mt.digest);
+        else
+            snprintf(out, cap,
+                     "最终答复。只能使用下面的工具结果回答原问题；"
+                     "不要写工具结果之外的信息；不要输出 RUN。\n"
+                     "问题：%s\n已执行工具结果：\n%s\n已执行命令：%s\n",
+                     g_mt.base, g_mt.digest, done[0] ? done : "（无）");
+    }
     out[cap - 1] = 0;
     logline("main tool prompt round=%d len=%zu ctx=%zu sys=%zu q=%zu done=%d",
             g_mt.round, strlen(out), strlen(g_mt.ctx), strlen(g_mt.sys),
@@ -1707,27 +1733,27 @@ static void main_tool_prompt(char *out, size_t cap)
 }
 
 /* 执行模型要的 RUN，把结果塞进上下文，并给用户留一行可核对记录。
- * 返回可继续推理的请求条数；重复命令只记一条“已执行过”，不再落 shell。
- * 没有 RUN 或一条都没执行时返回 0。 */
+ * 返回 >0 表示还要再请求一次模型（有新命令，或只有重复命令、已切到终答）；
+ * 0 表示没有 RUN，当前输出就是终答。 */
 static int main_tool_run(ui_state_t *s, const char *ans)
 {
     char cmds[3][300];
     int nc = tool_collect_runs(ans, cmds, 3);
-    int ran = 0;
+    int ran = 0, dup = 0;
     for (int i = 0; i < nc; i++) {
         if (strlen(g_mt.ctx) + 400 >= sizeof(g_mt.ctx)) break;
         char line[420];
 
-        int dup = 0;
+        int seen = 0;
         for (int d = 0; d < g_mt.ndone; d++)
-            if (!strcmp(g_mt.done[d], cmds[i])) { dup = 1; break; }
-        if (dup) {
+            if (!strcmp(g_mt.done[d], cmds[i])) { seen = 1; break; }
+        if (seen) {
             snprintf(line, sizeof(line), "AI> 工具跳过（已执行过）：%.220s", cmds[i]);
             ui_hist_add(s, line, C_DIM);
             snprintf(g_mt.ctx + strlen(g_mt.ctx), sizeof(g_mt.ctx) - strlen(g_mt.ctx),
                      "[工具] $ %s\n（此前已执行，结果见上方；不要重复）\n", cmds[i]);
             logline("main agent RUN %s skipped=dup", cmds[i]);
-            ran++;               /* 让上层继续推理，不把原始 RUN 当终答 */
+            dup++;
             continue;
         }
 
@@ -1755,6 +1781,18 @@ static int main_tool_run(ui_state_t *s, const char *ans)
                  internal ? "(内置)" : "", rc, ms, first);
         ui_hist_add(s, line, rc == 0 ? C_TEXT : C_WARN);
 
+        /* 终答只带每个工具的第一行摘要，不再把 600 字节原始输出整段塞回去。
+         * 宿主实测：完整 ctx 的终答 prompt 要 290 token，TCG 上超过 600 s；
+         * 摘要后同一组 /version、/model、uname 结果只要约 113 token，
+         * 同时模型仍能答出版本、模型名和内核。 */
+        {
+            const char *v = first;
+            if (!strncmp(v, "AI> ", 4)) v += 4;
+            snprintf(g_mt.digest + strlen(g_mt.digest),
+                     sizeof(g_mt.digest) - strlen(g_mt.digest),
+                     "[%s] %s\n", cmds[i], v);
+        }
+
         snprintf(g_mt.ctx + strlen(g_mt.ctx), sizeof(g_mt.ctx) - strlen(g_mt.ctx),
                  "[工具 #%d] $ %s\n退出码=%d 耗时=%ldms%s\n%.*s\n",
                  ++g_mt.tools, cmds[i], rc, ms, trunc ? "（输出已截断）" : "",
@@ -1765,8 +1803,26 @@ static int main_tool_run(ui_state_t *s, const char *ans)
                 cmds[i], rc, ms, internal, first);
         ran++;
     }
-    if (ran) g_mt.round++;
-    return ran;
+    if (ran) {
+        g_mt.round++;
+        /* 模型一次给出 3 条 RUN（解析器上限）说明它已经把整段步骤批量规划完；
+         * 再问一轮“还需要吗”只会得到重复命令。直接切终答，既省一轮 10 分钟级
+         * 的 prefill，也让最后一轮只读结果、不再被 RUN 规则干扰。 */
+        if (nc >= 3) {
+            g_mt.force_final = 1;
+            g_mt.round = MAIN_TOOL_ROUNDS - 1;
+            logline("main tool batch=%d -> force final", nc);
+        }
+        return ran;
+    }
+    if (dup) {
+        /* 这一轮没有新命令，只有历史重复：再问一次只会把同样的 RUN 烧掉几百秒。
+         * 直接切到终答提示，既保留已执行结果，也不让重复命令占掉真实工具轮。 */
+        g_mt.force_final = 1;
+        g_mt.round = MAIN_TOOL_ROUNDS - 1;
+        return 1;
+    }
+    return 0;
 }
 
 

@@ -722,7 +722,10 @@ engine_up:
         char sysraw[420];
         /* 提示词要短到"几个 token"级别：实测 TCG 纯 CPU 上 prompt eval 是 1.8 s/token
          * （105 token 要 188 s），系统提示每多 10 个 token 就多 18 s 等待。
-         * 所以这里只放事实，不放解释；风格约束压成一句英文。 */
+         * 所以这里只放事实，不放解释；风格约束压成一句英文。
+         * 第一百零三轮：系统提示保持每轮完全一致，llama-server 才能复用 KV 前缀；
+         * 不在 system 里按“是否有工具结果”切分支。工具结果优先的约束放在
+         * main_tool_prompt 的终答提示里（宿主实测该终答提示能稳定答出版本/模型/内核）。 */
         snprintf(sysraw, sizeof(sysraw),
                  "Facts: %ld CPU cores, %ld MB RAM. Answer in one short plain sentence; say unknown if unsure.",
                  ncores > 0 ? ncores : 1, memmb);
@@ -732,6 +735,7 @@ engine_up:
         snprintf(body, pcap + 2048,
                  "{\"model\":\"local\",\"temperature\":0.7,\"top_p\":0.9,\"max_tokens\":%d,"
                  "\"stream\":true,\"stream_options\":{\"include_usage\":true},"
+                 "\"cache_prompt\":true,"
                  "\"messages\":[{\"role\":\"system\",\"content\":\"%s\"},"
                  "{\"role\":\"user\",\"content\":\"%s\"}]}", n_predict, sysesc, pesc);
     }
