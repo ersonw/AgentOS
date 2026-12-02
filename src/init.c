@@ -416,6 +416,21 @@ static char g_model_cur[420];
 static int name_cmp(const void *a, const void *b)
 { return strcmp((const char *)a, (const char *)b); }
 
+/* 第八十七轮：/model 选过的模型要跨重启记住。
+ * 2 GB 小机器上用户切 0.5B 就是为了快，重启又回到 1.5B 等于把选择扔掉（预热还跟着装错模型）。
+ * 偏好落在数据分区 /var/agent/model-pref（ext4，跨重启还在），一行一个完整路径。 */
+#define MODEL_PREF "/var/agent/model-pref"
+
+static void model_pref_save(const char *path)
+{
+    FILE *f = fopen(MODEL_PREF, "w");
+    if (!f) { logline("模型偏好：写入 %s 失败 errno=%d", MODEL_PREF, errno); return; }
+    fprintf(f, "%s\n", path);
+    fflush(f); fsync(fileno(f));
+    if (fclose(f) != 0) logline("模型偏好：关文件失败 errno=%d", errno);
+    else logline("已记住模型选择：%s", path);
+}
+
 /* 收集所有可切换模型，顺序稳定（按完整路径排序），/model 的编号才对得上 */
 static int collect_models(char (*out)[420], int cap)
 {
@@ -444,6 +459,28 @@ static const char *first_model(char *buf, size_t cap)
      * 误判成"没模型"，UI 停在推理中而串口一片寂静（本轮踩的就是这个）。 */
     static const char *dirs[] = { "/models", "/opt/agentos/models", "/var/agent/models", "/" };
     buf[0] = 0;
+    /* 先看上次 /model 记住的选择；文件在但模型没了/残了才回退探测（不删偏好，留给用户排查） */
+    {
+        FILE *pf = fopen(MODEL_PREF, "r");
+        if (pf) {
+            char line[420]; line[0] = 0;
+            if (fgets(line, sizeof(line), pf)) {
+                char *nl = strchr(line, '\n'); if (nl) *nl = 0;
+                char *cr = strchr(line, '\r'); if (cr) *cr = 0;
+            }
+            fclose(pf);
+            if (line[0]) {
+                struct stat st;
+                if (stat(line, &st) == 0 && st.st_size > 1048576) {
+                    logline("沿用上次选择的模型 %s（%.0f MB）", line, (double)st.st_size / 1048576.0);
+                    snprintf(g_model_cur, sizeof(g_model_cur), "%s", line);
+                    snprintf(buf, cap, "%s", line);
+                    return buf;
+                }
+                logline("上次选择的模型 %s 不可用（不存在或疑似残缺）→ 回退探测", line);
+            } else logline("模型偏好 %s 是空文件 → 回退探测", MODEL_PREF);
+        }
+    }
     for (size_t i = 0; i < sizeof(dirs)/sizeof(dirs[0]); i++) {
         DIR *d = opendir(dirs[i]);
         if (!d) { logline("model dir %s 打不开（errno）", dirs[i]); continue; }
@@ -1319,6 +1356,7 @@ static void cmd_model_select(ui_state_t *s, fb_t *fb, text_t *tx, int have_font,
         return;
     }
     snprintf(g_model_cur, sizeof(g_model_cur), "%s", path);
+    model_pref_save(path);
     snprintf(s->model, sizeof(s->model), "%s", b);
     snprintf(line, sizeof(line), "AI> 已切到 %s（停旧 %ld ms，装载 %.1f s）", b, t_stop, (dt - t_stop) / 1000.0);
     ui_hist_add(s, line, C_TEXT);
