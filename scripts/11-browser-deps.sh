@@ -89,7 +89,12 @@ fi
 # `Error initializing NSS ... libsqlite3.so.0: cannot open shared object file`，
 # 随后 `FATAL:crypto/nss_util.cc` 触发 libcef.so 的 trap int3，CDP 9222 永远不响应。
 # 按宿主 ldconfig 的真实路径收，不写死宿主路径；有则收，没有保持可诊断的缺失。
-SQLITE=$(ldconfig -p 2>/dev/null | awk '$1 == "libsqlite3.so.0" {print $NF; exit}')
+# `ldconfig -p | awk ... exit` 在 set -o pipefail 下会让 ldconfig 收 SIGPIPE，
+# 整条 payload 构建以 RC=141 静默失败（实测复现）。先落临时文件，再对文件取第一行。
+LDCONF_OUT=$(mktemp)
+ldconfig -p > "$LDCONF_OUT" 2>/dev/null || true
+SQLITE=$(awk '$1 == "libsqlite3.so.0" {print $NF; exit}' "$LDCONF_OUT")
+rm -f "$LDCONF_OUT"
 if [ -z "$SQLITE" ]; then
     SQLITE=$(find /usr/lib /lib -name 'libsqlite3.so.0*' -type f -print -quit 2>/dev/null)
 fi

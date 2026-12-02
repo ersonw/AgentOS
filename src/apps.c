@@ -417,6 +417,56 @@ static int skill_path(const char *name, char *out, size_t cap)
     return 0;
 }
 
+/* 读已有 skill 的“探测命令：”行，用于判断同名 skill 属于哪个绝对路径。
+ * 只认 skill 正文里的第一行探测命令，不把后续“同基名命令：”别名当探测目标。 */
+static int skill_read_probe_cmd(const char *name, char *out, size_t cap)
+{
+    char p[512];
+    if (skill_path(name, p, sizeof(p)) != 0) return -1;
+    FILE *f = fopen(p, "r");
+    if (!f) return -1;
+    char line[512];
+    out[0] = 0;
+    while (fgets(line, sizeof(line), f)) {
+        const char *k = strstr(line, "探测命令：");
+        if (!k) continue;
+        k += strlen("探测命令：");
+        const char *e = strstr(k, " --help");
+        if (!e) continue;
+        size_t l = (size_t)(e - k);
+        if (l >= cap) l = cap - 1;
+        memcpy(out, k, l);
+        out[l] = 0;
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    return -1;
+}
+
+/* 同名命令（如 /bin/ls 与 /usr/bin/ls）只保留第一份 --help 正文，后来路径
+ * 记为别名，不覆盖已有技能，也不把后来的路径冒充成已探测命令。 */
+static int skill_append_alias(const char *name, const char *cmd)
+{
+    char p[512];
+    if (skill_path(name, p, sizeof(p)) != 0) return -1;
+    FILE *f = fopen(p, "r");
+    if (f) {
+        char line[512];
+        int seen = 0;
+        while (fgets(line, sizeof(line), f)) {
+            if (strstr(line, "同基名命令：") && strstr(line, cmd)) { seen = 1; break; }
+        }
+        fclose(f);
+        if (seen) return 0;
+    }
+    f = fopen(p, "a");
+    if (!f) return -1;
+    fprintf(f, "\n同基名命令：%s（复用本技能，未覆盖探测正文）\n", cmd);
+    fclose(f);
+    return 0;
+}
+
 static int skill_write(const char *name, const char *body)
 {
     char p[512];
@@ -544,7 +594,20 @@ int skills_ensure(const char *cmd, char *out, size_t cap)
             logline("skill: %s 不存在，已有同名 skill 不当作可用入口", n);
         return -1;
     }
-    if (skill_path(lookup, sp, sizeof(sp)) == 0 && access(sp, R_OK) == 0) return 0;
+    if (skill_path(lookup, sp, sizeof(sp)) == 0 && access(sp, R_OK) == 0) {
+        char probed[256];
+        /* 绝对路径请求且已有同名 skill 来自另一路径：保留原正文，只追加别名。
+         * 这样 /bin/ls 与 /usr/bin/ls 不会互相覆盖，技能正文也不会
+         * 被后来的路径冒充。 */
+        if (n[0] == '/' && skill_read_probe_cmd(lookup, probed, sizeof(probed)) == 0 &&
+            strcmp(probed, n) != 0) {
+            if (skill_append_alias(lookup, n) == 0)
+                logline("skill: %s 复用 %s 的同名技能（已记别名，不覆盖）", n, probed);
+            else
+                logline("skill: %s 与 %s 同名，别名写入失败", n, probed);
+        }
+        return 0;
+    }
     return skills_probe(n, out, cap);
 }
 
