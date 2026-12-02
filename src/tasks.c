@@ -131,6 +131,17 @@ static int task_child_agent(const char *prompt, const char *model, int threads, 
     char *tbuf = calloc(1, 2000);
     if (!ctx || !ans || !tbuf) { if (tr) fclose(tr); return -1; }
 
+    /* 第九十五轮：把可调用技能清单塞进系统提示。用户要求“应用即技能、所有命令
+     * 都能调用”：清单不写死，按 apps/bin + /opt/agentos/bin 现场扫描；没有任何
+     * 说明的命令，第一次 RUN 之前先用 --help 探测并落盘成 skill。 */
+    char sys[1800], cat[1200];
+    skills_catalog(cat, sizeof(cat));
+    snprintf(sys, sizeof(sys),
+             "%s\n可用技能（应用即技能）：%s\n"
+             "内置斜杠命令只列出说明、不能直接 RUN；应用/可执行命令一律 RUN: <命令>。\n"
+             "第一次用到没有 skill 说明的命令时，先 RUN: <命令> --help，系统会把它写成 skill。",
+             TASK_SYS, cat);
+
     const char *question = prompt;
     int tools = 0;
     /* A) 确定性预执行： "!<命令> -- <问题>" */
@@ -140,6 +151,9 @@ static int task_child_agent(const char *prompt, const char *model, int threads, 
         size_t n = sep ? (size_t)(sep - prompt - 1) : strlen(prompt + 1);
         if (n >= sizeof(cmd)) n = sizeof(cmd) - 1;
         memcpy(cmd, prompt + 1, n); cmd[n] = 0;
+        char pbuf[800];
+        if (skills_ensure(cmd, pbuf, sizeof(pbuf)) == 0 && pbuf[0])
+            logline("子 agent t%d skill：%.120s", id, pbuf);
         tool_result_t *r = tool_sh(cmd, tbuf, 1800, 30000);
         snprintf(ctx + strlen(ctx), TASK_CTX_CAP - strlen(ctx),
                  "[工具 #%d] $ %s\n退出码=%d 耗时=%ldms%s\n%.*s\n",
@@ -156,9 +170,9 @@ static int task_child_agent(const char *prompt, const char *model, int threads, 
         if (!q) break;
         if (ctx[0])
             snprintf(q, 1024 + TASK_CTX_CAP, "%s\n问题：%s\n已执行的工具结果：\n%s\n请根据以上结果给出最终答复。",
-                     TASK_SYS, question, ctx);
+                     sys, question, ctx);
         else
-            snprintf(q, 1024 + TASK_CTX_CAP, "%s\n问题：%s", TASK_SYS, question);
+            snprintf(q, 1024 + TASK_CTX_CAP, "%s\n问题：%s", sys, question);
         n = engine_ask(&g_ep, model ? model : "", q, 96, threads, ans, 2600, wait_ms);
         free(q);
         if (n == -2) { free(ctx); free(ans); free(tbuf); if (tr) { fputs("== 需要父进程重启引擎\n", tr); fclose(tr); } return -2; }
@@ -174,6 +188,9 @@ static int task_child_agent(const char *prompt, const char *model, int threads, 
         if (nc > 0) {
             for (int ci = 0; ci < nc; ci++) {
                 if (strlen(ctx) + 400 > TASK_CTX_CAP) break;   /* 上下文满了就别再塞，免得撑爆引擎 */
+                char pbuf[800];
+                if (skills_ensure(cmds[ci], pbuf, sizeof(pbuf)) == 0 && pbuf[0])
+                    logline("子 agent t%d skill：%.120s", id, pbuf);
                 tool_result_t *r = tool_sh(cmds[ci], tbuf, 1800, 30000);
                 snprintf(ctx + strlen(ctx), TASK_CTX_CAP - strlen(ctx),
                          "[工具 #%d] $ %s\n退出码=%d 耗时=%ldms%s\n%.*s\n",

@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# 11-browser-deps.sh — 把 CEF/custombrowser 需要的系统运行时收进 payload
+#
+# 背景（第九十五轮实测）：AgentOS 根是只读 squashfs，只有 glibc/llama 的少量库。
+# 把真实 custombrowser（CEF）放到数据盘，`/sh /var/agent/cef/cefclient --help`
+# 在 QEMU 里 rc=127，第一行就是：
+#   error while loading shared libraries: libX11.so.6: cannot open shared object file
+# 这不是“命令没找到”，而是系统级 GTK/X11/NSS/GBM 依赖缺失。
+#
+# 本脚本按 ldd 的真实闭包收集 x86_64 宿主上 CEF 与 Xvfb 的依赖：
+#   payload/lib/custombrowser/<SONAME>   动态库（不含 custombrowser 自带的 libcef/EGL/GLES）
+#   payload/bin/{Xvfb,xauth,xvfb-run}    无桌面环境下 CEF 仍需的虚拟显示
+#   payload/browser/xkb                   Xvfb 的键位数据
+# 09-rootfs-squashfs.sh 会把它们分别装到 /opt/agentos、/usr/share/X11。
+set -euo pipefail
+SRC=$(cd "$(dirname "$0")/.." && pwd)
+CB=${CB_DIR:-/home/user/agentos/cb}
+OUT=${OUT:-$SRC/build/payload}
+CEF=${CEF_BIN:-$CB/cef/cefclient}
+LIBDIR="$OUT/lib/custombrowser"
+
+if [ "$(uname -m)" != x86_64 ]; then
+    echo "11-browser-deps: 非 x86_64，跳过（arm64 的 custombrowser 运行时另行处理）"
+    exit 0
+fi
+if [ ! -x "$CEF" ]; then
+    echo "11-browser-deps: 没有 $CEF，跳过 custombrowser 系统依赖"
+    exit 0
+fi
+if ! command -v Xvfb >/dev/null || ! command -v xauth >/dev/null || ! command -v xvfb-run >/dev/null; then
+    echo "11-browser-deps: 宿主缺 Xvfb/xauth/xvfb-run，无法给 headless CEF 提供显示；跳过" >&2
+    exit 0
+fi
+
+mkdir -p "$LIBDIR" "$OUT/bin" "$OUT/browser"
+# 每次重跑先清空运行时库目录：ldd 输出带前导制表符，早期版本曾把 "\tlibX11.so.6"
+# 当成文件名，必须保证目录里只有干净的 SONAME。
+rm -rf "$LIBDIR"
+mkdir -p "$LIBDIR"
+copied=0
+
+# ldd 输出里 "libfoo.so.6 => /path/libfoo.so.6.1"；按 SONAME 落盘，
+# 这样下游 DT_NEEDED 的 libfoo.so.6 能直接在 LD_LIBRARY_PATH 里命中。
+# custombrowser 自带的 $CB/cef/libcef.so、libEGL.so、libGLESv2.so 不复制：
+# 它们在应用自己的目录里，由 CEF 的 $ORIGIN 解析，重复放进 payload 没有意义。
+copy_deps() {
+    local bin=$1
+    ldd "$bin" 2>/dev/null | while IFS= read -r line; do
+        case "$line" in
+            *"=>"*) name=${line%% *}; name=$(printf '%s' "$name" | tr -d '[:space:]'); path=${line#*=> }; path=${path%% (*};;
+            *) continue;;
+        esac
+        [ -n "$name" ] || continue
+        case "$name" in
+            linux-vdso*|ld-linux*) continue;;
+            # 这些是根 squashfs 已有的 glibc/编译器运行时，绝不能因为 CEF 的 ldd
+            # 被复制到 LD_LIBRARY_PATH 最前面：loader 会优先加载同目录的 libc，
+            # 版本/加载器不匹配时整机所有动态程序都会受影响。
+            libc.so.6|libm.so.6|libgcc_s.so.1|libstdc++.so.6) continue;;
+        esac
+        [ -e "$path" ] || continue
+        case "$path" in
+            "$CB"/cef/*) continue;;
+        esac
+        if [ ! -e "$LIBDIR/$name" ]; then
+            cp -Lf "$path" "$LIBDIR/$name"
+            chmod 755 "$LIBDIR/$name"
+            copied=$((copied + 1))
+        fi
+    done
+}
+
+copy_deps "$CEF"
+copy_deps "$(command -v Xvfb)"
+copy_deps "$(command -v xauth)"
+
+# NSS 的 softokn/freebl 是 libnss3 运行时 dlopen 的，不会出现在 ldd 闭包里；
+# 真浏览器做 TLS 时会需要，按目录一并收进来（有就收，没有不硬造）。
+if [ -d /usr/lib/x86_64-linux-gnu/nss ]; then
+    find /usr/lib/x86_64-linux-gnu/nss -maxdepth 1 -type f -name '*.so*' | while read -r f; do
+        cp -Lf "$f" "$LIBDIR/$(basename "$f")"
+        chmod 755 "$LIBDIR/$(basename "$f")"
+    done
+fi
+
+install -m 755 "$(command -v Xvfb)" "$OUT/bin/Xvfb"
+install -m 755 "$(command -v xauth)" "$OUT/bin/xauth"
+install -m 755 "$(command -v xvfb-run)" "$OUT/bin/xvfb-run"
+# xvfb-run 用 mcookie 生成 Xauthority 的 MIT-MAGIC-COOKIE；BusyBox 没有这个 applet，
+# 缺它时在 guest 里实测只报 `line 155: mcookie: not found`，Xvfb 根本不会启动。
+if command -v mcookie >/dev/null; then
+    install -m 755 "$(command -v mcookie)" "$OUT/bin/mcookie"
+fi
+
+# Xvfb 启动时读 /usr/share/X11/xkb；只读根里没有这个目录，不带走会在启动时
+# 报 Could not load default keymap。4 MB，单独放 payload/browser。
+if [ -d /usr/share/X11/xkb ]; then
+    rm -rf "$OUT/browser/xkb"
+    cp -a /usr/share/X11/xkb "$OUT/browser/xkb"
+fi
+
+echo "11-browser-deps: 已收 $(find "$LIBDIR" -maxdepth 1 -type f | wc -l) 个库，$(du -sh "$LIBDIR" | cut -f1)；Xvfb/xauth/xvfb-run + xkb $(du -sh "$OUT/browser/xkb" 2>/dev/null | cut -f1 || echo 0)"

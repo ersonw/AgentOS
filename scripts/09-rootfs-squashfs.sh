@@ -26,6 +26,13 @@ sudo mkdir -p "$ROOT"/{bin,dev,proc,sys,tmp,etc,var/agent,opt/agentos/{bin,share
 sudo cp -a "$PAYLOAD/bin/." "$ROOT/opt/agentos/bin/"
 sudo cp -a "$PAYLOAD/share/." "$ROOT/opt/agentos/share/"
 sudo cp -a "$PAYLOAD/lib/." "$ROOT/opt/agentos/lib/" 2>/dev/null || true
+# custombrowser/CEF 的运行时依赖：Xvfb 的键位数据必须落在绝对路径 /usr/share/X11/xkb，
+# 只放 /opt/agentos/share 下 Xvfb 不会去读（第九十五轮实测）。
+if [ -d "$PAYLOAD/browser/xkb" ]; then
+  sudo mkdir -p "$ROOT/usr/share/X11"
+  sudo cp -a "$PAYLOAD/browser/xkb" "$ROOT/usr/share/X11/"
+  echo "  Xvfb 键位数据：$(du -sh "$ROOT/usr/share/X11/xkb" | cut -f1) → /usr/share/X11/xkb"
+fi
 # e2fsprogs（mke2fs/resize2fs）：数据分区首次格式化与云主机扩容都要用
 [ -d "$PAYLOAD/sbin" ] && sudo cp -a "$PAYLOAD/sbin" "$ROOT/opt/agentos/" || echo "!! payload 里没有 sbin"
 

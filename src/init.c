@@ -1814,7 +1814,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     if (!s->input[0]) return;
     /* 每轮开始前先看一眼窗口：超过 24 行就把最早的压成一条记忆（跨重启还在） */
     if (s->hist.n > 24)
-        ctx_compress((unsigned char *)&s->hist.text[0][0], UI_MAXLINE, 256, &s->hist.n, 20);
+        ctx_compress((unsigned char *)&s->hist.text[0][0], UI_MAXHIST, (int)sizeof(s->hist.text[0]), &s->hist.n, 20);
     char q[256];
     snprintf(q, sizeof(q), "%s", s->input);
     /* 脚本化自测用：一个输入行里用 ";;" 分隔多条命令，按顺序各走一遍同一 dispatch。
@@ -2164,6 +2164,51 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                     ln = nl ? nl + 1 : NULL;
                 }
             } else ui_hist_add(s, "AI> 还没装任何应用（/git 拉源码，/gh 装 release）", C_WARN);
+        } else if (!strncmp(q, "/skill", 6)) {
+            /* 第九十五轮：应用即技能。所有命令（内置斜杠命令、/opt/agentos/bin、
+             * /var/agent/apps/bin）都进同一张清单；首次用到没有说明的命令时，
+             * 用 --help 探到结果写成 /var/agent/skills/<name>.md，agent 下次直接读。 */
+            const char *a = q + 6;
+            while (*a == ' ') a++;
+            static char buf[4096];
+            if (!*a || !strncmp(a, "list", 4)) {
+                skills_list(buf, sizeof(buf));
+                char *ln = buf;
+                while (ln && *ln) {
+                    char *nl = strchr(ln, '\n');
+                    if (nl) *nl = 0;
+                    if (*ln) ui_hist_add(s, ln, C_TEXT);
+                    ln = nl ? nl + 1 : NULL;
+                }
+            } else if (!strncmp(a, "show", 4)) {
+                char nm[128] = "";
+                sscanf(a + 4, " %127s", nm);
+                if (!nm[0]) ui_hist_add(s, "AI> 用法：/skill show <命令名>", C_WARN);
+                else if (skills_show(nm, buf, sizeof(buf)) == 0) {
+                    char *ln = buf;
+                    while (ln && *ln) {
+                        char *nl = strchr(ln, '\n');
+                        if (nl) *nl = 0;
+                        ui_hist_add(s, ln, C_TEXT);
+                        ln = nl ? nl + 1 : NULL;
+                    }
+                } else ui_hist_add(s, buf, C_WARN);
+            } else if (!strncmp(a, "probe", 5)) {
+                char nm[128] = "";
+                sscanf(a + 5, " %127s", nm);
+                if (!nm[0]) ui_hist_add(s, "AI> 用法：/skill probe <命令名|路径>", C_WARN);
+                else {
+                    int rc = skills_probe(nm, buf, sizeof(buf));
+                    char line[420];
+                    snprintf(line, sizeof(line), "AI> %s", buf);
+                    ui_hist_add(s, line, rc == 0 ? C_TEXT : C_WARN);
+                }
+            } else if (!strncmp(a, "catalog", 3)) {
+                skills_catalog(buf, sizeof(buf));
+                char line[1100];
+                snprintf(line, sizeof(line), "AI> %s", buf);
+                ui_hist_add(s, line, C_TEXT);
+            } else ui_hist_add(s, "AI> 用法：/skill [list|show <名字>|probe <名字|路径>|catalog]", C_WARN);
         } else if (!strncmp(q, "/tasks", 6)) {
             char buf[2048];
             int n = task_list(buf, sizeof(buf));
@@ -2298,7 +2343,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 logline("bench dt=%ldms", dt);
             }
         } else {
-            ui_hist_add(s, "AI> 可用命令：/model [/n]  /pull <url>  /git <repo>  /gh <repo> [资产]  /apps  /provider  /version  /update [/apply]  /timer  /every  /sched  /mcp  /cdp  /sh  /memory  /recall  /devices  /kbd  /clip  /bench  /clear", C_WARN);
+            ui_hist_add(s, "AI> 可用命令：/model [/n]  /pull <url>  /git <repo>  /gh <repo> [资产]  /apps  /skill  /provider  /version  /update [/apply]  /timer  /every  /sched  /mcp  /cdp  /sh  /memory  /recall  /devices  /kbd  /clip  /bench  /clear", C_WARN);
         }
         s->busy = 0;
         ui_set_status(s, "就绪");
@@ -2600,7 +2645,7 @@ static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *t
                 ui_set_status(s, "已复制输入行 %d 字节（Ctrl+V 粘贴）", g_clip_len);
                 logline("clip: 复制 %d 字节（来源=输入行）", g_clip_len);
             } else if (s->hist.n > 0) {
-                const char *last = s->hist.text[(s->hist.n - 1) % UI_MAXLINE];
+                const char *last = s->hist.text[s->hist.n - 1];
                 clip_put(last, strlen(last));
                 ui_set_status(s, "已复制最后一行 %d 字节（Ctrl+V 粘贴）", g_clip_len);
                 logline("clip: 复制 %d 字节（来源=历史末行）", g_clip_len);
@@ -3445,6 +3490,13 @@ int main(int argc, char **argv)
               } else logline("预热：装载子进程起不来 status=%d", g_eng_status);
           } else logline("预热：没找到 *.gguf，跳过（/pull 后需重启或 /model）");
       } }
+
+    /* AGO_SKIP_PROBE=1 时根本没有后台探测进程，顶栏会一直停在“探测中”；
+     * 这里在进入交互前把占位改成真实核数的 ready（第 94 轮同类缺陷的补全）。 */
+    if (getenv("AGO_SKIP_PROBE") && !g_ep_ready && !g_load_busy) {
+        backend_note_ready(&ui);
+        if (have_font) ui_render(&fb, &tx, &ui);
+    }
 
     /* AGO_CMD="/pull http://..."：把一串命令直接塞进输入行并回车。
      * 用途是脚本化验证（ttyS1 交互会丢字符，键盘也没法自动化），走的是同一条 dispatch 路径 */

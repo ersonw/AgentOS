@@ -8,8 +8,9 @@
 #define UI_MAXHIST 512
 
 typedef struct {
-    char text[UI_MAXLINE][1024];   /* 256 太小：/cdp do 的逐动作报告一超就被腰斩（实测截在 "截图 64"） */
-    uint32_t color[UI_MAXLINE];
+    char text[UI_MAXHIST][1024];   /* 第九十五轮：环形上限是 UI_MAXHIST=512，数组却只有 UI_MAXLINE=64，
+                                      * /skill list 一次加 70 行就越界写坏 hist.n（QEMU 实测 segfault）。 */
+    uint32_t color[UI_MAXHIST];
     int n;
     int scroll;          /* 行偏移 */
 } ui_hist_t;

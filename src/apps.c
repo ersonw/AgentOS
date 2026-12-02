@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <ctype.h>
+#include <dirent.h>
 
 #define CURL "/opt/agentos/bin/curl"
 
@@ -331,4 +332,306 @@ int apps_list(char *out, size_t cap)
     }
     fclose(f);
     return n;
+}
+
+/* ================= 第九十五轮：技能注册表 =================
+ * 用户要求：所有命令都能被 agent 调用，应用即技能；首次调用没有说明的命令，
+ * 用 --help 探测并把结果做成 skill。这里不维护白名单：可执行文件出现在
+ * /opt/agentos/bin 或 $APPS/bin 里，就自动进清单；执行前由 skills_ensure()
+ * 惰性探测，避免开机时把每个命令都跑一遍。
+ */
+#include "tool.h"
+
+typedef struct {
+    const char *name;
+    const char *desc;
+} skill_builtin_t;
+
+static const skill_builtin_t g_skill_builtins[] = {
+    {"sh",       "执行任意 shell 命令：/sh <cmd>"},
+    {"apps",     "列出已装应用与入口"},
+    {"git",      "从 GitHub 拉源码并编译/解包"},
+    {"gh",       "从 GitHub Release 安装资产"},
+    {"pull",     "下载 GGUF 模型到数据分区"},
+    {"model",    "列出或切换本地模型"},
+    {"provider", "管理 OpenAI/Anthropic 远端后端"},
+    {"version",  "打印 AgentOS/内核/模型/后端版本"},
+    {"update",   "检查或应用系统更新"},
+    {"timer",    "一次性倒计时提醒"},
+    {"every",    "周期提醒"},
+    {"sched",    "查看/删除定时任务"},
+    {"mcp",      "连接 MCP 服务并调用其工具"},
+    {"cdp",      "查看/操作 Chromium CDP 标签"},
+    {"skill",    "技能清单/探测/查看（本命令）"},
+    {"task",     "起一个可调用命令的子 agent"},
+    {"tasks",    "查看子 agent 任务"},
+    {"memory",   "查看长期记忆"},
+    {"recall",   "按关键词召回记忆"},
+    {"devices",  "列出输入设备"},
+    {"kbd",      "切换键盘布局"},
+    {"clip",     "查看/设置剪贴板"},
+    {"bench",    "跑一次本地引擎基准"},
+    {"clear",    "清空对话"},
+    {NULL, NULL}
+};
+
+const char *skills_root(void)
+{
+    static char buf[256];
+    if (access("/var/agent", W_OK) == 0) snprintf(buf, sizeof(buf), "/var/agent/skills");
+    else snprintf(buf, sizeof(buf), "/tmp/skills");
+    return buf;
+}
+
+static const skill_builtin_t *skill_builtin_find(const char *name)
+{
+    for (int i = 0; g_skill_builtins[i].name; i++)
+        if (!strcmp(g_skill_builtins[i].name, name)) return &g_skill_builtins[i];
+    return NULL;
+}
+
+/* skill 名只留文件名；路径里的 / 不会变成子目录，避免 ../ 写穿 */
+static int skill_sanitize(const char *in, char *out, size_t cap)
+{
+    const char *b = strrchr(in ? in : "", '/');
+    b = b ? b + 1 : (in ? in : "");
+    size_t n = 0;
+    for (const char *p = b; *p && n + 1 < cap; p++) {
+        char c = *p;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '+')
+            out[n++] = c;
+        else
+            out[n++] = '_';
+    }
+    out[n] = 0;
+    return n ? 0 : -1;
+}
+
+static int skill_path(const char *name, char *out, size_t cap)
+{
+    char n[128];
+    if (skill_sanitize(name, n, sizeof(n)) != 0) return -1;
+    snprintf(out, cap, "%s/%s.md", skills_root(), n);
+    return 0;
+}
+
+static int skill_write(const char *name, const char *body)
+{
+    char p[512];
+    if (skill_path(name, p, sizeof(p)) != 0) return -1;
+    mkdirs(skills_root());
+    FILE *f = fopen(p, "w");
+    if (!f) return -1;
+    fprintf(f, "# %s\n\n%s\n", name, body ? body : "");
+    fclose(f);
+    return 0;
+}
+
+int skills_probe(const char *name, char *out, size_t cap)
+{
+    char n[128];
+    if (skill_sanitize(name, n, sizeof(n)) != 0) {
+        snprintf(out, cap, "技能名不合法");
+        return -1;
+    }
+    const skill_builtin_t *b = skill_builtin_find(n);
+    if (b) {
+        char body[400];
+        snprintf(body, sizeof(body), "内置命令：%s\n用法：%s", n, b->desc);
+        skill_write(n, body);
+        snprintf(out, cap, "已写入 skill：%s（内置）", n);
+        return 0;
+    }
+    const char *cmd = (strchr(name, '/') || strchr(name, '.')) ? name : n;
+    char q[420];
+    snprintf(q, sizeof(q), "%s --help", cmd);
+    tool_result_t *r = tool_sh(q, out, cap, 5000);
+    if (!r || r->bytes == 0) {
+        snprintf(out, cap, "%s --help 没有输出（rc=%d）", cmd, r ? r->rc : -1);
+        return -1;
+    }
+    char hdr[256];
+    snprintf(hdr, sizeof(hdr), "探测命令：%s --help\n退出码：%d，耗时：%ld ms%s",
+             cmd, r->rc, r->ms, r->truncated ? "（输出截断）" : "");
+    char body[1600];
+    snprintf(body, sizeof(body), "%s\n\n%s", hdr, out);
+    if (skill_write(n, body) != 0) {
+        snprintf(out, cap, "help 拿到了，但 skill 写不进 %s", skills_root());
+        return -1;
+    }
+    snprintf(out, cap, "已从 --help 建立 skill：%s", n);
+    return 0;
+}
+
+/* 常见 shell 内建命令不探测：它们没有 --help，探测会刷一堆无关 skill */
+static int skill_is_shell_builtin(const char *n)
+{
+    static const char *list[] = {
+        "cd","echo","export","set","unset","test","true","false","read","printf",
+        "exec","exit","return","shift","ulimit","umask","wait","trap","eval","source",
+        ".",":","alias","unalias","type","command","hash","jobs","fg","bg","pwd","let",
+        "ls","cat","cp","mv","rm","mkdir","rmdir","ln","chmod","chown","touch","df","du",
+        "mount","umount","ps","kill","sleep","date","grep","sed","awk","cut","tr","head",
+        "tail","wc","sort","uniq","tar","gzip","gunzip","zcat","wget","nc","ping","ip",
+        "ifconfig","route","hostname","free","uptime","dmesg","sync","reboot","poweroff",
+        NULL
+    };
+    for (int i = 0; list[i]; i++) if (!strcmp(list[i], n)) return 1;
+    return 0;
+}
+
+static int skill_command_exists(const char *n)
+{
+    if (strchr(n, '/')) return access(n, X_OK) == 0;
+    char p[512];
+    const char *dirs[] = { NULL, "/opt/agentos/bin", "/bin", "/usr/bin", "/sbin", "/usr/sbin" };
+    dirs[0] = NULL;
+    for (int i = 0; i < 6; i++) {
+        const char *d = i ? dirs[i] : NULL;
+        if (i == 0) {
+            snprintf(p, sizeof(p), "%s/bin/%s", apps_root(), n);
+        } else {
+            snprintf(p, sizeof(p), "%s/%s", d, n);
+        }
+        if (access(p, X_OK) == 0) return 1;
+    }
+    return 0;
+}
+
+int skills_ensure(const char *cmd, char *out, size_t cap)
+{
+    if (!cmd) return -1;
+    const char *p = cmd;
+    while (*p == ' ' || *p == '\t') p++;
+    char n[128]; size_t l = 0;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\n' && l + 1 < sizeof(n)) n[l++] = *p++;
+    n[l] = 0;
+    if (!n[0]) return -1;
+    if (skill_builtin_find(n) || skill_is_shell_builtin(n)) return 0;
+    char sp[512];
+    if (skill_path(n, sp, sizeof(sp)) == 0 && access(sp, R_OK) == 0) return 0;
+    if (!skill_command_exists(n)) return -1;   /* 命令本身不存在，不能凭空造 skill */
+    return skills_probe(n, out, cap);
+}
+
+/* .so / .so.1 也是 0755，但不是“命令”；不排掉会把 /opt/agentos/bin 里
+ * 几十个共享库当应用列出来，agent 的技能清单会被库名淹没。 */
+static int skill_is_libname(const char *n)
+{
+    size_t l = strlen(n);
+    return (l > 3 && !strcmp(n + l - 3, ".so")) || strstr(n, ".so.");
+}
+
+static int skill_append_name(char *out, size_t cap, size_t *used, const char *name)
+{
+    if (!name || !name[0] || name[0] == '.' || skill_is_libname(name)) return 0;
+    /* 去重：清单短，线性搜足够 */
+    char needle[160];
+    snprintf(needle, sizeof(needle), " %s ", name);
+    if (strstr(out, needle)) return 0;
+    if (*used + strlen(name) + 3 >= cap) return 0;
+    *used += (size_t)snprintf(out + *used, cap - *used, "%s ", name);
+    return 1;
+}
+
+static void skill_add_dir(const char *dir, char *out, size_t cap, size_t *used)
+{
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        char p[512];
+        snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
+        if (!skill_is_libname(e->d_name) && access(p, X_OK) == 0)
+            skill_append_name(out, cap, used, e->d_name);
+    }
+    closedir(d);
+}
+
+int skills_catalog(char *out, size_t cap)
+{
+    char built[512] = "", bins[700] = "";
+    size_t bu = 0, bi = 0;
+    for (int i = 0; g_skill_builtins[i].name; i++)
+        bu += (size_t)snprintf(built + bu, sizeof(built) - bu, "%s ", g_skill_builtins[i].name);
+    char appbin[512];
+    snprintf(appbin, sizeof(appbin), "%s/bin", apps_root());
+    skill_add_dir(appbin, bins, sizeof(bins), &bi);
+    skill_add_dir("/opt/agentos/bin", bins, sizeof(bins), &bi);
+    snprintf(out, cap,
+             "内置命令：%s；应用/可执行：%s；规则：任何命令都能用 RUN: <命令> 调用；"
+             "第一次遇到没有说明的命令，先 RUN: <命令> --help 探测，系统会把它写成 skill。",
+             built, bins[0] ? bins : "(暂无)");
+    return 0;
+}
+
+int skills_list(char *out, size_t cap)
+{
+    if (!cap) return -1;
+    size_t used = 0;
+    out[0] = 0;
+
+#define SKILL_ADD(...) do { \
+        if (used + 1 < cap) { \
+            snprintf(out + used, cap - used, __VA_ARGS__); \
+            used = strlen(out); \
+        } \
+    } while (0)
+
+    SKILL_ADD("内置命令：\n");
+    for (int i = 0; g_skill_builtins[i].name; i++) {
+        if (used + 2 >= cap) break;
+        SKILL_ADD("  /%s — %s\n", g_skill_builtins[i].name, g_skill_builtins[i].desc);
+    }
+    SKILL_ADD("应用/命令：\n");
+    char appbin[512];
+    snprintf(appbin, sizeof(appbin), "%s/bin", apps_root());
+    const char *dirs[] = { appbin, "/opt/agentos/bin" };
+    for (int di = 0; di < 2; di++) {
+        DIR *d = opendir(dirs[di]);
+        if (!d) continue;
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            if (used + 2 >= cap) break;
+            char p[512], sp[512];
+            snprintf(p, sizeof(p), "%s/%s", dirs[di], e->d_name);
+            if (skill_is_libname(e->d_name) || access(p, X_OK) != 0) continue;
+            if (skill_path(e->d_name, sp, sizeof(sp)) == 0 && access(sp, R_OK) == 0) {
+                FILE *f = fopen(sp, "r");
+                char first[160] = "";
+                if (f) {
+                    char l[160];
+                    while (fgets(l, sizeof(l), f)) {
+                        trim(l);
+                        if (!l[0] || l[0] == '#') continue;
+                        snprintf(first, sizeof(first), "%s", l);
+                        break;
+                    }
+                    fclose(f);
+                }
+                SKILL_ADD("  %s — %s\n", e->d_name, first[0] ? first : "已有 skill");
+            } else {
+                SKILL_ADD("  %s — 未探测（/skill probe %s）\n", e->d_name, e->d_name);
+            }
+        }
+        closedir(d);
+    }
+#undef SKILL_ADD
+    return 0;
+}
+
+int skills_show(const char *name, char *out, size_t cap)
+{
+    char p[512];
+    if (skill_path(name, p, sizeof(p)) != 0 || access(p, R_OK) != 0) {
+        snprintf(out, cap, "还没有 %s 的 skill：先 /skill probe %s", name, name);
+        return -1;
+    }
+    FILE *f = fopen(p, "r");
+    if (!f) { snprintf(out, cap, "读不了 %s", p); return -1; }
+    size_t n = fread(out, 1, cap - 1, f);
+    out[n] = 0;
+    fclose(f);
+    return 0;
 }

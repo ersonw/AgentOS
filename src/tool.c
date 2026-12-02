@@ -45,6 +45,10 @@ tool_result_t *tool_sh(const char *cmd, char *out, size_t cap, long timeout_ms)
         if (p[1] > 2) close(p[1]);
         int devnull = open("/dev/null", O_RDONLY);
         if (devnull >= 0) { dup2(devnull, 0); if (devnull > 2) close(devnull); }
+        /* 第九十五轮：/sh 继承 cwd=/（只读 squashfs），custombrowser 默认把 config.dat /
+         * custombrowser.db.key 写当前目录，实测在 guest 里报 read-only file system。
+         * agent 调用的命令统一落到可写数据区；没有 /var/agent 的容器环境退 /tmp。 */
+        if (chdir("/var/agent") != 0) chdir("/tmp");
         {   /* 第八十八轮：用户报"通过 /sh 调不到已安装的 custombrowser"。
              * /sh 子进程只继承了 agent 主进程的环境，PATH 可能没带上应用目录；
              * 这里在 exec 前显式把"系统 bin + 已安装应用 bin"排在最前面，
@@ -62,7 +66,10 @@ tool_result_t *tool_sh(const char *cmd, char *out, size_t cap, long timeout_ms)
              * 自带库放在安装目录的 lib/ 下（不是 bin/）。只把 bin 放进 PATH 不够，
              * 库目录也必须进 LD_LIBRARY_PATH，否则就是"命令找到了、libxxx.so 找不到"。
              * 约定 /var/agent/apps/lib 放自带库，opt 的库也一并给上。 */
-            snprintf(nl, sizeof(nl), "/var/agent/apps/lib:/var/agent/apps/bin:/opt/agentos/lib:/opt/agentos/bin%s%s",
+            /* 第九十五轮：CEF 的系统库（X11/GTK/NSS/GBM…）不放进 /lib，而是收在
+             * /opt/agentos/lib/custombrowser，避免和根内 glibc 库混放；它必须排在
+             * 应用自带库前面，否则 /sh 起 cefclient 仍是 libX11.so.6 not found。 */
+            snprintf(nl, sizeof(nl), "/opt/agentos/lib/custombrowser:/var/agent/apps/lib:/var/agent/apps/bin:/opt/agentos/lib:/opt/agentos/bin%s%s",
                      (oldl && *oldl) ? ":" : "", (oldl && *oldl) ? oldl : "");
             setenv("LD_LIBRARY_PATH", nl, 1);
         }

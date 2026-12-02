@@ -168,5 +168,10 @@ for c in mke2fs resize2fs; do
 done
 ls -1 "$OUT/sbin" 2>/dev/null | tr '\n' ' '; echo
 
+# 5) custombrowser / CEF 的系统运行时（X11/GTK/NSS/GBM + Xvfb/xauth）
+# 第九十五轮 QEMU 实测：未收这些库时 `cefclient --help` 在 guest 里直接
+# `error while loading shared libraries: libX11.so.6`，rc=127。
+OUT="$OUT" bash "$(cd "$(dirname "$0")" && pwd)/11-browser-deps.sh"
+
 echo "-- payload: $(du -sh "$OUT" | cut -f1)  $(find "$OUT" -type f | wc -l) 个文件"
 ls -1 "$OUT/bin" | head -8
