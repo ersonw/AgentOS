@@ -1619,6 +1619,12 @@ static void render_answer(ui_state_t *s, const char *A)
 #define MAIN_TOOL_CTX    1200
 #define MAIN_TOOL_OUT    600
 #define MAIN_TOOL_PROMPT 2400
+/* 工具结果摘要给终答模型看，必须保留“第一行之后才是正文”的常见输出形态：
+ * df -h 第一行是表头、第二行才是根分区使用率；ls 多行目录更是如此。
+ * 仍设每工具 10 行/360 字节和总 1200 字节上限，避免 1.5B/TCG 的终答 prefill
+ * 回到 290 token 以上、把一次回复拖过 600 s。 */
+#define MAIN_TOOL_DIGEST_LINES 10
+#define MAIN_TOOL_DIGEST_BYTES 360
 
 typedef struct {
     int  active;
@@ -1686,6 +1692,63 @@ static int main_tool_has_sysinfo(void)
     }
     return hv && hm && hu;
 }
+
+static void main_tool_digest_cat(const char *s, size_t n)
+{
+    size_t used = strlen(g_mt.digest);
+    size_t cap = sizeof(g_mt.digest);
+    if (used + 1 >= cap || !s || !n) return;
+    if (n > cap - 1 - used) n = cap - 1 - used;
+    memcpy(g_mt.digest + used, s, n);
+    g_mt.digest[used + n] = 0;
+}
+
+/* 把一个工具输出压成有上限的多行摘要。第一行保留在 "[cmd] " 同一行，
+ * 方便 main_tool_make_sysinfo_answer 继续按原格式解析 /version、/model、
+ * uname -r；后续行缩进两格，既保留 df/ls 的正文，也不和下一个工具的
+ * "[cmd]" 头混在一起。 */
+static void main_tool_digest_add(const char *cmd, const char *out)
+{
+    char head[180];
+    snprintf(head, sizeof(head), "[%.120s] ", cmd ? cmd : "");
+    main_tool_digest_cat(head, strlen(head));
+
+    const char *p = out;
+    while (p && (*p == '\n' || *p == '\r' || *p == ' ' || *p == '\t')) p++;
+    if (!p || !*p) {
+        main_tool_digest_cat("（无输出）\n\n", strlen("（无输出）\n\n"));
+        return;
+    }
+    if (!strncmp(p, "AI> ", 4)) p += 4;
+
+    int lines = 0, more = 0;
+    size_t bytes = 0;
+    while (*p) {
+        const char *e = p;
+        while (*e && *e != '\n' && *e != '\r') e++;
+        size_t n = (size_t)(e - p);
+        if (n) {
+            if (lines >= MAIN_TOOL_DIGEST_LINES || bytes >= MAIN_TOOL_DIGEST_BYTES) {
+                more = 1;
+                break;
+            }
+            size_t remain = MAIN_TOOL_DIGEST_BYTES - bytes;
+            if (n > remain) { n = remain; more = 1; }
+            if (lines > 0) main_tool_digest_cat("  ", 2);
+            main_tool_digest_cat(p, n);
+            main_tool_digest_cat("\n", 1);
+            bytes += n;
+            lines++;
+        }
+        if (*e == '\r') e++;
+        if (*e == '\n') e++;
+        p = e;
+        while (*p == '\n' || *p == '\r') p++;
+    }
+    if (more) main_tool_digest_cat("  …（摘要截断）\n", strlen("  …（摘要截断）\n"));
+    main_tool_digest_cat("\n", 1);
+}
+
 
 /* 系统信息三项是确定值：/version、/model、uname -r 的第一行已经够拼出
  * “版本/模型文件名/内核”。1.5B 在异步路径的第二次终答实测只回了
@@ -1771,7 +1834,8 @@ static void main_tool_prompt(char *out, size_t cap)
         else
             snprintf(out, cap,
                      "最终答复。只能使用下面的工具结果回答原问题；"
-                     "不要写工具结果之外的信息；不要输出 RUN。\n"
+                     "不要写工具结果之外的信息；不要输出 RUN；"
+                     "已成功执行过的命令不要重复执行。\n"
                      "问题：%s\n已执行工具结果：\n%s\n已执行命令：%s\n",
                      g_mt.base, g_mt.digest, done[0] ? done : "（无）");
     }
@@ -1830,17 +1894,12 @@ static int main_tool_run(ui_state_t *s, const char *ans)
                  internal ? "(内置)" : "", rc, ms, first);
         ui_hist_add(s, line, rc == 0 ? C_TEXT : C_WARN);
 
-        /* 终答只带每个工具的第一行摘要，不再把 600 字节原始输出整段塞回去。
+        /* 终答只带每个工具的有界多行摘要，不再把 600 字节原始输出整段塞回去。
          * 宿主实测：完整 ctx 的终答 prompt 要 290 token，TCG 上超过 600 s；
-         * 摘要后同一组 /version、/model、uname 结果只要约 113 token，
-         * 同时模型仍能答出版本、模型名和内核。 */
-        {
-            const char *v = first;
-            if (!strncmp(v, "AI> ", 4)) v += 4;
-            snprintf(g_mt.digest + strlen(g_mt.digest),
-                     sizeof(g_mt.digest) - strlen(g_mt.digest),
-                     "[%s] %s\n", cmds[i], v);
-        }
+         * 但只留第一行会把 df -h 第二行的使用率、ls 的其余目录全部丢掉，
+         * 1.5B 只能重复执行同一条命令。现在保留前 10 行/360 字节，
+         * 系统信息三件套仍按首行解析，其他工具也能读到正文。 */
+        main_tool_digest_add(cmds[i], out);
 
         snprintf(g_mt.ctx + strlen(g_mt.ctx), sizeof(g_mt.ctx) - strlen(g_mt.ctx),
                  "[工具 #%d] $ %s\n退出码=%d 耗时=%ldms%s\n%.*s\n",
