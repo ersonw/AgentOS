@@ -1084,6 +1084,77 @@ static void pull_fp(const char *url, char *out)
     snprintf(out, 17, "%016llx", h);
 }
 
+
+/* 第八十九轮：暂存总量上限。
+ * 84 轮只按"7 天没动"回收，一台 1.9 GB 数据分区的机器如果反复拉大模型失败，
+ * 几个半截文件就能把 /var/agent 吃满（历史、偏好、模型目录全在同一分区）。
+ * 这里按总量回收：除当前这条 URL 的指纹目录外，超上限就从最旧的开始删；
+ * 当前那条永远不动，不能把正在续传的文件删掉。 */
+static long dir_bytes(const char *path)
+{
+    DIR *d = opendir(path);
+    if (!d) return 0;
+    long sum = 0;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] == '.') continue;
+        char p[600]; struct stat st;
+        snprintf(p, sizeof(p), "%s/%s", path, de->d_name);
+        if (stat(p, &st) == 0 && S_ISREG(st.st_mode)) sum += (long)st.st_size;
+    }
+    closedir(d);
+    return sum;
+}
+
+typedef struct { char path[600]; long size; time_t mtime; } stage_ent_t;
+
+static int stage_ent_cmp(const void *a, const void *b)
+{
+    const stage_ent_t *x = a, *y = b;
+    return (x->mtime < y->mtime) ? -1 : (x->mtime > y->mtime);
+}
+
+static void stage_reclaim(const char *tmpd, const char *cur_fp)
+{
+    const char *e = getenv("AGO_STAGE_MAX_MB");
+    long cap_mb = e ? atol(e) : 1024;
+    if (cap_mb <= 0) return;
+    long cap = cap_mb * 1048576L;
+
+    DIR *pd = opendir(tmpd);
+    if (!pd) return;
+    stage_ent_t ents[64]; int n = 0; long total = 0;
+    struct dirent *de;
+    while ((de = readdir(pd)) && n < (int)(sizeof(ents) / sizeof(ents[0]))) {
+        if (de->d_name[0] == '.') continue;
+        if (cur_fp && strcmp(de->d_name, cur_fp) == 0) continue;   /* 正在续传的这条不参与回收 */
+        snprintf(ents[n].path, sizeof(ents[n].path), "%s/%s", tmpd, de->d_name);
+        struct stat st;
+        if (stat(ents[n].path, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        ents[n].size = dir_bytes(ents[n].path);
+        ents[n].mtime = st.st_mtime;
+        total += ents[n].size;
+        n++;
+    }
+    closedir(pd);
+    if (total <= cap) return;
+
+    qsort(ents, n, sizeof(ents[0]), stage_ent_cmp);
+    long before = total;
+    for (int i = 0; i < n && total > cap; i++) {
+        char cmd[700];
+        snprintf(cmd, sizeof(cmd), "/bin/busybox rm -rf '%s' 2>/dev/null", ents[i].path);
+        if (system(cmd) == 0) {
+            total -= ents[i].size;
+            logline("pull: 暂存超上限（%ld MB > %ld MB），回收最旧 %s（%ld MB）",
+                    before / 1048576, cap_mb, ents[i].path, ents[i].size / 1048576);
+        }
+    }
+    if (total > cap)
+        logline("pull: 暂存回收后仍 %ld MB（> %ld MB），当前这条不动，继续下载但注意分区余量",
+                total / 1048576, cap_mb);
+}
+
 static void cmd_pull(ui_state_t *s, const char *url, const char *dir)
 {
     if (!url[0]) { ui_hist_add(s, "AI> 用法：/pull <gguf 的 http(s) 地址>", C_WARN); return; }
@@ -1162,6 +1233,7 @@ static void cmd_pull(ui_state_t *s, const char *url, const char *dir)
         }
         closedir(pd);
     }
+    stage_reclaim(tmpd, fp);
     /* 第八十一轮：断点续传。之前这里是 unlink(staged)——断一次网，已下的几百 MB 直接扔，
      * 慢网/大模型上等于从头再来。现在保留暂存文件，下次 /pull 用 curl -C - 接着要。 */
     struct stat have_st;
@@ -2998,7 +3070,7 @@ int main(int argc, char **argv)
         if (net_up(ifn, sizeof(ifn), ip, sizeof(ip))) {
             logline("net: %s up ip=%s（%s）", ifn, ip,
                     getenv("AGO_NET_IP") ? "静态配置" : "DHCP");
-            snprintf(ui.backend, sizeof(ui.backend), "%s %s", ifn, ip);
+            snprintf(ui.net, sizeof(ui.net), "%s %s", ifn, ip);
             /* 连通性自证：AGO_NET_TEST="host:port" 时真建一次 TCP 连接（busybox nc），
              * 连不上就如实记失败——不拿"拿到 IP"冒充"能上网" */
             {   const char *u = getenv("AGO_NET_TEST");
@@ -3323,7 +3395,12 @@ int main(int argc, char **argv)
               if (ncpu < 1) ncpu = 1; if (ncpu > 8) ncpu = 8;
               logline("预热：后台装载 %s（线程 %ld，不阻塞输入）", model, ncpu);
               if (engine_load_begin(&g_load, model, (int)ncpu, 240000) == 0) {
-                  if (!engine_load_poll(&g_load)) {
+                  int ldone = engine_load_poll(&g_load);
+                  /* 第八十九轮：预热撞上探测在装同一台引擎时，begin 会走 ENG_LD_WAIT_OWNER，
+                   * 20 s 到点按"仍在装载"返回 rc=-2。原来这里既不当 busy 也不当 ready，
+                   * 预热就此静默放弃 —— 顶栏永远停在 loading，直到用户提问才被动装完。
+                   * rc=-2 要按"接着等"处理：置 busy，交给主循环的 load_poll_ui 重挂 240 s 等待。 */
+                  if (!ldone || g_load.rc == -2) {
                       g_load_busy = 1;
                       if (g_load.pid > 0) g_ep.pid = g_load.pid;
                       { long nc = sysconf(_SC_NPROCESSORS_ONLN); if (nc < 1) nc = 1;
@@ -3335,7 +3412,8 @@ int main(int argc, char **argv)
                       backend_note_ready(&ui);
                       ui_set_status(&ui, "就绪 - 引擎已预热 %ld ms", (long)ETICK() - g_load.t0);
                       if (have_font) ui_render(&fb, &tx, &ui);
-                  }
+                  } else logline("预热：装载判失败 rc=%d status=%d（第一问时 engine_ask 会再等）",
+                                 g_load.rc, g_eng_status);
               } else logline("预热：装载子进程起不来 status=%d", g_eng_status);
           } else logline("预热：没找到 *.gguf，跳过（/pull 后需重启或 /model）");
       } }

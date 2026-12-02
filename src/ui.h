@@ -19,6 +19,7 @@ typedef struct {
     char model[64];
     char quant[24];
     char backend[96];   /* 第七十六轮：原来 24 字节把 probe 的判定句截成"engine-fail n=0 exit=-9"这种半句 */
+    char net[64];       /* 第八十九轮：网络单独一栏，别再覆盖 backend（原来 net_up 直接写 backend，后端判定句被顶掉） */
     float tok_s;
     int vram_used_mb, vram_total_mb;
     int ctx_used, ctx_total;

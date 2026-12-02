@@ -116,14 +116,33 @@ static void draw_status(fb_t *fb, text_t *t, ui_state_t *s)
     fb_hline(fb, 0, STATUS_H - 1, fb->w, C_BORDER);
 
     text_t a = *t; a.fg = C_TEXT;
-    char left[128], right[192];
+    char left[128], right[256];
     snprintf(left, sizeof(left), "%s %s", s->model[0] ? s->model : "未加载模型", s->quant);
     {   /* 第八十八轮：三个数字都来自真实测量；显存没有可读来源时显示 "-"，不写假的 0/0 */
         char vr[32];
         if (s->vram_total_mb > 0) snprintf(vr, sizeof(vr), "VRAM %d/%d MB", s->vram_used_mb, s->vram_total_mb);
         else snprintf(vr, sizeof(vr), "VRAM -");
-        snprintf(right, sizeof(right), "%s  %.2f tok/s  %s  ctx %d/%d",
-                 s->backend, s->tok_s, vr, s->ctx_used, s->ctx_total);
+        /* 第八十九轮：后端判定句可能很长（"CPU x4 - loading（后台装载中，首个提问继续等）"），
+         * 加上数字和网络栏会顶到左边的模型名上，两段文字糊成一片。括号里的补充说明本来
+         * 也会出现在底栏，这里只留括号前的状态，再按实际宽度决定要不要网络栏。 */
+        char bk[96]; snprintf(bk, sizeof(bk), "%s", s->backend);
+        char *par = strstr(bk, "（"); if (par) *par = 0;
+        while (bk[0] && bk[strlen(bk) - 1] == ' ') bk[strlen(bk) - 1] = 0;
+        int navail = fb->w - 2 * PAD;
+        snprintf(right, sizeof(right), "%s  %.2f tok/s  %s  ctx %d/%d%s%s",
+                 bk, s->tok_s, vr, s->ctx_used, s->ctx_total,
+                 s->net[0] ? "  · " : "", s->net);
+        if (text_width(&a, right) + text_width(&a, left) + 16 > navail && s->net[0]) {
+            snprintf(right, sizeof(right), "%s  %.2f tok/s  %s  ctx %d/%d",
+                     bk, s->tok_s, vr, s->ctx_used, s->ctx_total);
+        }
+        if (text_width(&a, right) + text_width(&a, left) + 16 > navail) {
+            snprintf(bk, sizeof(bk), "%s", s->backend);
+            par = strstr(bk, "（"); if (par) *par = 0;
+            if (strlen(bk) > 20) { int cut = 20; while (cut > 0 && ((unsigned char)bk[cut] & 0xC0) == 0x80) cut--; bk[cut] = 0; }
+            snprintf(right, sizeof(right), "%s  %.2f tok/s  ctx %d/%d",
+                     bk, s->tok_s, s->ctx_used, s->ctx_total);
+        }
     }
 
     text_draw(fb, &a, PAD, 7, left);

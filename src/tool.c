@@ -58,7 +58,11 @@ tool_result_t *tool_sh(const char *cmd, char *out, size_t cap, long timeout_ms)
                      (oldp && *oldp) ? ":" : "", (oldp && *oldp) ? oldp : "");
             setenv("PATH", np, 1);
             char nl[700];
-            snprintf(nl, sizeof(nl), "/var/agent/apps/bin:/opt/agentos/bin%s%s",
+            /* 第八十九轮补充：Linux 侧的应用很多是 .run 自解压包装出来的，
+             * 自带库放在安装目录的 lib/ 下（不是 bin/）。只把 bin 放进 PATH 不够，
+             * 库目录也必须进 LD_LIBRARY_PATH，否则就是"命令找到了、libxxx.so 找不到"。
+             * 约定 /var/agent/apps/lib 放自带库，opt 的库也一并给上。 */
+            snprintf(nl, sizeof(nl), "/var/agent/apps/lib:/var/agent/apps/bin:/opt/agentos/lib:/opt/agentos/bin%s%s",
                      (oldl && *oldl) ? ":" : "", (oldl && *oldl) ? oldl : "");
             setenv("LD_LIBRARY_PATH", nl, 1);
         }

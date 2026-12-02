@@ -342,8 +342,12 @@ int engine_load_poll(eng_load_t *L)
     if (L->state == ENG_LD_OK || L->state == ENG_LD_FAIL) return 1;
 
     if (L->state == ENG_LD_WAIT_OWNER) {
-        if (tcp_ready(200) == 0) {
-            log_eng("在役引擎 pid=%d 装完了（%.1f s），复用", L->owner, (double)((long)ETICK() - L->t0) / 1000.0);
+        /* 第八十九轮：这里原来用 tcp_ready 判"装完"，可 llama-server 是先把监听 socket
+         * bind 上、再装模型、装完 /health 才 200。实测（ISO98 盘直启）：预热与探测抢同一台引擎时
+         * 0.5 s 就打"在役引擎装完了，复用"、界面写"装载完成 516 ms"，之后真正等端口又等了 20 s，
+         * 顶栏先撒谎再回退。判据改成 /health 200，跟别的路径一致。 */
+        if (health_ready(300) == 0) {
+            log_eng("在役引擎 pid=%d 装完了（%.1f s，/health 200），复用", L->owner, (double)((long)ETICK() - L->t0) / 1000.0);
             L->state = ENG_LD_OK; L->rc = 0; g_eng_status = 0;
             return 1;
         }
