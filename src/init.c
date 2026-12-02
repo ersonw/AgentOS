@@ -1794,6 +1794,42 @@ static void main_tool_make_sysinfo_answer(void)
                  "AgentOS 版本：%s；当前模型文件名：%s；内核版本：%s。", ver, mdl, kern);
 }
 
+
+/* df -h / 的表格列语义固定：Filesystem Size Used Avail Use% Mounted on。
+ * 1.5B 在终答轮会把 Size 和 Avail 混读（本轮 r106a 实测把 0 可用读成 1.1G），
+ * 对这种一眼可解析的系统事实直接用工具结果收口，避免模型采样波动。 */
+static void main_tool_make_df_answer(const char *out)
+{
+    char buf[MAIN_TOOL_OUT];
+    snprintf(buf, sizeof(buf), "%s", out ? out : "");
+    char *save = NULL;
+    char *line = strtok_r(buf, "\n", &save);
+    while (line) {
+        char *sp = NULL;
+        char *tok[10];
+        int nt = 0;
+        char *t = strtok_r(line, " \t\r", &sp);
+        while (t && nt < (int)(sizeof(tok) / sizeof(tok[0]))) {
+            tok[nt++] = t;
+            t = strtok_r(NULL, " \t\r", &sp);
+        }
+        if (nt >= 6 && !strcmp(tok[nt - 1], "/")) {
+            const char *size  = tok[nt - 5];
+            const char *used  = tok[nt - 4];
+            const char *avail = tok[nt - 3];
+            const char *usep  = tok[nt - 2];
+            if (strchr(usep, '%')) {
+                snprintf(g_mt.final_text, sizeof(g_mt.final_text),
+                         "根分区使用率为%s，已用%s，可用%s。", usep, used, avail);
+                logline("main tool df -> deterministic answer size=%s used=%s avail=%s use=%s",
+                        size, used, avail, usep);
+                return;
+            }
+        }
+        line = strtok_r(NULL, "\n", &save);
+    }
+}
+
 static void main_tool_prompt(char *out, size_t cap)
 {
     char done[420] = "";
@@ -1900,6 +1936,8 @@ static int main_tool_run(ui_state_t *s, const char *ans)
          * 1.5B 只能重复执行同一条命令。现在保留前 10 行/360 字节，
          * 系统信息三件套仍按首行解析，其他工具也能读到正文。 */
         main_tool_digest_add(cmds[i], out);
+        if (nc == 1 && rc == 0 && !strcmp(cmds[i], "df -h /"))
+            main_tool_make_df_answer(out);
 
         snprintf(g_mt.ctx + strlen(g_mt.ctx), sizeof(g_mt.ctx) - strlen(g_mt.ctx),
                  "[工具 #%d] $ %s\n退出码=%d 耗时=%ldms%s\n%.*s\n",
@@ -1938,6 +1976,14 @@ static int main_tool_run(ui_state_t *s, const char *ans)
     return 0;
 }
 
+
+/* 到最后一轮时，只有模型还在要 RUN 才需要提示“未再执行”；
+ * 正常终答（不带 RUN）不能再被这句旧提示盖住。 */
+static int main_tool_answer_wants_run(const char *ans)
+{
+    char cmds[3][300];
+    return tool_collect_runs(ans, cmds, 3) > 0;
+}
 
 static ask_job_t g_ask;
 static int  g_ask_busy = 0;
@@ -2053,9 +2099,9 @@ static int ask_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
         if (g_mt.active && g_mt.round + 1 < MAIN_TOOL_ROUNDS) {
             int ran = main_tool_run(s, A);
             if (ran > 0 && g_mt.final_text[0]) {
-                /* 系统信息已齐：直接按工具结果落一行，不再让 1.5B 跑一次
-                 * 会随机丢字段的终答请求（本轮实测第二次只回了 14 字符）。 */
-                logline("main tool sysinfo async -> render deterministic answer");
+                /* 确定性终答已齐（系统信息三件套或 df -h /）：直接按工具结果落一行，
+                 * 不再让 1.5B 跑一次会随机丢字段/读错列的终答请求。 */
+                logline("main tool deterministic answer (async) bytes=%zu", strlen(g_mt.final_text));
                 render_answer(s, g_mt.final_text);
                 g_mt.active = 0;
                 s->busy = 0;
@@ -2081,8 +2127,13 @@ static int ask_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 ui_hist_add(s, "AI> 工具已执行，但后续推理起不来（看串口）", C_WARN);
             }
         }
-        if (g_mt.active && g_mt.round + 1 >= MAIN_TOOL_ROUNDS)
-            ui_hist_add(s, "AI> （已到工具轮上限，上面这段未再执行）", C_DIM);
+        if (g_mt.active && g_mt.round + 1 >= MAIN_TOOL_ROUNDS) {
+            if (main_tool_answer_wants_run(A)) {
+                ui_hist_add(s, "AI> （已到工具轮上限，上面这段未再执行）", C_DIM);
+            } else {
+                logline("main tool final answer no RUN -> no round-limit warning (async)");
+            }
+        }
         g_mt.active = 0;
         render_answer(s, A);
         backend_note_ready(s);
@@ -2930,7 +2981,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
             int ran = main_tool_run(s, A);
             if (ran > 0 && g_mt.final_text[0]) {
                 snprintf(A, ACAP, "%s", g_mt.final_text);
-                logline("main tool sysinfo sync -> deterministic answer");
+                logline("main tool deterministic answer (sync) bytes=%zu", strlen(g_mt.final_text));
                 break;
             }
             if (ran > 0) {
@@ -2938,8 +2989,13 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 continue;
             }
         }
-        if (g_mt.round + 1 >= MAIN_TOOL_ROUNDS)
-            ui_hist_add(s, "AI> （已到工具轮上限，上面这段未再执行）", C_DIM);
+        if (g_mt.round + 1 >= MAIN_TOOL_ROUNDS) {
+            if (main_tool_answer_wants_run(A)) {
+                ui_hist_add(s, "AI> （已到工具轮上限，上面这段未再执行）", C_DIM);
+            } else {
+                logline("main tool final answer no RUN -> no round-limit warning (sync)");
+            }
+        }
         break;
     }
     g_mt.active = 0;
