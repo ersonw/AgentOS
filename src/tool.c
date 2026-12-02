@@ -45,6 +45,23 @@ tool_result_t *tool_sh(const char *cmd, char *out, size_t cap, long timeout_ms)
         if (p[1] > 2) close(p[1]);
         int devnull = open("/dev/null", O_RDONLY);
         if (devnull >= 0) { dup2(devnull, 0); if (devnull > 2) close(devnull); }
+        {   /* 第八十八轮：用户报"通过 /sh 调不到已安装的 custombrowser"。
+             * /sh 子进程只继承了 agent 主进程的环境，PATH 可能没带上应用目录；
+             * 这里在 exec 前显式把"系统 bin + 已安装应用 bin"排在最前面，
+             * 并把 LD_LIBRARY_PATH 一起补上——否则"命令找到了、库找不到"看起来
+             * 也是同一种"无法调用"，会被误判成没装。 */
+            const char *oldp = getenv("PATH");
+            const char *oldl = getenv("LD_LIBRARY_PATH");
+            char np[900];
+            snprintf(np, sizeof(np),
+                     "/var/agent/apps/bin:/opt/agentos/bin:/bin:/sbin:/usr/bin:/usr/sbin%s%s",
+                     (oldp && *oldp) ? ":" : "", (oldp && *oldp) ? oldp : "");
+            setenv("PATH", np, 1);
+            char nl[700];
+            snprintf(nl, sizeof(nl), "/var/agent/apps/bin:/opt/agentos/bin%s%s",
+                     (oldl && *oldl) ? ":" : "", (oldl && *oldl) ? oldl : "");
+            setenv("LD_LIBRARY_PATH", nl, 1);
+        }
         execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
         _exit(127);
     }
@@ -94,6 +111,8 @@ tool_result_t *tool_sh(const char *cmd, char *out, size_t cap, long timeout_ms)
     if (killed)      g_tr.rc = -2;
     else if (WIFSIGNALED(st)) g_tr.rc = -3;
     else g_tr.rc = WEXITSTATUS(st);
+    if (g_tr.rc == 127)   /* 第八十八轮：127 就是"找不到命令"，把 PATH 写进日志，别再靠猜 */
+        logline("tool: 127 命令找不到（PATH=%s）", getenv("PATH") ? getenv("PATH") : "-");
     return &g_tr;
 }
 

@@ -4,6 +4,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <stdlib.h>
 
 #define PAD 16
 #define STATUS_H 30
@@ -22,6 +25,70 @@ static const char *strip_role(const char *txt, const char **role, uint32_t *rc)
 
 void ui_init(ui_state_t *s) { memset(s, 0, sizeof(*s)); }
 
+/* ---- 第八十八轮：历史落盘 ----
+ * 重启后上次对话全丢，对一个"AI OS"来说等于没有会话；这里把每条历史追加到
+ * /var/agent/hist.log（ext4，跨重启在），启动时读回最后若干条。 */
+static char g_store[256];
+static int  g_loading;
+
+void ui_hist_set_store(const char *path)
+{
+    snprintf(g_store, sizeof(g_store), "%s", path ? path : "");
+}
+
+static void hist_store_append(const ui_hist_t *h)
+{
+    if (!g_store[0] || g_loading || h->n <= 0) return;
+    FILE *f = fopen(g_store, "a");
+    if (!f) return;
+    int i = h->n - 1;
+    fprintf(f, "%u\t%s\n", (unsigned)h->color[i], h->text[i]);
+    fflush(f); fsync(fileno(f));
+    fclose(f);
+    /* 文件长到 96 KB 就只留最近 60 条重写一次，免得无限增长吃光 /var/agent */
+    struct stat st;
+    if (stat(g_store, &st) == 0 && st.st_size > 96 * 1024) {
+        int keep = 60, from = h->n > keep ? h->n - keep : 0;
+        FILE *w = fopen(g_store, "w");
+        if (!w) return;
+        for (int k = from; k < h->n; k++) fprintf(w, "%u\t%s\n", (unsigned)h->color[k], h->text[k]);
+        fflush(w); fsync(fileno(w)); fclose(w);
+        logline("历史: 文件超 96 KB，重写为最近 %d 条", h->n - from);
+    }
+}
+
+int ui_hist_load(ui_state_t *s, const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[1100];
+    int got = 0;
+    char keep[40][1024]; uint32_t keepc[40];
+    while (fgets(line, sizeof(line), f)) {
+        char *tab = strchr(line, '\t');
+        if (!tab) continue;
+        uint32_t c = (uint32_t)strtoul(line, NULL, 10);
+        char *tx = tab + 1;
+        char *nl = strchr(tx, '\n'); if (nl) *nl = 0;
+        if (!tx[0]) continue;
+        /* 只留最近 40 条：更早的按环形覆盖，不占历史区 */
+        if (got < 40) { snprintf(keep[got], sizeof(keep[0]), "%s", tx); keepc[got] = c; got++; }
+        else {
+            memmove(keep[0], keep[1], 39 * sizeof(keep[0]));
+            memmove(keepc, keepc + 1, 39 * sizeof(uint32_t));
+            snprintf(keep[39], sizeof(keep[0]), "%s", tx); keepc[39] = c;
+        }
+    }
+    fclose(f);
+    if (!got) return 0;
+    g_loading = 1;
+    for (int i = 0; i < got; i++) ui_hist_add(s, keep[i], keepc[i]);
+    ui_hist_add(s, "— 上次会话（重启前）—", C_DIM);
+    g_loading = 0;
+    logline("历史: 恢复 %d 条（%s）", got, path);
+    return got;
+}
+
 void ui_hist_add(ui_state_t *s, const char *text, uint32_t color)
 {
     if (s->hist.n >= UI_MAXHIST) {           /* 环形覆盖，保留最近 */
@@ -33,6 +100,7 @@ void ui_hist_add(ui_state_t *s, const char *text, uint32_t color)
     snprintf(s->hist.text[i], sizeof(s->hist.text[i]), "%s", text);
     s->hist.color[i] = color;
     s->hist.scroll = 0;
+    hist_store_append(&s->hist);
 }
 
 void ui_set_status(ui_state_t *s, const char *fmt, ...)
@@ -50,8 +118,13 @@ static void draw_status(fb_t *fb, text_t *t, ui_state_t *s)
     text_t a = *t; a.fg = C_TEXT;
     char left[128], right[192];
     snprintf(left, sizeof(left), "%s %s", s->model[0] ? s->model : "未加载模型", s->quant);
-    snprintf(right, sizeof(right), "%s  %.1f tok/s  VRAM %d/%d MB  ctx %d/%d",
-             s->backend, s->tok_s, s->vram_used_mb, s->vram_total_mb, s->ctx_used, s->ctx_total);
+    {   /* 第八十八轮：三个数字都来自真实测量；显存没有可读来源时显示 "-"，不写假的 0/0 */
+        char vr[32];
+        if (s->vram_total_mb > 0) snprintf(vr, sizeof(vr), "VRAM %d/%d MB", s->vram_used_mb, s->vram_total_mb);
+        else snprintf(vr, sizeof(vr), "VRAM -");
+        snprintf(right, sizeof(right), "%s  %.2f tok/s  %s  ctx %d/%d",
+                 s->backend, s->tok_s, vr, s->ctx_used, s->ctx_total);
+    }
 
     text_draw(fb, &a, PAD, 7, left);
     int w = text_width(&a, right);

@@ -123,12 +123,19 @@ TMPCPIO=${TMPCPIO:-/tmp/ago-initrd-$$.cpio}
 # 第六十一轮踩到的坑：容器里 root 居然不能把"属主是普通用户的文件"截断（open 报 EACCES），
 # 于是 python 打包分支在 sudo 下必失败。路径做成可覆盖，且失败后按 sudo 权限清理。
 rm -f "$TMPCPIO" 2>/dev/null || sudo rm -f "$TMPCPIO"
-: > "$TMPCPIO"; chmod 666 "$TMPCPIO"
+# 第八十八轮：容器里 fs.protected_regular=2，root 对"别的用户所有、已存在"的文件
+# 用 O_CREAT 打开会直接 EACCES（cpio.py 报 PermissionError）。所以这个临时文件必须
+# 由 root 自己创建（sudo touch），别再 `: >` 后再 chmod 666。
+sudo touch "$TMPCPIO"; sudo chmod 666 "$TMPCPIO"
 if command -v cpio >/dev/null; then
   ( cd "$TINY" && sudo find . -print0 | sudo cpio --null -o --format=newc 2>/dev/null ) > "$TMPCPIO"
 else
   sudo python3 "$SRC/scripts/cpio.py" mk "$TINY" "$TMPCPIO" >/dev/null
 fi
+# 第八十八轮：cpio 由 sudo 写出，属主是 root，后面用户身份的 zstd/rm 都会被拒
+# （容器里 fs.protected_regular=2 的表现）。建完立刻交还属主再往下走。
+sudo chown "$(id -u):$(id -g)" "$TMPCPIO" 2>/dev/null || true
+sudo chmod 644 "$TMPCPIO" 2>/dev/null || true
 BYTES=$(stat -c%s "$TMPCPIO" 2>/dev/null || echo 0)
 if [ "$BYTES" -lt 1048576 ]; then echo "!! cpio 只有 ${BYTES}B（find/cpio 失败）" >&2; rm -f "$TMPCPIO"; exit 2; fi
 case "$OUT" in

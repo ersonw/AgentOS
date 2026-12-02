@@ -27,7 +27,9 @@
 #include <time.h>
 
 int g_eng_status = -999, g_eng_raw = 0;
-static int g_eff_slots = 1;   /* 引擎实际(或即将)开的并发路数，任务闸门用 */
+static int g_eff_slots = 1;
+static int g_eff_ctx = 2048;    /* 第八十八轮：引擎 -c 摊到单路后的上下文长度，给状态栏 ctx total */
+int engine_ctx_total(void) { return g_eff_ctx; }
 
 #include <stdarg.h>
 static void (*g_log)(const char *) = 0;
@@ -294,6 +296,7 @@ static int load_spawn(eng_load_t *L)
     if (slots < 1) slots = 1; if (slots > 8) slots = 8;
     int total_ctx = 2048 * slots / (slots > 2 ? 2 : 1);
     g_eff_slots = slots;
+    g_eff_ctx = total_ctx / slots;   /* llama-server 的 -c 是总上下文，单路要除 slots */
     log_eng("引擎 slots=%d 总上下文=%d 线程=%d（核数=%ld 模型=%ldMB MemAvailable=%ldMB）",
             slots, total_ctx, L->threads, nc, mmb, avail_mb);
 
@@ -593,6 +596,66 @@ static size_t json_escape(char *out, size_t cap, const char *in)
     return o;
 }
 
+
+/* ---- 第八十八轮：SSE 增量解析（状态栏要实时吞吐，不能等整句回完才知道速度）---- */
+typedef struct {
+    char  *acc; size_t accn, acccap;
+    long   nt;                  /* 已收到的增量（llama-server 一个 delta ≈ 一个 token） */
+    int    done;
+    long   prompt_n, pred_n, cache_n;
+    double pps;                 /* 引擎自报的 decode 速度（predicted_per_second） */
+    const char *pp;             /* 进度文件（父进程读） */
+    long   last_prog;
+    long   first_ms;            /* 第一个增量到达的时刻：吞吐只算 decode 段，不含 prompt eval */
+} sse_state_t;
+
+static void prog_t(const char *pp, long tokens, long ms)
+{
+    FILE *f = fopen(pp, "w");
+    if (!f) return;
+    fprintf(f, "T %ld %ld\n", tokens, ms);
+    fclose(f);
+}
+
+static void prog_f(const char *pp, long cache_n, long prompt_n, long pred_n, double pps)
+{
+    FILE *f = fopen(pp, "w");
+    if (!f) return;
+    /* ctx 口径：cache_n（命中前缀）+ prompt_n（本次新算）+ pred_n（生成）= 这一问占的上下文 */
+    fprintf(f, "F %ld %ld %ld %.2f\n", cache_n, prompt_n, pred_n, pps);
+    fclose(f);
+}
+
+static void sse_feed_line(sse_state_t *st, char *line, long now_ms)
+{
+    if (!strncmp(line, "data:", 5)) { line += 5; while (*line == ' ') line++; }
+    if (!*line) return;
+    if (strstr(line, "[DONE]")) { st->done = 1; return; }
+    if (strstr(line, "\"timings\"")) {
+        const char *p;
+        if ((p = strstr(line, "\"predicted_per_second\":"))) st->pps = atof(p + 23);
+        if ((p = strstr(line, "\"predicted_n\":")))         st->pred_n = atol(p + 14);
+        if ((p = strstr(line, "\"prompt_n\":")))            st->prompt_n = atol(p + 11);
+        if ((p = strstr(line, "\"cache_n\":")))             st->cache_n = atol(p + 10);
+        return;
+    }
+    { char tmp[1024];
+      if (json_content(line, tmp, sizeof(tmp)) > 0) {
+          size_t l = strlen(tmp);
+          if (st->accn + l + 1 < st->acccap) {
+              memcpy(st->acc + st->accn, tmp, l);
+              st->accn += l; st->acc[st->accn] = 0;
+          }
+          if (st->nt == 0) st->first_ms = now_ms;
+          st->nt++;
+          if (st->pp && st->pp[0] && now_ms - st->last_prog >= 200) {
+              prog_t(st->pp, st->nt, st->first_ms > 0 ? now_ms - st->first_ms : 0);
+              st->last_prog = now_ms;
+          }
+      }
+    }
+}
+
 int engine_ask(eng_proc_t *ep, const char *model, const char *prompt,
                int n_predict, int threads, char *out, size_t cap, long timeout_ms)
 {
@@ -664,6 +727,7 @@ engine_up:
         json_escape(sysesc, sizeof(sysesc), sysraw);
         snprintf(body, pcap + 2048,
                  "{\"model\":\"local\",\"temperature\":0.7,\"top_p\":0.9,\"max_tokens\":%d,"
+                 "\"stream\":true,\"stream_options\":{\"include_usage\":true},"
                  "\"messages\":[{\"role\":\"system\",\"content\":\"%s\"},"
                  "{\"role\":\"user\",\"content\":\"%s\"}]}", n_predict, sysesc, pesc);
     }
@@ -713,7 +777,12 @@ retry:
     }
 
     static char resp[65536];
+    static char acc[8192];
     int used = 0; long spent = 0;
+    char linebuf[2048]; int ll = 0;
+    sse_state_t st; memset(&st, 0, sizeof(st));
+    st.acc = acc; st.accn = 0; st.acc[0] = 0; st.acccap = sizeof(acc);
+    st.pp = getenv("AGO_ASK_PROG");
     struct pollfd pfd = { .fd = fd, .events = POLLIN };
     while (spent < timeout_ms) {
         int pr = poll(&pfd, 1, 100);
@@ -724,10 +793,24 @@ retry:
         if (n <= 0) break;
         used = http_buf(resp, sizeof(resp), used, buf, (size_t)n);
         g_eng_raw = used;
-        if (strstr(resp, "\"finish_reason\"")) break;
+        for (ssize_t i = 0; i < n; i++) {
+            char c = buf[i];
+            if (c == '\n') {
+                struct timespec tn2; clock_gettime(CLOCK_MONOTONIC, &tn2);
+                long now = (tn2.tv_sec - t_req.tv_sec) * 1000 + (tn2.tv_nsec - t_req.tv_nsec) / 1000000;
+                linebuf[ll] = 0;
+                sse_feed_line(&st, linebuf, now);
+                ll = 0;
+                if (st.done) break;
+            } else if (ll < (int)sizeof(linebuf) - 1) linebuf[ll++] = c;
+        }
+        if (st.done) break;
     }
     close(fd);
     resp[used] = 0;
+    log_eng("SSE 增量=%ld prompt_n=%ld pred_n=%ld pps=%.2f（原始 %d 字节）",
+            st.nt, st.prompt_n, st.pred_n, st.pps, used);
+    if (st.pp && st.pp[0]) prog_f(st.pp, st.cache_n, st.prompt_n, st.pred_n, st.pps);
 
     /* llama-server 在模型装载期间对请求回 503，这里等它装完再来 */
     if (strstr(resp, "503") || strstr(resp, "Loading model")) {
@@ -776,7 +859,9 @@ retry:
         }
     }
 
-    int r = json_content(resp, out, cap);
+    int r;
+    if (st.accn > 0) { snprintf(out, cap, "%s", acc); r = (int)(st.accn < cap - 1 ? st.accn : cap - 1); }
+    else r = json_content(resp, out, cap);
     if (r <= 0) {
         /* 说清楚是"等了多久、收到了多少字节"，而不是含糊的"未返回内容"：
          * TCG 无加速时 0.5B 出词就是分钟级，含糊报错会被当成功能性 bug */
@@ -838,6 +923,11 @@ int engine_ask_start(eng_proc_t *ep, const char *model, const char *prompt,
         setpgid(0, 0);
         char *buf = calloc(1, 8192);
         int n = 0;
+        {   /* 第八十八轮：把进度文件告诉 engine_ask，父进程靠它显示实时 tok/s 与 ctx */
+            char pp[160];
+            snprintf(pp, sizeof(pp), "%s.prog", job->outpath);
+            setenv("AGO_ASK_PROG", pp, 1);
+        }
         if (buf) n = engine_ask(ep, model, prompt, n_predict, threads, buf, 8192, timeout_ms);
         FILE *f = fopen(job->outpath, "w");
         if (f) {
@@ -850,6 +940,7 @@ int engine_ask_start(eng_proc_t *ep, const char *model, const char *prompt,
     setpgid(pid, pid);                    /* 父子都设一次，避免竞态 */
     job->pid = pid;
     job->t0 = (long)ETICK();
+    job->ctx_tokens = 0; job->pps = 0;
     log_eng("ask 子进程 pid=%d（UI 线程继续收键，Ctrl+C 可中断）", (int)pid);
     return 0;
 }
@@ -869,6 +960,22 @@ int engine_ask_poll(ask_job_t *job, char *out, size_t cap)
         fclose(f);
     }
     out[got] = 0;
+    {   /* 第八十八轮：F 行（cache/prompt/pred/pps）是子进程临退出前最后写的，
+         * 主循环固定 150ms 轮询常在它之前读到 T 行，poll 一结束就删文件会把真实口径丢掉。
+         * 这里在删之前先收下，交给调用方覆盖状态栏。 */
+        char pp[160]; snprintf(pp, sizeof(pp), "%s.prog", job->outpath);
+        FILE *pf = fopen(pp, "r");
+        if (pf) {
+            char tag[4] = {0}; long a = 0, b = 0, c = 0; double d = 0;
+            if (fscanf(pf, "%3s", tag) == 1 && tag[0] == 'F' &&
+                fscanf(pf, " %ld %ld %ld %lf", &a, &b, &c, &d) == 4) {
+                job->ctx_tokens = a + b + c;
+                job->pps = d;
+            }
+            fclose(pf);
+        }
+        unlink(pp);
+    }
     unlink(job->outpath);
     if (got == 0 && !WIFEXITED(st)) log_eng("ask 子进程异常退出 status=%d", st);
     return 1;

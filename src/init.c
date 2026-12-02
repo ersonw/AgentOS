@@ -1568,21 +1568,78 @@ static void ui_status_idle(ui_state_t *s, const char *why)
     else ui_set_status(s, "就绪 - 回车发送");
 }
 
+/* 第八十八轮：右上角全部要真实数字。显存读 sysfs（AMD 的 mem_info_vram_* 是稳定接口）；
+ * 没有可读的显存信息（纯 CPU / NVIDIA 无此 sysfs）就保持 0/0，界面显示 "VRAM -"，不编数字。 */
+static void vram_refresh(ui_state_t *s)
+{
+    s->vram_used_mb = 0; s->vram_total_mb = 0;
+    for (int card = 0; card < 4; card++) {
+        char pu[96], pt[96];
+        snprintf(pu, sizeof(pu), "/sys/class/drm/card%d/device/mem_info_vram_used", card);
+        snprintf(pt, sizeof(pt), "/sys/class/drm/card%d/device/mem_info_vram_total", card);
+        long long u = -1, t = -1;
+        FILE *fu = fopen(pu, "r"); FILE *ft = fopen(pt, "r");
+        if (fu) { if (fscanf(fu, "%lld", &u) != 1) u = -1; fclose(fu); }
+        if (ft) { if (fscanf(ft, "%lld", &t) != 1) t = -1; fclose(ft); }
+        if (t > 0) {
+            s->vram_used_mb = (int)((u > 0 ? u : 0) / 1048576);
+            s->vram_total_mb = (int)(t / 1048576);
+            return;
+        }
+    }
+}
+
 /* 主循环每轮调用：子进程结束就把答复画上去，返回 1 表示本轮画过 */
 static int ask_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
 {
     if (!g_ask_busy) return 0;
+    /* 第八十八轮：推理进行中就从进度文件读 tokens/耗时，右上角显示实时吞吐。
+     * 原来 tok/s、ctx 一直是 0，等于三个数字都是摆设。 */
+    { static long last_draw;
+      char pp[160];
+      snprintf(pp, sizeof(pp), "%s.prog", g_ask.outpath);
+      FILE *pf = fopen(pp, "r");
+      if (pf) {
+          char k[4] = {0}; long a = 0, b = 0, c0 = 0; double d = 0;
+          if (fscanf(pf, "%3s", k) == 1) {
+              static int prog_logged;
+              if (!strcmp(k, "T") && fscanf(pf, " %ld %ld", &a, &b) == 2) {
+                  if (!prog_logged) { prog_logged = 1; logline("状态栏: 读到进度文件 %s（%ld token / %ld ms）", pp, a, b); }
+                  if (b > 100) s->tok_s = (float)((double)a * 1000.0 / (double)b);
+                  s->ctx_used = (int)a;          /* 生成阶段先按已出 token 走，结束时用 timings 校正 */
+                  s->ctx_total = engine_ctx_total();
+                  vram_refresh(s);
+                  long now = (long)ETICK();
+                  if (now - last_draw > 150) {
+                      last_draw = now;
+                      ui_set_status(s, "推理中… %ld token · %.2f tok/s（Ctrl+C 中断）", a, s->tok_s);
+                      if (have_font) ui_render(fb, tx, s);
+                  }
+              } else if (!strcmp(k, "F") && fscanf(pf, " %ld %ld %ld %lf", &a, &b, &c0, &d) == 4) {
+                  s->ctx_used = (int)(a + b + c0);   /* cache_n + prompt_n + pred_n（引擎自报） */
+                  s->ctx_total = engine_ctx_total();
+                  if (d > 0) s->tok_s = (float)d;
+              }
+          }
+          fclose(pf);
+      }
+      if (s->ctx_total <= 0) s->ctx_total = engine_ctx_total();
+    }
     static char A[8192];
     int r = engine_ask_poll(&g_ask, A, sizeof(A));
     if (r == 0) return 0;
     long dt = (long)ETICK() - g_ask.t0;
     g_ask_busy = 0;
+    if (g_ask.pps > 0)   s->tok_s = (float)g_ask.pps;        /* 引擎自报 decode 速度，不是估算 */
+    if (g_ask.ctx_tokens > 0) s->ctx_used = (int)g_ask.ctx_tokens;
+    s->ctx_total = engine_ctx_total();
     if (r < 0) {
         ui_hist_add(s, "AI> 问答子进程异常（看串口 engine 行）", C_WARN);
     } else {
         logline("chat done bytes=%zu dt=%ldms text=%.60s", strlen(A), dt, A);
         render_answer(s, A);
         backend_note_ready(s);
+        vram_refresh(s);
     }
     s->busy = 0;
     ui_set_status(s, "就绪 - %ld ms", dt);
@@ -1651,6 +1708,8 @@ static int load_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     g_ep.pid = g_load.pid;
     g_ep_ready = 1;
     backend_note_ready(s);   /* 第八十六轮：顶栏从 loading/空 变成 CPU xN - ready */
+    s->ctx_total = engine_ctx_total();
+    vram_refresh(s);         /* 第八十八轮：装载完成后显存才有真实占用 */
     logline("装载完成 pid=%d 用时 %ld ms，接着问：%s", (int)g_ep.pid, dt, g_pend_q);
     s->busy = 0;
     ui_set_status(s, "就绪 - 装载 %ld ms", dt);
@@ -2784,6 +2843,15 @@ int main(int argc, char **argv)
 
     text_t tx = { have_font ? &latin : NULL, have_font ? &cjk : NULL, C_TEXT };
     ui_state_t ui; ui_init(&ui);
+    ui.ctx_total = engine_ctx_total();
+    vram_refresh(&ui);
+    {   /* 第八十八轮：对话历史跨重启。数据分区可写才落盘，只读环境保持"仅本次会话" */
+        struct stat st;
+        if (stat("/var/agent", &st) == 0 && access("/var/agent", W_OK) == 0) {
+            ui_hist_set_store("/var/agent/hist.log");
+            ui_hist_load(&ui, "/var/agent/hist.log");
+        } else logline("历史: /var/agent 不可写，历史只保留本次会话");
+    }
     {   /* 状态栏显示模型文件名，不带路径 */
         char mb[320] = "未加载模型";
         if (first_model(mb, sizeof(mb))) {

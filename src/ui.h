@@ -42,6 +42,11 @@ void ui_init(ui_state_t *s);
 void ui_hist_add(ui_state_t *s, const char *text, uint32_t color);
 void ui_set_status(ui_state_t *s, const char *fmt, ...);
 
+/* 第八十八轮：对话历史跨重启保留。set_store 给出落盘文件（/var/agent 可写时才设）；
+ * load 把上次会话的最后若干条读回内存，并在末尾加一条分隔行。 */
+void ui_hist_set_store(const char *path);
+int  ui_hist_load(ui_state_t *s, const char *path);
+
 /* 渲染整帧到 fb（含状态栏、历史、输入区、候选条） */
 void ui_render(fb_t *fb, text_t *t, ui_state_t *s);
 /* 「发送」按钮矩形（与 draw_input 里的绘制保持同源）；返回 1 表示 (x,y) 命中 */
