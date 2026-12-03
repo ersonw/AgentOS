@@ -675,7 +675,11 @@ int skills_list(char *out, size_t cap)
         } \
     } while (0)
 
-    SKILL_ADD("内置命令：\n");
+    int nbuiltin = 0;
+    for (int i = 0; g_skill_builtins[i].name; i++) nbuiltin++;
+    /* 首行直接给总数：工具输出只有 600 字节，1.5B 看到的清单是截断的；
+     * 计数必须来自确定性头部，不能让它去数被截断的行。 */
+    SKILL_ADD("内置命令（共 %d 个）：\n", nbuiltin);
     for (int i = 0; g_skill_builtins[i].name; i++) {
         if (used + 2 >= cap) break;
         SKILL_ADD("  /%s — %s\n", g_skill_builtins[i].name, g_skill_builtins[i].desc);

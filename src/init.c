@@ -1641,6 +1641,8 @@ typedef struct {
     long ask_ms;
     char sys[900];
     char final_text[512];   /* 系统信息三件套已执行时，由工具结果直接拼出的确定性终答 */
+    int  fact_skills;       /* /skill list 的“共 N 个”已解析 */
+    int  fact_root;         /* ls -l / 的首条目已解析 */
 } main_tool_t;
 
 static main_tool_t g_mt;
@@ -1950,6 +1952,92 @@ static void main_tool_make_agent_answer(const char *out)
     logline("main tool /agent status -> deterministic answer (%zu bytes)", strlen(g_mt.final_text));
 }
 
+/* 1.5B 在 TCG 上对 /skill list 这种 600 字节截断清单会数错（r113a 首轮
+ * 自己答“builtin commands: 2”，实际清单头是 25 个）。清单头现在直接带
+ * 总数，问“多少个内置命令”时不再让模型数被截断的行，直接收口。 */
+static int main_tool_wants_skills(void)
+{
+    const char *q = g_mt.base;
+    return (strcasestr(q, "builtin") || strcasestr(q, "skill") ||
+            strcasestr(q, "command") || strstr(q, "命令")) &&
+           (strcasestr(q, "how many") || strcasestr(q, "count") ||
+            strstr(q, "多少") || strstr(q, "几个"));
+}
+
+/* /skill list 第一行现在是“内置命令（共 N 个）：”；只认这个确定性头部，
+ * 不从可能被 600 字节截断的正文里数行。 */
+static void main_tool_make_skills_answer(const char *out)
+{
+    if (!out || !*out || !main_tool_wants_skills()) return;
+    const char *p = strstr(out, "内置命令");
+    if (!p) return;
+    const char *c = strstr(p, "共");
+    int n = 0;
+    if (!c || sscanf(c, "共 %d 个", &n) != 1 || n <= 0) return;
+    char add[96];
+    snprintf(add, sizeof(add), "内置命令 %d 个。", n);
+    size_t used = strlen(g_mt.final_text);
+    if (used + strlen(add) + 1 >= sizeof(g_mt.final_text)) return;
+    snprintf(g_mt.final_text + used, sizeof(g_mt.final_text) - used, "%s", add);
+    g_mt.fact_skills = 1;
+    logline("main tool /skill list -> deterministic answer count=%d", n);
+}
+
+/* “根目录第一个条目”同样是可解析事实：`ls -l /` 跳过 total 行后的第一行，
+ * 最后一个字段是名字；`ls /` 的第一列是名字。只用来救慢机器上第二轮
+ * 600 s prefill，不改变普通“列目录”问题的模型回答路径。 */
+static int main_tool_wants_root(void)
+{
+    const char *q = g_mt.base;
+    return (strcasestr(q, "root") || strstr(q, "根目录")) &&
+           (strcasestr(q, "first") || strcasestr(q, "entry") ||
+            strstr(q, "第一条") || strstr(q, "第一"));
+}
+
+static void main_tool_make_ls_answer(const char *cmd, const char *out)
+{
+    if (!cmd || !out || !*out || !main_tool_wants_root()) return;
+    int longfmt = !strcmp(cmd, "ls -l /");
+    if (!longfmt && strcmp(cmd, "ls /")) return;
+
+    char buf[MAIN_TOOL_OUT];
+    snprintf(buf, sizeof(buf), "%s", out);
+    char *save = NULL;
+    char *line = strtok_r(buf, "\n", &save);
+    while (line) {
+        while (*line == ' ' || *line == '\t' || *line == '\r') line++;
+        if (longfmt && !strncmp(line, "total ", 6)) {
+            line = strtok_r(NULL, "\n", &save);
+            continue;
+        }
+        char *sp = NULL;
+        char *tok[16];
+        int nt = 0;
+        char *t = strtok_r(line, " \t\r", &sp);
+        while (t && nt < (int)(sizeof(tok) / sizeof(tok[0]))) {
+            tok[nt++] = t;
+            t = strtok_r(NULL, " \t\r", &sp);
+        }
+        /* ls -l 至少 8 个字段；遇到符号链接 "name -> target" 取箭头前名字。 */
+        if (longfmt && nt < 8) { line = strtok_r(NULL, "\n", &save); continue; }
+        if (nt < 1) { line = strtok_r(NULL, "\n", &save); continue; }
+        const char *nm = longfmt ? tok[nt - 1] : tok[0];
+        if (longfmt) {
+            for (int k = 1; k < nt; k++)
+                if (!strcmp(tok[k], "->") && k > 0) { nm = tok[k - 1]; break; }
+        }
+        if (!nm || !*nm) return;
+        char add[160];
+        snprintf(add, sizeof(add), "根目录第一个条目：%s。", nm);
+        size_t used = strlen(g_mt.final_text);
+        if (used + strlen(add) + 1 >= sizeof(g_mt.final_text)) return;
+        snprintf(g_mt.final_text + used, sizeof(g_mt.final_text) - used, "%s", add);
+        g_mt.fact_root = 1;
+        logline("main tool %s -> deterministic answer root=%s", cmd, nm);
+        return;
+    }
+}
+
 /* df -h / 的表格列语义固定：Filesystem Size Used Avail Use% Mounted on。
  * 1.5B 在终答轮会把 Size 和 Avail 混读（本轮 r106a 实测把 0 可用读成 1.1G），
  * 对这种一眼可解析的系统事实直接用工具结果收口，避免模型采样波动。 */
@@ -2058,6 +2146,23 @@ static int main_tool_run(ui_state_t *s, const char *ans)
         int seen = 0;
         for (int d = 0; d < g_mt.ndone; d++)
             if (!strcmp(g_mt.done[d], cmds[i])) { seen = 1; break; }
+        /* 已经产出确定性终答后，模型还可能在同一条答复里继续编后续 RUN
+         * （r113b 的 `3 builtin commands`、`/etc is the first root entry`）。
+         * 只允许继续执行“本题还需要、且能补确定性事实”的那一条；其余一律
+         * 跳过，避免把猜测命令送进 shell。 */
+        if (g_mt.final_text[0]) {
+            int need_s = main_tool_wants_skills() && !g_mt.fact_skills;
+            int need_r = main_tool_wants_root() && !g_mt.fact_root;
+            int allow = (need_s && !strcmp(cmds[i], "/skill list")) ||
+                        (need_r && (!strcmp(cmds[i], "ls -l /") || !strcmp(cmds[i], "ls /")));
+            if (!allow || seen) {
+                snprintf(line, sizeof(line), "AI> 工具跳过（已有确定性终答）：%.220s", cmds[i]);
+                ui_hist_add(s, line, C_DIM);
+                logline("main agent RUN %s skipped=after-final", cmds[i]);
+                break;
+            }
+            seen = 0;
+        }
         if (seen) {
             snprintf(line, sizeof(line), "AI> 工具跳过（已执行过）：%.220s", cmds[i]);
             ui_hist_add(s, line, C_DIM);
@@ -2109,6 +2214,10 @@ static int main_tool_run(ui_state_t *s, const char *ans)
         else if (rc == 0 && main_tool_wants_ip() &&
                  (!strcmp(cmds[i], "ip addr") || !strcmp(cmds[i], "ip addr show")))
             main_tool_make_ip_answer(out);
+        else if (rc == 0 && !strcmp(cmds[i], "/skill list"))
+            main_tool_make_skills_answer(out);
+        else if (rc == 0 && (!strcmp(cmds[i], "ls -l /") || !strcmp(cmds[i], "ls /")))
+            main_tool_make_ls_answer(cmds[i], out);
         else if (rc == 0 && !strcmp(cmds[i], "/agent status"))
             main_tool_make_agent_answer(out);
 
@@ -2124,10 +2233,10 @@ static int main_tool_run(ui_state_t *s, const char *ans)
         logline("main agent RUN %s rc=%d %ldms internal=%d out=%.100s",
                 cmds[i], rc, ms, internal, first);
         ran++;
-        /* 第一条已产出确定性事实时，模型后面的 RUN 往往是根据自己猜测补出来的
-         * 伪命令（r109a 的 `ip addr show 1:1 inet 192.168.1.1/24` 三条都 rc=1）。
-         * 不再执行它们，也不把 1539 字节的终答 prompt 填进上下文。 */
-        if (g_mt.final_text[0]) break;
+        /* 单工具已产出确定性事实时，模型后面凭猜测补出的 RUN 不必执行；
+         * 但模型一次明确给出多条（例如 /skill list + ls -l /）时不能在这里
+         * 截断，否则第二个问题的结果永远拿不到。多工具走完整批，最后统一收口。 */
+        if (g_mt.final_text[0] && nc == 1) break;
     }
     if (ran) {
         g_mt.round++;
