@@ -34,7 +34,8 @@ jobs:
             build-essential cmake git curl unzip xz-utils zstd \
             qemu-system-x86 qemu-utils \
             squashfs-tools xorriso mtools dosfstools e2fsprogs \
-            grub-pc-bin grub-efi-amd64-bin ovmf cpio patchelf file
+            grub-pc-bin grub-efi-amd64-bin ovmf cpio patchelf file \
+            openssh-sftp-server
 
       - name: 布置 /home/user/agentos（脚本要求的开发机布局）
         run: |
@@ -68,8 +69,8 @@ jobs:
         env:
           AGENTOS_VERSION: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
-          bash scripts/05c-root-initrd.sh
           bash scripts/06-payload.sh
+          bash scripts/05c-root-initrd.sh
           bash scripts/09-rootfs-squashfs.sh
           bash scripts/08-install-assets.sh
           INITRD=build/install/initramfs-root.cpio.gz OUT=build/agentos-install2.iso DEFAULT=3 bash scripts/07-iso.sh
@@ -126,7 +127,8 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends \
             build-essential cmake git curl unzip xz-utils zstd \
             squashfs-tools xorriso mtools dosfstools e2fsprogs \
-            grub-efi-arm64-bin cpio patchelf file kmod
+            grub-efi-arm64-bin cpio patchelf file kmod \
+            openssh-sftp-server
 
       - name: 取 arm64 内核 + 模块 + 静态 busybox
         run: |
@@ -165,9 +167,9 @@ jobs:
         run: |
           make init
           file build/agent-init-static
+          bash scripts/06-payload.sh
           KMOD=/home/user/agentos/rootfs/lib/modules \
             EXPECT_ARCH=aarch64 bash scripts/05c-root-initrd.sh
-          bash scripts/06-payload.sh
           bash scripts/09-rootfs-squashfs.sh
           ARCH=aarch64 bash scripts/08-install-assets.sh
           ARCH=aarch64 INITRD=build/install/initramfs-root.cpio.gz \

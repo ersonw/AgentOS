@@ -147,7 +147,8 @@ if [ -x "$SFTP_SRC" ]; then
     install -m 755 "$SFTP_SRC" "$OUT/bin/sftp-server"
     echo "-- sftp: $(stat -c%s "$OUT/bin/sftp-server") B → /usr/libexec/sftp-server"
 else
-    echo "!! 缺 $SFTP_SRC（apt install openssh-sftp-server），SFTP/SCP 不可用" >&2
+    echo "!! 缺 $SFTP_SRC（apt install openssh-sftp-server），SFTP/SCP 不可用；拒绝产出无声缺能力的镜像" >&2
+    exit 1
 fi
 
 # 3) 字体与词表

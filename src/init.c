@@ -1760,6 +1760,45 @@ static void sshd_prepare_keys(void)
     umount2(mnt, MNT_DETACH);
 }
 
+/* SFTP 路径自愈：dropbear 编译期固定 /usr/libexec/sftp-server。
+ * 已安装的旧 p2 可能只有 /opt/agentos/bin/sftp-server 而没有这根软链，
+ * 或升级后 /usr/libexec 被替换；启动 SSH 前补链，避免出现
+ * “sh: /usr/libexec/sftp-server: not found”。二进制本身缺失时明确记日志。 */
+static void sshd_ensure_sftp(void)
+{
+    const char *path = "/usr/libexec/sftp-server";
+    const char *src = "/opt/agentos/bin/sftp-server";
+    if (access(path, X_OK) == 0) return;
+    if (access(src, X_OK) != 0) {
+        logline("sshd: 缺 %s（SFTP 不可用；本机没有 sftp-server 二进制）", src);
+        return;
+    }
+    mkdir("/usr/libexec", 0755);
+    unlink(path);
+    if (symlink(src, path) == 0)
+        logline("sshd: 已补 %s -> %s", path, src);
+    else
+        logline("sshd: 补 %s 失败 errno=%d", path, errno);
+
+#if defined(__x86_64__)
+    const char *libdir = "/lib/x86_64-linux-gnu";
+#elif defined(__aarch64__)
+    const char *libdir = "/lib/aarch64-linux-gnu";
+#else
+    const char *libdir = NULL;
+#endif
+    if (libdir && access("/opt/agentos/bin/libc.so.6", R_OK) == 0) {
+        char lp[160];
+        snprintf(lp, sizeof(lp), "%s/libc.so.6", libdir);
+        if (access(lp, F_OK) != 0) {
+            mkdir(libdir, 0755);
+            unlink(lp);
+            if (symlink("/opt/agentos/bin/libc.so.6", lp) == 0)
+                logline("sshd: 已补 %s -> /opt/agentos/bin/libc.so.6", lp);
+        }
+    }
+}
+
 static void sshd_spawn(void)
 {
     const char *db = "/opt/agentos/bin/dropbear";
@@ -1767,6 +1806,7 @@ static void sshd_spawn(void)
     const char *ak = "/root/.ssh/authorized_keys";
     if (getenv("AGO_NO_SSHD")) { logline("sshd: AGO_NO_SSHD 已设，跳过"); return; }
     if (access(db, X_OK) != 0) { logline("sshd: 缺 %s，远端登录不可用", db); return; }
+    sshd_ensure_sftp();
     if (access(hk, R_OK) != 0)  logline("sshd: 宿主密钥读不到（%s），启动会失败", hk);
     mkdir("/var/agent", 0755);
     sshd_prepare_keys();

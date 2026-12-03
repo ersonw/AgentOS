@@ -131,18 +131,19 @@ GGUF + squashfs-gzip，已接近熵极限，再上更强的算法只是烧 CPU �
 （`Adding CPU backend variant ggml-cpu: ...-mavx2`），运行期按 CPUID 自动选 AVX2，老 CPU 落 SSE，
 所以同一份产物在 2008 年的机器和最新桌面机上都不会 SIGILL。
 
-v1.0.0 E297 重发实测（2026-12-03，x86_64 最终 ISO 真实安装 + arm64 UEFI QEMU）：
+v1.0.0 E298 重发实测（2026-12-03，x86_64 最终 ISO 真实安装 + arm64 UEFI QEMU）：
 
-本版修复第三方正文回答 SSE 增量显示、推理型模型 `max_tokens` 过小导致的空正文、SSH SFTP
-`/usr/libexec/sftp-server` 缺失，以及 BIOS El Torito 下 GRUB 根设备应为 `(cd)` 而非 `(cd0)`。
+本版在 E297 基础上闭合 SFTP 回归：构建期缺 `openssh-sftp-server` 直接失败；CI 改为先生成
+payload 再打 initramfs，并安装 SFTP 依赖；PID1 启动 SSH 前自愈 `/usr/libexec/sftp-server` 软链。
+同时保留第三方正文 SSE 增量、推理型模型 `max_tokens=1024`、推理保留与 `(cd)` 启动修复。
 
 | 资产 | 字节 |
 |---|---|
-| `AgentOS-v1.0.0-x86_64-install.iso` | 182,890,496 |
-| `AgentOS-v1.0.0-x86_64.img.gz` | 117,866,698（解压 8.0 GiB） |
-| `AgentOS-v1.0.0-x86_64.qcow2` | 110,895,616 |
-| `AgentOS-v1.0.0-arm64-install.iso` | 204,503,040 |
-| `AgentOS-v1.0.0-arm64.img.gz` | 49,355,373（解压 1.6 GiB） |
+| `AgentOS-v1.0.0-x86_64-install.iso` | 182,945,792 |
+| `AgentOS-v1.0.0-x86_64.img.gz` | 117,923,752（解压 8.0 GiB） |
+| `AgentOS-v1.0.0-x86_64.qcow2` | 111,026,688 |
+| `AgentOS-v1.0.0-arm64-install.iso` | 204,496,896 |
+| `AgentOS-v1.0.0-arm64.img.gz` | 49,345,765（解压 1.6 GiB） |
 | `AgentOS-v1.0.0-arm64.qcow2` | 49,152,000 |
 
 从 Release 拉回 `*.img.gz` → `gzip -t` 校验 → `gzip -dc \| cp --sparse=always`（或直接 dd）→
