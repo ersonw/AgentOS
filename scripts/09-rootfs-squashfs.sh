@@ -82,7 +82,10 @@ sudo touch "$ROOT/etc/resolv.conf"
 sudo mkdir -p "$ROOT/etc"
 # root 的家目录必须是 /root：dropbear 按 getpwnam 的 pw_dir 找 ~/.ssh/authorized_keys，
 # 写 /var/agent 时它会去找 /var/agent/.ssh（那里没有公钥 → 登录必然失败，E147）。
-printf 'root:x:0:0:root:/root:/bin/sh\nagent:x:1000:1000:Agent:/var/agent:/bin/sh\n' | sudo tee "$ROOT/etc/passwd" >/dev/null
+printf 'root:x:0:0:root:/root:/opt/agentos/bin/agentos-tui\nagent:x:1000:1000:Agent:/var/agent:/bin/sh\n' | sudo tee "$ROOT/etc/passwd" >/dev/null
+# dropbear 会按 /etc/shells 检查用户 shell；不把 agentos-tui 写进去，root 公钥登录
+# 会在认证阶段直接报 "User 'root' has invalid shell, rejected"（E283 实测）。
+printf '/bin/sh\n/opt/agentos/bin/agentos-tui\n' | sudo tee "$ROOT/etc/shells" >/dev/null
 printf 'root:x:0:\nagent:x:1000:\n' | sudo tee "$ROOT/etc/group" >/dev/null
 printf 'agentos\n' | sudo tee "$ROOT/etc/hostname" >/dev/null
 sudo mkdir -p "$ROOT/root" "$ROOT/var/agent"

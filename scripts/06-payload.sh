@@ -38,6 +38,8 @@ fi
 # 否则 05b 先拷 payload 再装 init 的旧顺序会把新鲜二进制盖掉
 SRC_BUILD="$(dirname "$0")/../build/agent-init-static"
 if [ -x "$SRC_BUILD" ]; then install -m 755 "$SRC_BUILD" "$OUT/bin/agent-init"; else echo "缺 $SRC_BUILD（先 make init）"; exit 1; fi
+# SSH 登录 shell：同一个 AgentOS 对话框的 ANSI 终端前端；非交互命令由它回退 /bin/sh。
+if [ -x "$ROOT/build/agentos-tui-static" ]; then install -m 755 "$ROOT/build/agentos-tui-static" "$OUT/bin/agentos-tui"; else echo "缺 $ROOT/build/agentos-tui-static（先 make init）"; exit 1; fi
 
 # 1) 引擎二进制与运行库（静态 libstdc++ 之外的部分）
 for f in llama-server llama-cli; do

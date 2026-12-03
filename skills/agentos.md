@@ -17,7 +17,7 @@
 |---|---|
 | `/version` | 查看 AgentOS、内核、模型、后端版本 |
 | `/model` / `/model <n>` | 列出或切换本地模型 |
-| `/provider` | 列出远端 provider；`/provider use <name>` 切换 |
+| `/provider` | 列出远端 provider；`/provider use <name>` 切换并持久化，切远端会卸载本地模型 |
 | `/provider zenlayer <模型> <API_KEY>` | 添加 Zenlayer AI Gateway（固定 base `https://gateway.theturbo.ai/v1`） |
 | `/provider add <名字> openai\|anthropic <base_url> <模型> <key>` | 添加任意兼容 provider |
 | `/provider test` | 用当前 provider 跑一次测试请求 |
@@ -69,7 +69,9 @@ RUN: /mcp call zg WebSearch {"search_query":"今天的 AI 新闻","search_engine
 
 - MCP 配置：`/var/agent/mcp.tsv`；不可写时 `/tmp/agent/mcp.tsv`。
 - MCP key：`/var/agent/mcp-keys/<名字>.key`（0600）；不可写时 `/tmp/agent/mcp-keys`。
-- Provider 配置：`/var/agent/secrets/providers.tsv`；key 在 `/var/agent/secrets/keys/<名字>.key`。
+- Provider 配置：`/var/agent/secrets/providers.tsv`；key 在 `/var/agent/secrets/keys/<名字>.key`；当前后端在 `/var/agent/secrets/providers.current`，重启继续生效。
+- 已配置远端 provider 时，`probe`/开机预热都不装载本地 GGUF；`/provider use` 切远端会先停掉本地 `llama-server`。远端失败不回退本地，避免偷偷占内存。
+- SSH root 登录进入 `/opt/agentos/bin/agentos-tui`（同一对话框）；终端 `/` 打开命令候选，↑/↓ 选择，回车补全、再回车执行；`/ `（斜杠+空格）当普通文本；退格按 UTF-8 删除。
 - 重启后 `mcp_init()` / `remote_init()` 会重新加载；同名后写入的配置优先。没有删除命令，新增时用不同名字，或由用户手工清理旧行。
 - 腾讯/其他远程 MCP 没有专门预设时，用 `/mcp add-http` 填完整 URL。
 

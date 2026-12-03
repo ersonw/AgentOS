@@ -18,7 +18,7 @@ TINY=${TINY:-/tmp/ago-initrd}
 if command -v zstd >/dev/null; then INITRD_EXT=zst; else INITRD_EXT=gz; fi
 OUT=${OUT:-$SRC/build/install/initramfs-root.cpio.$INITRD_EXT}
 KREL=${KREL:-6.1.0-50-amd64}
-KMOD=${KMOD:-/home/user/agentos/rootfs/lib/modules}
+KMOD=${KMOD:-/home/user/agentos/rootfs-clean/lib/modules}
 
 AGENT_INIT=${AGENT_INIT:-$SRC/build/agent-init-static}
 [ -x "$AGENT_INIT" ] || { echo "缺 $AGENT_INIT（先 make init）"; exit 1; }

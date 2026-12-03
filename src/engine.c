@@ -491,7 +491,9 @@ int engine_stop(eng_proc_t *ep)
             nanosleep(&ts, NULL);
         }
         kill(ep->pid, SIGKILL);
-        int st = 0; waitpid(ep->pid, &st, WNOHANG);   /* 收尸，避免僵尸 */
+        int st = 0;
+        /* SIGKILL 后再阻塞收尸：只 WNOHANG 一次容易留下 [llama-server] 僵尸。 */
+        waitpid(ep->pid, &st, 0);
         ep->pid = 0; ep->master = -1;
     }
     engine_owner_clear();            /* 停完了就别再登记，免得下次启动跳过一个已死 pid */
@@ -672,8 +674,11 @@ int engine_ask(eng_proc_t *ep, const char *model, const char *prompt,
         long rto = no_deadline ? 600000 : timeout_ms;
         int n = remote_ask(prompt, n_predict, out, cap, rto);
         if (n > 0) return n;
-        logline("remote: %s 没出正文，回退本地引擎", remote_current());
-        out[0] = 0;
+        /* 用户明确选了远端平台，就不能再偷偷把 1.1G 本地模型装进内存。
+         * 远端失败就返回失败，让调用方看见真实错误；切回 local 才会走下面。 */
+        logline("remote: %s 没出正文（已配置 provider，不回退本地引擎）", remote_current());
+        snprintf(out, cap, "(远端 provider 调用失败，未加载本地模型)");
+        return 0;
     }
 
     const char *w = getenv("AGO_ENGINE_WAIT");

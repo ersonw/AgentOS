@@ -78,9 +78,10 @@ int task_running(void)
 #define TASK_CTX_CAP     6000
 
 static const char *TASK_SYS =
-    "你可以执行系统命令。规则：\n"
-    "1) 需要系统信息时，只输出一行：RUN: <一条命令>\n"
-    "2) 内置 /命令和应用命令都能这样调用；收到结果后直接给最终答复，不要再说 RUN。\n";
+    "你可以先执行任意技能或系统命令，再基于真实输出回答。规则：\n"
+    "1) 需要事实或系统信息时，只输出一行：RUN: <一条命令>，一次一条\n"
+    "2) 内置 /命令、应用命令和技能都可这样调用；技能入口不确定时先 RUN: /skill list，"
+    "读说明用 RUN: /skill show <名字>，再按说明执行；收到结果后给最终答复，不要伪造输出。\n";
 
 static agent_cmd_exec_fn g_cmd_exec;
 

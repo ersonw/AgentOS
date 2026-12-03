@@ -47,6 +47,16 @@ done
 # 引擎的 .so 必须在同目录（llama-server 的 rpath 是 $ORIGIN）
 cp -a "$SRC/font/latin8x16.fnt" "$SRC/font/cjk16.fnt" "$SRC/font/pinyin.tsv" "$SRC/font/charfreq.tsv" "$PAYLOAD/share/" 2>/dev/null || true
 
+# SSH 登录 TUI（aarch64）：与 x86 同一个 agentos-tui 源，静态交叉编译。
+TUI_SRC="$SRC/build-arm64/agentos-tui-static"
+if [ -x "$TUI_SRC" ]; then
+  file "$TUI_SRC" | grep -q aarch64 || { echo "!! $TUI_SRC 不是 aarch64"; exit 1; }
+  install -m 755 "$TUI_SRC" "$PAYLOAD/bin/agentos-tui"
+  echo "  tui: agentos-tui $(stat -c%s "$PAYLOAD/bin/agentos-tui") B"
+else
+  echo "!! 缺 $TUI_SRC（先交叉编 agentos-tui）" >&2
+fi
+
 # sshd（aarch64）：静态交叉编的 dropbear 服务端 + 构建期 ed25519 主机密钥 + authorized_keys。
 # 09-rootfs-squashfs.sh 会把 bin/ 装到 /opt/agentos/bin、share/ 装到 /opt/agentos/share，
 # 并写 /etc/passwd(root→/root)、/root/.ssh/authorized_keys、/bin/{ssh,scp,dropbear} 软链。

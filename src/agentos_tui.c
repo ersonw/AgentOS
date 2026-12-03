@@ -1,0 +1,87 @@
+/* agentos_tui.c — SSH 登录 shell：把 PTY 接到 PID1 的 /var/agent/tui.sock。
+ * 非交互命令（ssh host cmd / scp）必须回退到 /bin/sh，否则远端运维脚本会坏。
+ * 终端设成 raw：退格、↑/↓ 都原样送 PID1，由 TUI 自己做行编辑和命令候选。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <poll.h>
+#include <signal.h>
+#include <termios.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <errno.h>
+
+static int connect_tui(void)
+{
+    const char *paths[] = { "/var/agent/tui.sock", "/tmp/tui.sock", NULL };
+    for (int i = 0; paths[i]; i++) {
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+        struct sockaddr_un a;
+        memset(&a, 0, sizeof(a)); a.sun_family = AF_UNIX;
+        snprintf(a.sun_path, sizeof(a.sun_path), "%s", paths[i]);
+        if (connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0) return fd;
+        close(fd);
+    }
+    return -1;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc >= 3 && !strcmp(argv[1], "-c")) {
+        execl("/bin/sh", "sh", "-c", argv[2], (char *)NULL);
+        _exit(127);
+    }
+    signal(SIGPIPE, SIG_IGN);
+    int fd = connect_tui();
+    if (fd < 0) {
+        fprintf(stderr, "agentos-tui: 连不上 /var/agent/tui.sock（PID1 未启动 TUI 服务）\r\n");
+        execl("/bin/sh", "sh", (char *)NULL);
+        _exit(127);
+    }
+    struct termios oldt, raw;
+    int have_tty = isatty(0) && tcgetattr(0, &oldt) == 0;
+    if (have_tty) {
+        raw = oldt;
+        raw.c_lflag &= ~(ICANON | ECHO | IEXTEN);   /* 保留 ISIG，Ctrl+C 仍能断 */
+        raw.c_iflag &= ~(ICRNL | IXON);
+        raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0;
+        tcsetattr(0, TCSANOW, &raw);
+    }
+    struct pollfd p[2];
+    p[0].fd = 0; p[0].events = POLLIN;
+    p[1].fd = fd; p[1].events = POLLIN;
+    for (;;) {
+        int r = poll(p, 2, -1);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (p[0].revents & POLLIN) {
+            char b[512];
+            ssize_t n = read(0, b, sizeof(b));
+            if (n <= 0) break;
+            ssize_t off = 0;
+            while (off < n) {
+                ssize_t w = write(fd, b + off, (size_t)(n - off));
+                if (w <= 0) { if (errno == EINTR) continue; goto done; }
+                off += w;
+            }
+        }
+        if (p[1].revents & POLLIN) {
+            char b[4096];
+            ssize_t n = read(fd, b, sizeof(b));
+            if (n <= 0) break;
+            ssize_t off = 0;
+            while (off < n) {
+                ssize_t w = write(1, b + off, (size_t)(n - off));
+                if (w <= 0) { if (errno == EINTR) continue; goto done; }
+                off += w;
+            }
+        }
+        if ((p[0].revents | p[1].revents) & (POLLHUP | POLLERR)) break;
+    }
+done:
+    if (have_tty) tcsetattr(0, TCSANOW, &oldt);
+    close(fd);
+    return 0;
+}

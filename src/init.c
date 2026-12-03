@@ -12,6 +12,7 @@
 #include "tasks.h"
 #include "tool.h"
 #include "install.h"
+#include "tui.h"
 #include <sys/reboot.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -623,6 +624,7 @@ static int probe_backends(char *summary, size_t cap)
     /* 健康检查只跑 1 个 token：这不是性能测试，是要证明后端真的能出词。
      * 8 个 token 在 TCG 虚拟机里要等好几分钟，没必要。 */
     if (getenv("AGO_SKIP_PROBE")) { snprintf(summary, cap, "probe-skipped"); return 1; }
+    if (remote_current()) { snprintf(summary, cap, "remote-provider %s（跳过本地探测）", remote_current()); return 1; }
     /* 开机探测必须**有上限**：实测 UEFI 冷启动时 TCG 里首个 token 要等 44.8s，
      * 而它把"开机即对话框"整个卡在后面（interactive ready 从 1.2s 拖到 46.7s）。
      * 现在默认只等 5s（AGO_PROBE_WAIT 可调），超时就先放行，引擎在后台继续装载，
@@ -1675,9 +1677,11 @@ static void main_tool_begin(const char *q, const char *model, int threads, long 
      * 超过 300 s，连一个 token 都出不来。工具提示只保留可执行规则；命令名
      * 不确定时让模型自己先 RUN: /skill list，目录仍然可查，不再每轮重复。 */
     snprintf(g_mt.sys, sizeof(g_mt.sys),
-             "需要系统信息时只输出一行 RUN: <命令>，一次一条，不要编号或解释；"
+             "你可以先执行任意技能或命令，再基于真实输出回答。"
+             "需要事实或系统信息时只输出一行 RUN: <命令>，一次一条，不要编号或解释；"
              "结果回来再决定下一条。内置/应用/自身命令（如 /agent status）都可 RUN；"
-             "不知道命令名时先 RUN: /skill list。");
+             "技能入口不确定时先 RUN: /skill list，读说明用 RUN: /skill show <名字>，"
+             "再按说明逐步执行。禁止伪造命令输出。");
     logline("main tool begin q=%.80s sys_len=%zu ctx_cap=%d out_cap=%d",
             g_mt.base, strlen(g_mt.sys), (int)MAIN_TOOL_CTX, (int)MAIN_TOOL_OUT);
 #ifdef AGO_DEBUG_MAIN_TOOL
@@ -2934,8 +2938,23 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 char nm[64] = "";
                 sscanf(a + 3, " %63s", nm);
                 if (remote_use(nm) == 0) {
-                    char line[200];
-                    snprintf(line, sizeof(line), "AI> 后端已切到 %s", remote_current() ? remote_current() : "本地引擎");
+                    char line[300];
+                    int unloaded = 0;
+                    /* 用户切远端后，本地模型不能继续占着 1.1G 内存（TCG 里更明显）。
+                     * 已装好/正在装的引擎都停掉；下次回 local 时 engine_ask 会按需重装。 */
+                    if (remote_current() && (g_ep_ready || g_load_busy || g_ep.pid > 1 || g_load.pid > 1)) {
+                        if (g_load.pid > 1 && g_load.pid != g_ep.pid) {
+                            kill(g_load.pid, SIGTERM);
+                            int st = 0; waitpid(g_load.pid, &st, WNOHANG);
+                        }
+                        engine_stop(&g_ep);
+                        g_ep_ready = 0; g_load_busy = 0; g_load.pid = 0;
+                        unloaded = 1;
+                        logline("remote: 切到 %s，已卸载本地引擎", remote_current());
+                    }
+                    snprintf(line, sizeof(line), "AI> 后端已切到 %s（已持久化%s）",
+                             remote_current() ? remote_current() : "本地引擎",
+                             unloaded ? "，本地模型已卸载" : "");
                     ui_hist_add(s, line, C_TEXT);
                 } else ui_hist_add(s, "AI> 没有这个平台（/provider 看列表）", C_WARN);
             } else if (!strncmp(a, "test", 4)) {
@@ -3203,7 +3222,9 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     if (have_font) ui_render(fb, tx, s);
 
     char model[320];
-    if (!first_model(model, sizeof(model))) {
+    const char *rmodel = remote_model();
+    if (rmodel && *rmodel) snprintf(model, sizeof(model), "%s", rmodel);
+    if (!rmodel && !first_model(model, sizeof(model))) {
         /* 缺模型不该只留一句"放一个 gguf 就行"：/models 里的东西在 squashfs 里，
          * 只有 switch_root 成功（磁盘系统或介质 p2 挂上）才看得见。把这两种情况分开报，
          * 用户才能一眼看出是"没装系统"还是"真没模型"（本轮用户报的就是这个现象）。 */
@@ -4330,7 +4351,7 @@ int main(int argc, char **argv)
     /* SSH 服务端放在数据分区挂好之后：sshd.log 要落在 /var/agent（p3 可写、重启还在）。
      * 早先放在 net 段（~3.3s）时 p3 还没挂（~7.1s），日志要么写只读 squashfs 失败、
      * 要么写进内存，事后没法取证。 */
-    if (is_pid1) sshd_spawn();
+    if (is_pid1) { sshd_spawn(); tui_server_start(); }
     {
         const char *logp = "/var/agent/audit.log";
         if (access("/var/agent", F_OK) != 0) mkdir("/var/agent", 0755);
@@ -4428,6 +4449,10 @@ int main(int argc, char **argv)
       int force_pre = pl && !strcmp(pl, "1");   /* AGO_PRELOAD=1 时连 AGO_CMD 场景也预热，用于验证"预热中提问" */
       if (have_font && !(pl && !strcmp(pl, "0")) && !g_ep_ready && !g_load_busy
           && !getenv("AGO_ASK_SYNC") && (force_pre || !getenv("AGO_CMD"))) {
+          if (remote_current()) {
+              logline("预热：远端 provider=%s 已启用，跳过本地模型装载", remote_current());
+              goto prewarm_done;
+          }
           char model[320];
           if (first_model(model, sizeof(model))) {
               long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
@@ -4455,6 +4480,7 @@ int main(int argc, char **argv)
                                  g_load.rc, g_eng_status);
               } else logline("预热：装载子进程起不来 status=%d", g_eng_status);
           } else logline("预热：没找到 *.gguf，跳过（/pull 后需重启或 /model）");
+prewarm_done: ;
       } }
 
     /* AGO_SKIP_PROBE=1 时根本没有后台探测进程，顶栏会一直停在“探测中”；
@@ -4542,6 +4568,7 @@ kbd_mode:
                     sched_tick(&ui, &fb, &tx, have_font);
                     if (nmouse > 0) cursor_show();
                 }
+                tui_server_poll(&ui, &fb, &tx, have_font, submit_turn);
                 task_poll(&ui, &fb, &tx, have_font);   /* 第六十二轮：子 agent 非阻塞回收 */
                 ask_poll_ui(&ui, &fb, &tx, have_font); /* 第六十六轮：异步问答回收（Ctrl+C 可断） */
                 load_poll_ui(&ui, &fb, &tx, have_font); /* 第六十七轮：装载完成即自动接着问 */
@@ -4571,6 +4598,10 @@ kbd_mode:
     for (;;) {
         if (sched_next_in(time(NULL)) >= 0) sched_tick(&ui, &fb, &tx, have_font);
         static int rescans;
+        tui_server_poll(&ui, &fb, &tx, have_font, submit_turn);
+        task_poll(&ui, &fb, &tx, have_font);
+        ask_poll_ui(&ui, &fb, &tx, have_font);
+        load_poll_ui(&ui, &fb, &tx, have_font);
         probe_collect(&ui, &fb, &tx, have_font);
         if ((rescans++ % 2) == 0 && nkbd < KBD_MAX) {
             int added = input_rescan_keyboards(kbs, &nkbd, KBD_MAX);

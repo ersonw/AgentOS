@@ -9,6 +9,7 @@ int  remote_init(void);                       /* 读配置，确定当前后端�
 int  remote_add(const char *name, const char *kind, const char *base, const char *model, const char *key);
 int  remote_use(const char *name);            /* name 为 local 或某个已配置平台 */
 const char *remote_current(void);             /* NULL 表示走本地引擎 */
+const char *remote_model(void);                /* 当前远端平台的模型名（无则 NULL） */
 int  remote_count(void);
 int  remote_list(char *out, size_t cap);      /* 列出可用平台（含参数是否齐全） */
 /* 走远端流式接口跑一轮；成功返回正文字节数 */

@@ -5,7 +5,7 @@ CFLAGS  ?= -O2 -Wall -Wextra -std=c99
 CPPFLAGS ?= -D_GNU_SOURCE
 LDFLAGS ?=
 
-SRC := src/fb.c src/font.c src/ui.c src/ime.c src/audit.c src/agent.c src/hw.c src/input.c src/log.c src/cursor.c src/datapart.c src/net.c src/engine.c src/install.c src/apps.c src/remote.c src/update.c src/sched.c src/mcp.c src/mcp_http.c src/cdp.c src/mem.c src/ws.c src/tasks.c src/tool.c
+SRC := src/fb.c src/font.c src/ui.c src/ime.c src/audit.c src/agent.c src/hw.c src/input.c src/log.c src/cursor.c src/datapart.c src/net.c src/engine.c src/install.c src/apps.c src/remote.c src/update.c src/sched.c src/mcp.c src/mcp_http.c src/cdp.c src/mem.c src/ws.c src/tasks.c src/tool.c src/tui.c
 HDR := src/agentos.h src/ui.h src/engine.h src/hw.h src/input.h src/install.h src/tasks.h src/tool.h
 BUILD := build
 
@@ -57,10 +57,13 @@ demo: $(BUILD)/ui_demo
 abi: $(BUILD)/abi_test
 	./$(BUILD)/abi_test
 
-init: $(BUILD)/agent-init $(BUILD)/agent-init-static
+init: $(BUILD)/agent-init $(BUILD)/agent-init-static $(BUILD)/agentos-tui-static
 
 $(BUILD)/agent-init-static: src/init.c $(SRC) $(HDR) | $(BUILD)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -static -o $@ src/init.c $(SRC) $(LDFLAGS)
+
+$(BUILD)/agentos-tui-static: src/agentos_tui.c | $(BUILD)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -static -o $@ src/agentos_tui.c $(LDFLAGS)
 
 test: abi
 	@echo "== init 冒烟（非 PID1 测试模式）=="

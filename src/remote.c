@@ -67,6 +67,8 @@ static void mkd_parent(const char *p)
     if (s) { *s = 0; mkd(t); }
 }
 
+static int select_current(const char *name);
+
 static int load(void)
 {
     g_np = 0; g_cur = -1;
@@ -95,7 +97,15 @@ static int load(void)
     }
     fclose(f);
     const char *env_cur = getenv("AGO_PROVIDER");
-    if (env_cur && *env_cur) remote_use(env_cur);
+    if (env_cur && *env_cur) { select_current(env_cur); return g_np; }
+    char curp[320];
+    snprintf(curp, sizeof(curp), "%s/providers.current", secrets_root());
+    FILE *cf = fopen(curp, "r");
+    if (cf) {
+        char cur[64] = "";
+        if (fgets(cur, sizeof(cur), cf)) { cur[strcspn(cur, "\r\n")] = 0; select_current(cur); }
+        fclose(cf);
+    }
     return g_np;
 }
 
@@ -103,16 +113,41 @@ int remote_init(void) { return load(); }
 int remote_count(void) { return g_np; }
 const char *remote_current(void) { return g_cur >= 0 ? g_p[g_cur].name : NULL; }
 
+/* 当前后端必须跨重启保留。写 providers.current（与 providers.tsv 同一持久目录），
+ * 启动时 load() 在环境变量之后读它；/provider use local 写 "local" 而不是删文件，
+ * 这样用户的选择不会被“默认值”悄悄改回去。 */
+static void save_current(const char *name)
+{
+    char p[320];
+    snprintf(p, sizeof(p), "%s/providers.current", secrets_root());
+    mkd_parent(p);
+    FILE *f = fopen(p, "w");
+    if (!f) { logline("remote: 当前后端保存失败 %s", p); return; }
+    fprintf(f, "%s\n", (name && *name) ? name : "local");
+    fclose(f);
+}
+
+static int select_current(const char *name)
+{
+    if (!name || !*name || !strcmp(name, "local")) { g_cur = -1; return 0; }
+    for (int i = g_np - 1; i >= 0; i--) if (!strcmp(g_p[i].name, name)) { g_cur = i; return 0; }
+    return -1;
+}
+
 int remote_use(const char *name)
 {
-    if (!name || !*name || !strcmp(name, "local")) { g_cur = -1; logline("remote: 切回本地引擎"); return 0; }
-    for (int i = g_np - 1; i >= 0; i--) if (!strcmp(g_p[i].name, name)) {
-        g_cur = i;
-        logline("remote: 当前后端 = %s（%s %s）", g_p[i].name, g_p[i].kind, g_p[i].model);
+    if (select_current(name) == 0) {
+        save_current(name);
+        logline("remote: 当前后端 = %s（已持久化）", g_cur >= 0 ? g_p[g_cur].name : "本地引擎");
         return 0;
     }
     logline("remote: 没有这个平台：%s", name);
     return -1;
+}
+
+const char *remote_model(void)
+{
+    return g_cur >= 0 ? g_p[g_cur].model : NULL;
 }
 
 int remote_list(char *out, size_t cap)
@@ -122,7 +157,10 @@ int remote_list(char *out, size_t cap)
     for (int i = 0; i < g_np && used + 300 < cap; i++) {
         struct stat st;
         int keyok = g_p[i].keyfile[0] && stat(g_p[i].keyfile, &st) == 0;
-        used += snprintf(out + used, cap - used, "AI> %s) %s [%s] %s model=%s key=%s%s\n",
+        /* 第一项必须是 %d：E283 实测把 i+1（int）喂给 %s，%s 拿到指针 0x1，
+         * glibc 在 __strlen_sse2 读地址 1 → SIGSEGV → PID1 死 → kernel panic。
+         * 这个分支只在“已配置至少一个平台”时走到，空列表反而看不出来。 */
+        used += snprintf(out + used, cap - used, "AI> %d) %s [%s] %s model=%s key=%s%s\n",
                          i + 1, g_p[i].name, g_p[i].kind, g_p[i].base, g_p[i].model,
                          keyok ? "ok" : "缺", i == g_cur ? "  <- 当前" : "");
     }

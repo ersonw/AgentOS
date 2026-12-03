@@ -179,7 +179,10 @@ AIG 是 OpenAI 兼容数据面，统一地址 `https://gateway.theturbo.ai/v1`�
 ```
 
 `<模型ID>` 用控制台 AI 网关里已启用的模型（例如控制台展示的 `gpt-*`、`claude-*` 或 Qwen 等），
-AgentOS 不写死默认模型。等价通用写法：
+AgentOS 不写死默认模型。`/provider use` 会把当前后端写入
+`/var/agent/secrets/providers.current`，重启后继续生效；切到远端时会先停掉已装/正在装的
+本地 `llama-server`，配置了远端后开机探测和预热都不再装载本地模型，避免白占 1.1 GB。
+等价通用写法：
 
 ```text
 /provider add zenlayer openai https://gateway.theturbo.ai/v1 <模型ID> <API_KEY>
@@ -209,6 +212,18 @@ MCPG 是 MCP Streamable HTTP 服务，端点规则为
 远程 MCP 客户端实现 `initialize → notifications/initialized → tools/list / tools/call`，
 处理 `Mcp-Session-Id`、`MCP-Protocol-Version`、SSE `data:` 响应；`/mcp tools` 只列出工具名，
 `/mcp call` 返回服务端原始 JSON（含 `content[]`），由上层展示。
+
+### SSH 登录：同一个对话框
+
+root 的登录 shell 是 `/opt/agentos/bin/agentos-tui`，它通过 `/var/agent/tui.sock` 连到 PID1
+正在渲染的同一份 `ui_state_t`，所以 SSH 上来看到的是 AgentOS 对话框，不是裸 shell。
+`/etc/shells` 同时登记 `/bin/sh` 和 `/opt/agentos/bin/agentos-tui`，否则 dropbear 会以
+“invalid shell” 直接拒绝 root 公钥登录。
+
+终端输入 `/` 会列出内置命令候选，↑/↓ 选择，回车补全、再回车执行；输入 `/ `（斜杠后一个空格）
+则把后面的内容当普通聊天文本，不走命令分发。退格按 UTF-8 码点删除，方向键和退格由
+`agentos_tui` 的 raw 终端原样转发给 PID1。`ssh host 'cmd'` / `scp` 走 `-c` 分支回退 `/bin/sh -c`，
+不破坏远端运维脚本。
 
 ### Agent 自身命令 skill
 
