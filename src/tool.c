@@ -59,7 +59,7 @@ tool_result_t *tool_sh(const char *cmd, char *out, size_t cap, long timeout_ms)
             const char *oldl = getenv("LD_LIBRARY_PATH");
             char np[900];
             snprintf(np, sizeof(np),
-                     "/var/agent/apps/bin:/opt/agentos/bin:/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin%s%s",
+                     "/var/agent/apps/bin:/opt/agentos/custombrowser/bin:/opt/agentos/bin:/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin%s%s",
                      (oldp && *oldp) ? ":" : "", (oldp && *oldp) ? oldp : "");
             setenv("PATH", np, 1);
             char nl[700];
@@ -70,7 +70,7 @@ tool_result_t *tool_sh(const char *cmd, char *out, size_t cap, long timeout_ms)
             /* 第九十五轮：CEF 的系统库（X11/GTK/NSS/GBM…）不放进 /lib，而是收在
              * /opt/agentos/lib/custombrowser，避免和根内 glibc 库混放；它必须排在
              * 应用自带库前面，否则 /sh 起 cefclient 仍是 libX11.so.6 not found。 */
-            snprintf(nl, sizeof(nl), "/opt/agentos/lib/custombrowser:/var/agent/apps/lib:/var/agent/apps/bin:/opt/agentos/lib:/opt/agentos/bin%s%s",
+            snprintf(nl, sizeof(nl), "/opt/agentos/lib/custombrowser:/opt/agentos/custombrowser/lib:/var/agent/apps/lib:/var/agent/apps/bin:/opt/agentos/lib:/opt/agentos/bin%s%s",
                      (oldl && *oldl) ? ":" : "", (oldl && *oldl) ? oldl : "");
             setenv("LD_LIBRARY_PATH", nl, 1);
             /* 第九十八轮：custombrowser 的 external 模式会直接 exec CEF；

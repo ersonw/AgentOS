@@ -46,6 +46,21 @@ if [ -x "$ROOT/opt/agentos/bin/sftp-server" ]; then
 fi
 sudo cp -a "$PAYLOAD/share/." "$ROOT/opt/agentos/share/"
 sudo cp -a "$PAYLOAD/lib/." "$ROOT/opt/agentos/lib/" 2>/dev/null || true
+# 浏览器本体：11b 已把用户上传的 .run payload 铺到 payload/custombrowser。
+# 装到只读根 /opt/agentos/custombrowser（不是 /var/agent/cb）；配置/缓存由
+# agent-cefclient 落到可写数据盘 /var/agent/cbhome，不能在 squashfs 里写。
+if [ -d "$PAYLOAD/custombrowser" ]; then
+  sudo mkdir -p "$ROOT/opt/agentos/custombrowser"
+  sudo cp -a "$PAYLOAD/custombrowser/." "$ROOT/opt/agentos/custombrowser/"
+  echo "  CustomBrowser 本体：$(du -sh "$ROOT/opt/agentos/custombrowser" | cut -f1) -> /opt/agentos/custombrowser"
+  for b in custombrowser custombrowser-headless; do
+    [ -x "$ROOT/opt/agentos/custombrowser/bin/$b" ] || continue
+    sudo mkdir -p "$ROOT/usr/bin"
+    sudo ln -sf "/opt/agentos/custombrowser/bin/$b" "$ROOT/usr/bin/$b"
+    sudo ln -sf "/opt/agentos/custombrowser/bin/$b" "$ROOT/bin/$b"
+  done
+  echo "  /usr/bin/custombrowser -> /opt/agentos/custombrowser/bin/custombrowser"
+fi
 # custombrowser/CEF 的运行时依赖：Xvfb 的键位数据必须落在绝对路径 /usr/share/X11/xkb，
 # 只放 /opt/agentos/share 下 Xvfb 不会去读（第九十五轮实测）。
 if [ -d "$PAYLOAD/browser/xkb" ]; then
@@ -145,7 +160,7 @@ fi
 echo "[3/4] glibc（llama-server 是动态链接，init 自己是静态的）"
 if [ -n "${SYSROOT:-}" ]; then
   # 交叉编译的产物不能 ldd（本机 loader 不认识 aarch64），按 DT_NEEDED 从 sysroot 里取
-  get_needed() { readelf -d "$1" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'; }
+  get_needed() { readelf -d "$1" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' || true; }
   sudo mkdir -p "$ROOT/lib"
   # 只拷 llama-server 自己的 NEEDED 不够：它的 impl .so 还要 libstdc++/libgcc_s/libm，
   # 漏一层就是 exec 直接 status=127（实测 arm64 首次启动就这么挂的）。
@@ -159,7 +174,7 @@ if [ -n "${SYSROOT:-}" ]; then
       done_list="$done_list$n "
       # payload/bin 里本来就有引擎自己的 .so（libllama.so.1、libmtmd.so.1 由交叉编译产出，
       # sysroot 里当然没有）—— 只搜 sysroot 会把自家依赖也判成"缺失"，arm64 镜像因此做不出来（第七十三轮实测）
-      hit=$(find "$PAYLOAD/bin" "$SYSROOT/lib" "$SYSROOT/usr/lib" /usr/lib/gcc-cross/*/*/ -maxdepth 3 -name "$n" -print -quit 2>/dev/null || true)
+      hit=$(find "$PAYLOAD/bin" "$SYSROOT/lib" "$SYSROOT/usr/lib" ${EXTRA_LIB:+$EXTRA_LIB} /usr/lib/gcc-cross/*/*/ -maxdepth 3 -name "$n" -print -quit 2>/dev/null || true)
       if [ -n "$hit" ]; then
         sudo cp -L "$hit" "$ROOT/lib/$n"
         for m in $(get_needed "$hit"); do
@@ -175,7 +190,7 @@ if [ -n "${SYSROOT:-}" ]; then
     pending="$next"
   done
   # 动态链接器：aarch64 的 ld-linux-aarch64.so.1 必须落在 /lib 下
-  LDR=$(find "$SYSROOT/lib" -maxdepth 1 -name 'ld-linux-aarch64.so.1' -print -quit)
+  LDR=$(find "$SYSROOT/lib" ${EXTRA_LIB:+$EXTRA_LIB} -maxdepth 1 -name 'ld-linux-aarch64.so.1' -print -quit)
   [ -n "$LDR" ] && sudo cp -L "$LDR" "$ROOT/lib/ld-linux-aarch64.so.1"
 else
 for so in $(ldd "$PAYLOAD/bin/llama-server" 2>/dev/null | grep -oE '/[^ ()]+' | sort -u || true); do

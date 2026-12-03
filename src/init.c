@@ -4616,6 +4616,13 @@ int main(int argc, char **argv)
 
     text_t tx = { have_font ? &latin : NULL, have_font ? &cjk : NULL, C_TEXT };
     ui_state_t ui; ui_init(&ui);
+    /* 数据分区必须在历史加载之前挂好：旧顺序先 ui_hist_load() 再 datapart_setup()，
+     * /var/agent 还是 squashfs 里的只读骨架，历史被判成"不可写"，
+     * 重启后既没有 hist.log 也读不回上次会话。 */
+    {
+        char rd[128];
+        if (find_root_dev(rd, sizeof(rd)) == 0) datapart_setup(rd);
+    }
     ui.ctx_total = engine_ctx_total();
     vram_refresh(&ui);
     {   /* 第八十八轮：对话历史跨重启。数据分区可写才落盘，只读环境保持"仅本次会话" */
@@ -4985,8 +4992,6 @@ int main(int argc, char **argv)
     audit_init(&ag.audit);
     /* 审计链落盘：/var/agent 在数据分区上就持久，否则退回内存 */
     {
-        char rd[128];
-        if (find_root_dev(rd, sizeof(rd)) == 0) datapart_setup(rd);
         kb_layout_boot();     /* 第六十八轮：数据分区挂好后再读一次布局（装机时选的落盘在 p3 里） */
     }
     /* SSH 服务端放在数据分区挂好之后：sshd.log 要落在 /var/agent（p3 可写、重启还在）。

@@ -191,5 +191,9 @@ ls -1 "$OUT/sbin" 2>/dev/null | tr '\n' ' '; echo
 # `error while loading shared libraries: libX11.so.6`，rc=127。
 OUT="$OUT" bash "$(cd "$(dirname "$0")" && pwd)/11-browser-deps.sh"
 
+# 5b) 用户上传的 CustomBrowser 本体：E298/E299 只有系统库、没有 /opt/agentos/custombrowser，
+# 导致镜像里没有真正的浏览器。把 x64/arm64 包分别按当前架构铺进 payload。
+OUT="$OUT" AGENTOS_ARCH="${AGENTOS_ARCH:-$(uname -m)}" bash "$(cd "$(dirname "$0")" && pwd)/11b-custombrowser-full.sh"
+
 echo "-- payload: $(du -sh "$OUT" | cut -f1)  $(find "$OUT" -type f | wc -l) 个文件"
 ls -1 "$OUT/bin" | sed -n '1,8p'

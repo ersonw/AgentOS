@@ -134,8 +134,14 @@ fi
 ls "$PAYLOAD/bin" | head -5
 du -sh "$PAYLOAD"
 
+# 浏览器本体与 arm64 系统运行时：11b 从用户上传的 arm64 .run 铺 payload/custombrowser；
+# 11c 从真实 arm64 Ubuntu rootfs 收 GTK/X11/NSS/Xvfb 闭包。两者缺一都不出 p2。
+OUT="$PAYLOAD" AGENTOS_ARCH=aarch64 bash "$SRC/scripts/11b-custombrowser-full.sh"
+OUT="$PAYLOAD" ARM64_SYSROOT="${ARM64_SYSROOT:-/home/user/agentos/arm64-base}" \
+  bash "$SRC/scripts/11c-arm64-browser-deps.sh"
+
 echo "[2/3] squashfs 根（p2）"
-PAYLOAD="$PAYLOAD" SYSROOT="$SYSROOT" AGENTOS_ARCH=aarch64 \
+PAYLOAD="$PAYLOAD" SYSROOT="$SYSROOT" EXTRA_LIB="${ARM64_SYSROOT:-/home/user/agentos/arm64-base}/usr/lib/aarch64-linux-gnu" AGENTOS_ARCH=aarch64 \
 AGENT_INIT="$SRC/build-arm64/agent-init-static" BB="$AGO/bb/bin/busybox" \
 ROOT=/tmp/ago-root-arm64 OUT="$OUTDIR/p2.img" bash "$SRC/scripts/09-rootfs-squashfs.sh"
 

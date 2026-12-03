@@ -29,6 +29,7 @@ static unsigned long g_sig;
 static int g_dirty;
 static int g_sel;
 static int g_esc;
+static int g_view;      /* 历史从底部上翻的条数；PgUp/PgDn 调整 */
 static int g_has_cmds;
 static struct { char name[48]; char desc[80]; } g_cmds[40];
 static int g_ncmds;
@@ -106,10 +107,19 @@ static void tui_screen(ui_state_t *s, char *out, size_t cap)
         s->model[0] ? s->model : "-", s->backend[0] ? s->backend : "-",
         s->hist.n, s->busy ? "  思考中…" : "");
     app(out, cap, &u, "\033[2m────────────────────────────────────────────────────────────\033[0m\r\n");
-    int start = s->hist.n > 13 ? s->hist.n - 13 : 0;
-    for (int i = start; i < s->hist.n; i++) {
+    /* 不再按 110 字节硬截断：一条推理/回答在 init.c 里本来就切成 220 字节左右，
+     * 这里再截一半会让用户只看到前半句。交给终端按真实列宽自动折行；
+     * 历史超过一屏时用 PgUp/PgDn 按条翻页，最新一页始终从底部开始。 */
+    int rows = 13;
+    int max_start = s->hist.n > rows ? s->hist.n - rows : 0;
+    if (g_view < 0) g_view = 0;
+    if (g_view > max_start) g_view = max_start;
+    int start = max_start - g_view;
+    int end = start + rows;
+    if (end > s->hist.n) end = s->hist.n;
+    for (int i = start; i < end; i++) {
         const char *ln = s->hist.text[i];
-        app(out, cap, &u, "%.110s\r\n", ln);
+        app(out, cap, &u, "%s\r\n", ln);
     }
     if (s->hist.n == 0) app(out, cap, &u, "\033[2m（还没有对话，输入 / 选择命令，或直接提问）\033[0m\r\n");
 
@@ -137,7 +147,7 @@ static void tui_screen(ui_state_t *s, char *out, size_t cap)
     }
     app(out, cap, &u, "\033[2m────────────────────────────────────────────────────────────\033[0m\r\n");
     app(out, cap, &u, "\033[1;33m你>\033[0m %s%s\r\n", g_line,
-        s->busy ? "" : "\033[2m  （回车发送；exit 断开；/ 命令）\033[0m");
+        s->busy ? "" : "\033[2m  （回车发送；exit 断开；/ 命令；PgUp/PgDn 历史）\033[0m");
     app(out, cap, &u, "\033[?25h");
 }
 
@@ -216,7 +226,7 @@ void tui_server_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font, tui_sub
              * 异步推理结束了也不会 poll/重绘，用户要再按一个键才看到答案。 */
             int cfl = fcntl(c, F_GETFL, 0);
             fcntl(c, F_SETFL, cfl | O_NONBLOCK);
-            g_conn = c; g_len = 0; g_line[0] = 0; g_sig = 0; g_dirty = 1; g_sel = 0; g_esc = 0;
+            g_conn = c; g_len = 0; g_line[0] = 0; g_sig = 0; g_dirty = 1; g_sel = 0; g_esc = 0; g_view = 0;
             tui_send_screen(s);
             logline("tui: SSH 客户端已连接（非阻塞）");
         }
@@ -243,11 +253,19 @@ void tui_server_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font, tui_sub
         } else if (g_esc == 2) {
             if (c == 'A') tui_move_sel(-1);
             else if (c == 'B') tui_move_sel(1);
+            else if (c == '5') { g_esc = 4; continue; }   /* PgUp: ESC [ 5 ~ */
+            else if (c == '6') { g_esc = 5; continue; }   /* PgDn: ESC [ 6 ~ */
             g_esc = 0; g_dirty = 1; continue;
         } else if (g_esc == 3) {
             if (c == 'A') tui_move_sel(-1);
             else if (c == 'B') tui_move_sel(1);
             g_esc = 0; g_dirty = 1; continue;
+        } else if (g_esc == 4) {
+            if (c == '~') { g_view += 13; g_dirty = 1; }
+            g_esc = 0; continue;
+        } else if (g_esc == 5) {
+            if (c == '~') { g_view -= 13; if (g_view < 0) g_view = 0; g_dirty = 1; }
+            g_esc = 0; continue;
         } else if (c == 0x1b) { g_esc = 1; continue; }
 
         if (c == '\r' || c == '\n') {
@@ -288,7 +306,7 @@ void tui_server_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font, tui_sub
                 logline("tui: 输入 \"%s\"", s->input);
                 submit(s, fb, tx, have_font);
             }
-            if (!completed) { g_len = 0; g_line[0] = 0; g_sel = 0; g_dirty = 1; }
+            if (!completed) { g_len = 0; g_line[0] = 0; g_sel = 0; g_view = 0; g_dirty = 1; }
         } else if (c == 0x7f || c == 8) {
             tui_del_char();
         } else if (c >= 0x20 || c == '\t') {

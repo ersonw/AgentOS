@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# 11c-arm64-browser-deps.sh — arm64 CustomBrowser/CEF 的系统运行时
+#
+# 11-browser-deps.sh 只能用宿主 ldd 收 x86_64；arm64 包在 amd64 宿主上不能 ldd。
+# 本脚本从真实 arm64 Ubuntu rootfs（debootstrap/ubuntu-base）按 ELF NEEDED 闭包
+# 收 GTK/X11/NSS 库，并带 Xvfb/xauth/xkbcomp/xkb。缺 rootfs 时硬失败，不产出
+# “浏览器装了但起不来”的镜像。
+set -euo pipefail
+SRC=$(cd "$(dirname "$0")/.." && pwd)
+OUT=${OUT:-$SRC/build/payload}
+ROOT=${ARM64_SYSROOT:-/home/user/agentos/arm64-base}
+CEF=${CEF_BIN:-$OUT/custombrowser/cef/cefclient}
+LIBDIR="$OUT/lib/custombrowser"
+
+[ -x "$CEF" ] || { echo "11c-arm64-browser-deps: 缺 $CEF" >&2; exit 1; }
+[ -d "$ROOT/usr/lib/aarch64-linux-gnu" ] || { echo "11c-arm64-browser-deps: 缺 arm64 rootfs $ROOT" >&2; exit 1; }
+for b in Xvfb xauth xkbcomp; do
+  [ -x "$ROOT/usr/bin/$b" ] || { echo "11c-arm64-browser-deps: arm64 rootfs 缺 /usr/bin/$b" >&2; exit 1; }
+done
+
+rm -rf "$LIBDIR"; mkdir -p "$LIBDIR" "$OUT/bin" "$OUT/browser"
+copied=0
+resolve() {
+  local n=$1 d
+  for d in "$ROOT/usr/lib/aarch64-linux-gnu" "$ROOT/lib/aarch64-linux-gnu"; do
+    [ -e "$d/$n" ] && { echo "$d/$n"; return 0; }
+  done
+  find "$ROOT/usr/lib/aarch64-linux-gnu" "$ROOT/lib/aarch64-linux-gnu" -maxdepth 1 -name "$n*" -type f -print -quit 2>/dev/null
+}
+collect() {
+  local elf=$1 n p
+  readelf -d "$elf" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | while read -r n; do
+    case "$n" in
+      libc.so.6|libm.so.6|libgcc_s.so.1|libstdc++.so.6|ld-linux-aarch64.so.1) continue;;
+      # CEF 自带、已在 custombrowser/cef 树里的库，不重复收进 lib/custombrowser。
+      libcef.so|libEGL.so|libGLESv2.so|libvk_swiftshader.so) continue;;
+    esac
+    p=$(resolve "$n")
+    [ -n "$p" ] || { echo "11c-arm64-browser-deps: 解析不到 $n（$elf）" >&2; return 1; }
+    if [ ! -e "$LIBDIR/$n" ]; then
+      cp -Lf "$p" "$LIBDIR/$n"
+      chmod 755 "$LIBDIR/$n"
+      copied=$((copied+1))
+      collect "$LIBDIR/$n"
+    fi
+  done
+}
+collect "$CEF"
+# libcef.so 自身不在系统 lib 目录；单独遍历它的 NEEDED，才能把 GTK/X11 收全。
+collect "$(dirname "$CEF")/libcef.so"
+collect "$ROOT/usr/bin/Xvfb"
+collect "$ROOT/usr/bin/xauth"
+collect "$ROOT/usr/bin/xkbcomp"
+
+# NSS 运行时 dlopen 的模块不在 NEEDED 闭包里；GTK 的 pixbuf/输入法模块同理。
+for d in "$ROOT"/usr/lib/aarch64-linux-gnu/nss "$ROOT"/usr/lib/aarch64-linux-gnu/gdk-pixbuf-2.0; do
+  [ -d "$d" ] || continue
+  find "$d" -maxdepth 1 -type f \( -name '*.so*' -o -name 'loaders.cache' \) | while read -r f; do
+    cp -Lf "$f" "$LIBDIR/$(basename "$f")"
+    chmod 755 "$LIBDIR/$(basename "$f")" 2>/dev/null || true
+  done
+done
+# CEF NSS 显式 dlopen libsqlite3.so.0
+SQLITE=$(resolve libsqlite3.so.0)
+[ -n "$SQLITE" ] || { echo "11c-arm64-browser-deps: 缺 libsqlite3.so.0" >&2; exit 1; }
+cp -Lf "$SQLITE" "$LIBDIR/libsqlite3.so.0"
+chmod 755 "$LIBDIR/libsqlite3.so.0"
+# CEF 的依赖闭包里有不少运行时 dlopen/Qt 插件边界；11c 先按 NEEDED 收，
+# 再用 arm64 rootfs 的 .so 目录兜底（排除会破坏 loader 的 glibc 核心库）。
+# 这不是把整机 249MB 全搬：只复制 .so*，不复制静态 .a 和调试文件。
+for f in "$ROOT"/usr/lib/aarch64-linux-gnu/*.so* "$ROOT"/lib/aarch64-linux-gnu/*.so*; do
+  [ -e "$f" ] || continue
+  n=$(basename "$f")
+  case "$n" in
+    libc.so.6|libm.so.6|libgcc_s.so.1|libstdc++.so.6|ld-linux-aarch64.so.1) continue;;
+  esac
+  [ -e "$LIBDIR/$n" ] && continue
+  cp -Lf "$f" "$LIBDIR/$n" 2>/dev/null || true
+  chmod 755 "$LIBDIR/$n" 2>/dev/null || true
+done
+
+install -m 755 "$ROOT/usr/bin/Xvfb" "$OUT/bin/Xvfb"
+install -m 755 "$ROOT/usr/bin/xauth" "$OUT/bin/xauth"
+install -m 755 "$ROOT/usr/bin/xkbcomp" "$OUT/bin/xkbcomp"
+# xvfb-run 是 shell 脚本，x86 宿主版本可跨架构；mcookie 必须用 arm64 的 util-linux。
+install -m 755 /usr/bin/xvfb-run "$OUT/bin/xvfb-run" 2>/dev/null || true
+if [ -x "$ROOT/usr/bin/mcookie" ]; then install -m 755 "$ROOT/usr/bin/mcookie" "$OUT/bin/mcookie"; fi
+if [ -d "$ROOT/usr/share/X11/xkb" ]; then rm -rf "$OUT/browser/xkb"; cp -a "$ROOT/usr/share/X11/xkb" "$OUT/browser/xkb"; fi
+# 供 direct SSH 调用；x86/arm64 共用同一包装器脚本。
+install -m 755 "$SRC/scripts/agent-cefclient-wrapper.sh" "$OUT/bin/agent-cefclient"
+echo "11c-arm64-browser-deps: $(find "$LIBDIR" -maxdepth 1 -type f | wc -l) 个库，$(du -sh "$LIBDIR" | cut -f1)；Xvfb/xauth/xkbcomp + xkb $(du -sh "$OUT/browser/xkb" | cut -f1)"

@@ -243,6 +243,27 @@ AgentOS 不写死默认模型。`/provider use` 会把当前后端写入
 记忆仍是本地关键词/片段评分，不是向量语义检索，也没有模型自动摘要；`/memory`
 和 `/recall` 仍可查看/召回 `memory.log`。
 
+### SSH TUI 历史与长行
+
+SSH TUI 和 GUI 共用 `/var/agent/hist.log` 的对话历史。E299 起数据分区在 `ui_hist_load()`
+之前挂载，重启后历史可恢复；E300 起不再对每条历史做 `%.110s` 字节截断，而是让终端按真实
+列宽自动折行，并在底部提供 `PgUp/PgDn 历史` 按条翻页。实测一条 220 字节的 `AI>` 长行在
+重启后完整显示到行尾 `TAIL`，不再只看到前半句。
+
+### CustomBrowser（内置浏览器）
+
+x86_64 与 arm64 的 CustomBrowser 安装包（用户上传的 `CustomBrowser-linux-*.run`）由
+`scripts/11b-custombrowser-full.sh` 解包，铺到 payload 的 `custombrowser/`，再由
+`scripts/09-rootfs-squashfs.sh` 装进只读根 `/opt/agentos/custombrowser`；`/usr/bin` 和
+`/bin` 下的 `custombrowser`、`custombrowser-headless` 是指向该目录的软链。arm64 的系统
+运行时由 `scripts/11c-arm64-browser-deps.sh` 从真实 arm64 Ubuntu rootfs 收集，避免“文件
+在、CEF 起不来”。
+
+浏览器配置和缓存必须落可写数据盘：`agent-cefclient` 包装器默认把 `HOME` 指向
+`/var/agent/cbhome`，并给 CEF 一个私有 Xvfb（`/opt/agentos/bin/Xvfb`）和 headless 参数；
+`/sh` 子进程会注入 `/opt/agentos/custombrowser/bin`、`/opt/agentos/custombrowser/lib` 和
+`/opt/agentos/lib/custombrowser`，并默认 `CUSTOMBROWSER_CEFCLIENT=/opt/agentos/bin/agent-cefclient`。
+
 ### MCP Gateway（MCPG）
 
 MCPG 是 MCP Streamable HTTP 服务，端点规则为
