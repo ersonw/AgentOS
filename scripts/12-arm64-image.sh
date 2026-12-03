@@ -46,6 +46,10 @@ for pair in "base:$LLBUILD/bin" "sve:$LLSVE"; do
 done
 # 引擎的 .so 必须在同目录（llama-server 的 rpath 是 $ORIGIN）
 cp -a "$SRC/font/latin8x16.fnt" "$SRC/font/cjk16.fnt" "$SRC/font/pinyin.tsv" "$SRC/font/charfreq.tsv" "$PAYLOAD/share/" 2>/dev/null || true
+# 自身命令 skill 与 x86 同一份，不能只给 x86 装：arm64 的 /skill show agentos 也要能读。
+mkdir -p "$PAYLOAD/share/skills"
+cp -a "$SRC/skills/." "$PAYLOAD/share/skills/"
+echo "  skills: $(ls -1 "$PAYLOAD/share/skills" | wc -l) 个"
 
 # SSH 登录 TUI（aarch64）：与 x86 同一个 agentos-tui 源，静态交叉编译。
 TUI_SRC="$SRC/build-arm64/agentos-tui-static"
