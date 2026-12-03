@@ -1660,20 +1660,33 @@ static pid_t sshd_launch(const char *db, const char *hk)
     return p;
 }
 
+/* 读一小段文本并去掉行尾空白；读不到/为空返回 NULL。用于比较 p1 公钥与
+ * /var/agent/ssh/authorized_keys，避免旧的“已有就不覆盖”让重装后的新公钥失效。 */
+static char *read_text_file_quiet(const char *path)
+{
+    int f = open(path, O_RDONLY);
+    if (f < 0) return NULL;
+    char *b = malloc(8700);
+    if (!b) { close(f); return NULL; }
+    ssize_t n = read(f, b, 8192);
+    close(f);
+    if (n <= 0) { free(b); return NULL; }
+    b[n] = 0;
+    while (n && (b[n-1] == '\n' || b[n-1] == '\r' || b[n-1] == ' ' || b[n-1] == '\t')) b[--n] = 0;
+    if (!b[0]) { free(b); return NULL; }
+    return b;
+}
+
 /* 从 p1 的 /agentos-ssh/authorized_keys 取安装期注入的公钥。
- * p1 是 FAT32 ESP，标签在 x86/arm64 两条构建链上分别是 AGENTOS / AGENTOSESP。 */
+ * p1 是 FAT32 ESP，标签在 x86/arm64 两条构建链上分别是 AGENTOS / AGENTOSESP。
+ * 每次首启都对比 p1 与现有 key：新 key 覆盖旧 key；p1 明确没有 key 时撤掉旧 key，
+ * 不能因为“已有 authorized_keys”就跳过，否则重装换钥后旧私钥仍能登录。 */
 static void sshd_prepare_keys(void)
 {
     const char *dst = "/var/agent/ssh/authorized_keys";
     if (mkdir("/var/agent/ssh", 0700) != 0 && errno != EEXIST)
         logline("sshd: mkdir /var/agent/ssh 失败 errno=%d", errno);
     chmod("/var/agent/ssh", 0700);
-
-    struct stat st;
-    if (stat(dst, &st) == 0 && st.st_size > 0) {
-        logline("sshd: 已有 /root/.ssh/authorized_keys（%lld B），不再覆盖", (long long)st.st_size);
-        return;
-    }
 
     char root[128] = "", p1[160] = "";
     if (find_root_dev(root, sizeof(root)) == 0) {
@@ -1706,19 +1719,32 @@ static void sshd_prepare_keys(void)
     char src[256];
     snprintf(src, sizeof(src), "%s/agentos-ssh/authorized_keys", mnt);
     if (access(src, R_OK) != 0) {
-        logline("sshd: p1 里没有 /agentos-ssh/authorized_keys（仅密码登录）");
+        /* 安装器明确没注入公钥时，要撤掉上一次安装留下的旧 key；
+         * 否则“跳过”重装后旧私钥仍然能登录，和“仅密码登录”的承诺不符。 */
+        if (unlink(dst) == 0)
+            logline("sshd: p1 里没有 /agentos-ssh/authorized_keys，已移除旧 authorized_keys（仅密码登录）");
+        else
+            logline("sshd: p1 里没有 /agentos-ssh/authorized_keys（仅密码登录）");
     } else {
         char *k = read_key_text(src);
         if (k) {
-            int f = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-            if (f >= 0) {
-                size_t n = strlen(k);
-                if (write(f, k, n) == (ssize_t)n && (n == 0 || k[n-1] == '\n' || write(f, "\n", 1) == 1)) {
-                    fsync(f);
-                    logline("sshd: 已从 p1 注入 /root/.ssh/authorized_keys（%zu B）", n);
-                } else logline("sshd: 写 /root/.ssh/authorized_keys 失败 errno=%d", errno);
-                close(f);
-            } else logline("sshd: 打不开 /root/.ssh/authorized_keys errno=%d", errno);
+            char *old = read_text_file_quiet(dst);
+            size_t n = strlen(k);
+            if (old && strcmp(old, k) == 0) {
+                logline("sshd: p1 公钥与现有 /root/.ssh/authorized_keys 相同（%zu B），不重复写", n);
+                free(old);
+            } else {
+                int f = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                if (f >= 0) {
+                    if (write(f, k, n) == (ssize_t)n && (n == 0 || k[n-1] == '\n' || write(f, "\n", 1) == 1)) {
+                        fsync(f);
+                        if (old) logline("sshd: 已从 p1 更新 /root/.ssh/authorized_keys（%zu B，替换旧 %zu B）", n, strlen(old));
+                        else    logline("sshd: 已从 p1 注入 /root/.ssh/authorized_keys（%zu B）", n);
+                    } else logline("sshd: 写 /root/.ssh/authorized_keys 失败 errno=%d", errno);
+                    close(f);
+                } else logline("sshd: 打不开 /root/.ssh/authorized_keys errno=%d", errno);
+                free(old);
+            }
             free(k);
         }
     }

@@ -243,6 +243,7 @@ root 的登录 shell 是 `/opt/agentos/bin/agentos-tui`，它通过 `/var/agent/
   `AGO_SSH_KEY_URL=<http(s) URL>`；`AGO_SSH_KEY_SKIP=1` 明确跳过；
 - 公钥写到目标盘 p1 的 `/agentos-ssh/authorized_keys`，首次启动复制到
   `/root/.ssh/authorized_keys`（`/root/.ssh` 是指向 `/var/agent/ssh` 的符号链接）；
+- 重装时 p1 的新公钥会覆盖旧 key；明确跳过注入时首启会删除旧 key，回到仅密码登录；
 - 没有注入公钥时仍可登录：root 默认密码 `agentos`。预制的 `raw/qcow2` 里没有
   `authorized_keys`，首次登录后请立刻执行 `passwd` 改密。
 
