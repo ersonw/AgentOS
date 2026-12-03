@@ -679,16 +679,20 @@ int engine_ask(eng_proc_t *ep, const char *model, const char *prompt,
         long rto = no_deadline ? 600000 : timeout_ms;
         remote_set_context(g_engine_ctx);
         int n = remote_ask(prompt, n_predict, out, cap, rto);
-        if (n > 0) {
-            const char *r = remote_last_reasoning();
-            if (r && *r) snprintf(g_engine_reason, sizeof(g_engine_reason), "%s", r);
-            return n;
-        }
+        /* 即使没有正文也要把 reasoning 交给父进程的 .think 文件：
+         * E297 实测 DeepSeek flash 在 96 max_tokens 时把 token 全花在思考，
+         * 旧逻辑 n<=0 就直接返回，用户看到的推理随之被收尾清掉（“一闪而过”）。 */
+        const char *r = remote_last_reasoning();
+        if (r && *r) snprintf(g_engine_reason, sizeof(g_engine_reason), "%s", r);
+        if (n > 0) return n;
         /* 用户明确选了远端平台，就不能再偷偷把 1.1G 本地模型装进内存。
-         * 远端失败就返回失败，让调用方看见真实错误；切回 local 才会走下面。 */
+         * 远端失败也返回可显示文本，别让子进程写 0 字节后 UI 只剩“引擎无输出”。 */
         logline("remote: %s 没出正文（已配置 provider，不回退本地引擎）", remote_current());
-        snprintf(out, cap, "(远端 provider 调用失败，未加载本地模型)");
-        return 0;
+        if (r && *r)
+            snprintf(out, cap, "(远端只返回了思考（%zu 字节），未产生正文；推理已保留，可重试或换模型)", strlen(r));
+        else
+            snprintf(out, cap, "(远端 provider 调用失败，未加载本地模型；看串口 remote 行)");
+        return (int)strlen(out);
     }
 
     const char *w = getenv("AGO_ENGINE_WAIT");
@@ -961,15 +965,17 @@ int engine_ask_start(eng_proc_t *ep, const char *model, const char *prompt,
     snprintf(job->outpath, sizeof(job->outpath), "/tmp/.ask.%ld.out", (long)getpid());
     snprintf(job->thinkpath, sizeof(job->thinkpath), "%s.think", job->outpath);
     snprintf(job->livepath, sizeof(job->livepath), "%s.live.think", job->outpath);
+    snprintf(job->liveanswer, sizeof(job->liveanswer), "%s.live.answer", job->outpath);
     unlink(job->outpath);
     unlink(job->thinkpath);
     unlink(job->livepath);
+    unlink(job->liveanswer);
     int fd = open(job->outpath, O_CREAT | O_TRUNC | O_WRONLY, 0600);
     if (fd < 0) { log_eng("ask 临时文件打不开 errno=%d", errno); return -1; }
     close(fd);
     /* 先落盘再 fork：子进程只负责"问 + 写答复"，父进程立刻回去收键盘 */
     pid_t pid = fork();
-    if (pid < 0) { log_eng("ask fork 失败 errno=%d", errno); unlink(job->outpath); unlink(job->thinkpath); return -1; }
+    if (pid < 0) { log_eng("ask fork 失败 errno=%d", errno); unlink(job->outpath); unlink(job->thinkpath); unlink(job->liveanswer); return -1; }
     if (pid == 0) {
         /* 子进程：独立进程组，父进程 Ctrl+C 时能整组清干净 */
         setpgid(0, 0);
@@ -980,6 +986,7 @@ int engine_ask_start(eng_proc_t *ep, const char *model, const char *prompt,
             snprintf(pp, sizeof(pp), "%s.prog", job->outpath);
             setenv("AGO_ASK_PROG", pp, 1);
             setenv("AGO_ASK_LIVE", job->livepath, 1);
+            setenv("AGO_ASK_LIVE_ANSWER", job->liveanswer, 1);
         }
         if (buf) n = engine_ask(ep, model, prompt, n_predict, threads, buf, 8192, timeout_ms);
         const char *rr = engine_last_reasoning();
@@ -1036,6 +1043,7 @@ int engine_ask_poll(ask_job_t *job, char *out, size_t cap)
     }
     unlink(job->outpath);
     unlink(job->livepath);
+    unlink(job->liveanswer);
     if (got == 0 && !WIFEXITED(st)) log_eng("ask 子进程异常退出 status=%d", st);
     return 1;
 }
@@ -1066,4 +1074,5 @@ void engine_ask_cancel(ask_job_t *job)
     unlink(job->outpath);
     unlink(job->thinkpath);
     unlink(job->livepath);
+    unlink(job->liveanswer);
 }

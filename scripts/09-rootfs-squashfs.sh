@@ -26,7 +26,24 @@ fi
 echo "[1/4] 搭根树"
 sudo rm -rf "$ROOT"
 sudo mkdir -p "$ROOT"/{bin,dev,proc,sys,tmp,etc,var/agent,opt/agentos/{bin,share,lib/backends},models}
+sudo mkdir -p "$ROOT/usr/libexec"
 sudo cp -a "$PAYLOAD/bin/." "$ROOT/opt/agentos/bin/"
+# dropbear 的 SFTP 路径是编译期常量 /usr/libexec/sftp-server，镜像里必须补这一根软链。
+if [ -x "$ROOT/opt/agentos/bin/sftp-server" ]; then
+  sudo ln -sf /opt/agentos/bin/sftp-server "$ROOT/usr/libexec/sftp-server"
+  # sftp-server 是动态 ELF，dropbear 执行子系统时不会继承 init 的 LD_LIBRARY_PATH；
+  # 把 libc 放到加载器的默认搜索路径，否则报 "libc.so.6: cannot open shared object file"。
+  case "${AGENTOS_ARCH:-$(uname -m)}" in
+    aarch64|arm64) AGO_LIBDIR=/lib/aarch64-linux-gnu ;;
+    *)             AGO_LIBDIR=/lib/x86_64-linux-gnu ;;
+  esac
+  if [ -f "$ROOT/opt/agentos/bin/libc.so.6" ]; then
+    sudo mkdir -p "$ROOT$AGO_LIBDIR"
+    sudo ln -sf /opt/agentos/bin/libc.so.6 "$ROOT$AGO_LIBDIR/libc.so.6"
+    echo "  $AGO_LIBDIR/libc.so.6 → /opt/agentos/bin/libc.so.6"
+  fi
+  echo "  /usr/libexec/sftp-server → /opt/agentos/bin/sftp-server"
+fi
 sudo cp -a "$PAYLOAD/share/." "$ROOT/opt/agentos/share/"
 sudo cp -a "$PAYLOAD/lib/." "$ROOT/opt/agentos/lib/" 2>/dev/null || true
 # custombrowser/CEF 的运行时依赖：Xvfb 的键位数据必须落在绝对路径 /usr/share/X11/xkb，
@@ -56,6 +73,11 @@ echo "[2/4] PID1 与 busybox"
 sudo install -m 755 "${AGENT_INIT:-$SRC/build/agent-init-static}" "$ROOT/opt/agentos/bin/agent-init"
 # /init 必须是普通文件，不能是符号链接：switch_root 前的 access("/newroot/init") 会把
 # 绝对符号链接按"当前 initramfs 根"解析，指向 /opt/... 的链在这里永远是 ENOENT。
+# dropbear 拒绝 root 登录时要求 /root 属于 root；squashfs 里从 payload 复制出来的是构建用户 uid，
+# 必须在镜像里显式 chown，否则真机 SSH 报 "/root must be owned by user or root"。
+sudo mkdir -p "$ROOT/root"
+sudo chown 0:0 "$ROOT/root"
+sudo chmod 700 "$ROOT/root"
 sudo install -m 755 "${AGENT_INIT:-$SRC/build/agent-init-static}" "$ROOT/init"
 BB=${BB:-/home/user/agentos/busybox-static}
 [ -x "$BB" ] && file "$BB" | grep -q statically || { echo "缺静态 busybox"; exit 1; }

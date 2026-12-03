@@ -66,14 +66,12 @@ set default=0
 serial --unit=0 --speed=115200
 terminal_input console serial
 terminal_output console serial
-# 第九十五轮：grub-mkrescue 在 UEFI 下把 $root 指向 EFI 启动镜像（不是 cd0），
-# 实测所有 linux /boot/agentos/vmlinuz 都直接返回菜单、内核一行日志都没有。
-# 从介质里按真实文件反查根设备，BIOS/UEFI 都适用。
-search --no-floppy --file --set=root /boot/agentos/vmlinuz
-# ISO 专用：EFI 启动镜像的 $root 不是光驱，且 search 不一定带 iso9660 驱动。
-# 这份配置只给 grub-mkrescue 用（安装盘 p1 的配置由 08 单独生成），强制光驱根。
+# E297：不要用 search --file。ISO 里没有独立文件系统驱动时 GRUB 会去试探
+# 网络设备，实测报 "error: no server is specified"，随后 linux 命令变成
+# "you need to load the kernel first"，整个安装盘不可启动。
+# 这份配置只给 grub-mkrescue 用（安装盘 p1 的配置由 08 单独生成），直接锁定光驱根。
 insmod iso9660
-set root=(cd0)
+set root=(cd)
 
 # 注意：菜单文字一律用 ASCII。grub-mkrescue 默认不带 CJK 字库（unicode.pf2 里没有
 # 中文字形），中文菜单在真机上会显示成 "??????"——本轮在 BIOS 启动里实际见到过。

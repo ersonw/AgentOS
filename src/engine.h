@@ -38,6 +38,7 @@ int  engine_read (eng_proc_t *ep, char *out, size_t cap);
  * llama-server 那边会自己放弃这一轮生成），答复落在文件里，poll 到子进程退出再读。 */
 typedef struct { pid_t pid; long t0; char outpath[96]; char thinkpath[128];
                  char livepath[128];             /* 远端推理增量落盘，UI 轮询它做增量显示 */
+                 char liveanswer[128];           /* 远端正文回答增量落盘，UI 逐段显示 */
                  long ctx_tokens; double pps;   /* 第八十八轮：结束时引擎自报的上下文占用与吞吐 */ } ask_job_t;
 int  engine_ask_start(eng_proc_t *ep, const char *model, const char *prompt,
                       int n_predict, int threads, ask_job_t *job, long timeout_ms);

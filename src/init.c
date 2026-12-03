@@ -2711,6 +2711,8 @@ static int  g_live_base = -1;
 static uint64_t g_live_last_draw = 0;
 static char g_live_text[8192];
 static size_t g_live_len = 0;
+static char g_live_answer_text[8192];
+static size_t g_live_answer_len = 0;
 
 /* 第六十七轮：装载任务的结构。engine_load_begin 只 fork 不等待，主循环每轮 poll 一次；
  * 装载过程中 Ctrl+C 直接 SIGTERM 掉自己 fork 的 llama-server。
@@ -2808,39 +2810,63 @@ static int ask_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     static char A[8192];
     char R[8192];
     int live_drawn = 0;
-    /* 远端 reasoning 是边收边写的；本地引擎没有这个文件。
+    /* 远端 reasoning 与正文回答分别由 remote.c 边收边写；本地引擎没有这两个文件。
      * 每次从基线重画整段，而不是追加片段，收尾时才能用最终文本干净替换。 */
     if (g_ask.livepath[0]) {
-        char LR[8192];
+        char LR[8192] = {0}, LA[8192] = {0};
+        size_t ln = 0, an = 0;
         FILE *lf = fopen(g_ask.livepath, "r");
         if (lf) {
-            size_t ln = fread(LR, 1, sizeof(LR) - 1, lf);
+            ln = fread(LR, 1, sizeof(LR) - 1, lf);
             fclose(lf);
             LR[ln] = 0;
-            if (ln > 0) {
-                if (g_live_base < 0) {
-                    g_live_base = s->hist.n;
-                    g_live_last_draw = 0;
-                    g_live_len = 0;
-                    g_live_text[0] = 0;
+        }
+        if (g_ask.liveanswer[0]) {
+            FILE *af = fopen(g_ask.liveanswer, "r");
+            if (af) {
+                an = fread(LA, 1, sizeof(LA) - 1, af);
+                fclose(af);
+                LA[an] = 0;
+            }
+        }
+        if (ln > 0 || an > 0) {
+            if (g_live_base < 0) {
+                g_live_base = s->hist.n;
+                g_live_last_draw = 0;
+                g_live_len = 0;
+                g_live_text[0] = 0;
+                g_live_answer_len = 0;
+                g_live_answer_text[0] = 0;
+            }
+            int changed = 0;
+            if (ln != g_live_len || (ln && memcmp(LR, g_live_text, ln) != 0)) {
+                memcpy(g_live_text, LR, ln);
+                g_live_text[ln] = 0;
+                g_live_len = ln;
+                changed = 1;
+            }
+            if (an != g_live_answer_len || (an && memcmp(LA, g_live_answer_text, an) != 0)) {
+                memcpy(g_live_answer_text, LA, an);
+                g_live_answer_text[an] = 0;
+                g_live_answer_len = an;
+                changed = 1;
+            }
+            if (changed) {
+                if (s->hist.n < g_live_base) g_live_base = s->hist.n;
+                s->hist.n = g_live_base;
+                ui_hist_set_transient(1);
+                if (g_live_len) render_reasoning(s, g_live_text);
+                if (g_live_answer_len) render_answer(s, g_live_answer_text);
+                ui_hist_set_transient(0);
+                long now = (long)ETICK();
+                if (now - (long)g_live_last_draw >= 150) {
+                    g_live_last_draw = (uint64_t)now;
+                    ui_set_status(s, g_live_answer_len
+                                  ? "生成中…（回答增量，Ctrl+C 中断）"
+                                  : "思考中…（推理增量，Ctrl+C 中断）");
+                    if (have_font) ui_render(fb, tx, s);
                 }
-                if (ln != g_live_len || memcmp(LR, g_live_text, ln) != 0) {
-                    memcpy(g_live_text, LR, ln);
-                    g_live_text[ln] = 0;
-                    g_live_len = ln;
-                    if (s->hist.n < g_live_base) g_live_base = s->hist.n;
-                    s->hist.n = g_live_base;
-                    ui_hist_set_transient(1);
-                    render_reasoning(s, LR);
-                    ui_hist_set_transient(0);
-                    long now = (long)ETICK();
-                    if (now - (long)g_live_last_draw >= 150) {
-                        g_live_last_draw = (uint64_t)now;
-                        ui_set_status(s, "思考中…（推理增量，Ctrl+C 中断）");
-                        if (have_font) ui_render(fb, tx, s);
-                    }
-                    live_drawn = 1;
-                }
+                live_drawn = 1;
             }
         }
     }
@@ -2853,6 +2879,8 @@ static int ask_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     g_live_base = -1;
     g_live_len = 0;
     g_live_text[0] = 0;
+    g_live_answer_len = 0;
+    g_live_answer_text[0] = 0;
     if (engine_ask_take_reasoning(&g_ask, R, sizeof(R))) render_reasoning(s, R);
     if (g_ask.pps > 0)   s->tok_s = (float)g_ask.pps;        /* 引擎自报 decode 速度，不是估算 */
     if (g_ask.ctx_tokens > 0) s->ctx_used = (int)g_ask.ctx_tokens;
@@ -4037,6 +4065,14 @@ static void key_dispatch(int code, ui_state_t *s, ime_t *im, fb_t *fb, text_t *t
                 g_ask_busy = 0;
                 g_mt.active = 0;
                 s->busy = 0;
+                /* E297：流式期间按了 Ctrl+C，临时行必须从历史里摘掉；
+                 * 否则下一轮会带着上一轮的“思考/回答”残影重画。 */
+                if (g_live_base >= 0 && s->hist.n > g_live_base) s->hist.n = g_live_base;
+                g_live_base = -1;
+                g_live_len = 0;
+                g_live_text[0] = 0;
+                g_live_answer_len = 0;
+                g_live_answer_text[0] = 0;
                 ui_hist_add(s, "AI> 已中断（Ctrl+C，本轮生成作废）", C_WARN);
                 ui_set_status(s, "就绪");
                 s->input[0] = 0; cur = 0;
@@ -4916,7 +4952,10 @@ int main(int argc, char **argv)
     /* SSH 服务端放在数据分区挂好之后：sshd.log 要落在 /var/agent（p3 可写、重启还在）。
      * 早先放在 net 段（~3.3s）时 p3 还没挂（~7.1s），日志要么写只读 squashfs 失败、
      * 要么写进内存，事后没法取证。 */
-    if (is_pid1) { sshd_spawn(); tui_server_start(); }
+    if (is_pid1) sshd_spawn();
+    /* 测试/容器模式：没有 PID1 也允许起 TUI socket，方便在 chroot/QEMU 外复现 SSH 对话。
+     * 生产路径仍然只在 PID1 启动，避免两个实例抢 /var/agent/tui.sock。 */
+    if (is_pid1 || getenv("AGO_TUI_SERVER")) tui_server_start();
     {
         const char *logp = "/var/agent/audit.log";
         if (access("/var/agent", F_OK) != 0) mkdir("/var/agent", 0755);
@@ -5159,7 +5198,7 @@ kbd_mode:
     }
 
     logline("idle（无键盘输入源：进入定时轮询，任务到点照常执行）");
-    if (!is_pid1) return 0;          /* 测试模式下跑完演示就退出，别吊着 */
+    if (!is_pid1 && !getenv("AGO_TUI_SERVER")) return 0;  /* 测试模式下跑完演示就退出，别吊着；TUI server 测试例外 */
     for (;;) {
         if (sched_next_in(time(NULL)) >= 0) sched_tick(&ui, &fb, &tx, have_font);
         static int rescans;

@@ -139,6 +139,16 @@ if [ -x "$SSH_BIN_DIR/dropbear" ]; then
 else
     echo "!! 缺 $SSH_BIN_DIR/dropbear（服务端），远端登录不可用" >&2
 fi
+# 2e) SFTP 子系统：dropbear 编译期把路径固定成 /usr/libexec/sftp-server。
+#     缺它时 scp -s / sftp 会回显 “sh: /usr/libexec/sftp-server: not found”。
+#     用宿主的 openssh-sftp-server（动态依赖 libcrypto.so.3，p2 的 /lib 已有）。
+SFTP_SRC=${SFTP_SERVER_SRC:-/usr/lib/openssh/sftp-server}
+if [ -x "$SFTP_SRC" ]; then
+    install -m 755 "$SFTP_SRC" "$OUT/bin/sftp-server"
+    echo "-- sftp: $(stat -c%s "$OUT/bin/sftp-server") B → /usr/libexec/sftp-server"
+else
+    echo "!! 缺 $SFTP_SRC（apt install openssh-sftp-server），SFTP/SCP 不可用" >&2
+fi
 
 # 3) 字体与词表
 cp -f "$ROOT"/font/*.fnt "$OUT/share/" 2>/dev/null || true

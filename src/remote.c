@@ -346,6 +346,19 @@ static void live_think_write(const char *text)
     fclose(f);
 }
 
+/* 正文回答的增量落盘。与推理分开文件，UI 才能把“思考”与“回答”
+ * 各自从基线重画；如果混在一个文件里，正文一更新就会把推理行覆盖掉。 */
+static void live_answer_write(const char *text)
+{
+    const char *p = getenv("AGO_ASK_LIVE_ANSWER");
+    if (!p || !*p || !text || !*text) return;
+    FILE *f = fopen(p, "w");
+    if (!f) return;
+    fwrite(text, 1, strlen(text), f);
+    fflush(f);
+    fclose(f);
+}
+
 int remote_ask(const char *prompt, int n_predict, char *out, size_t cap, long timeout_ms)
 {
     if (g_cur < 0) return 0;
@@ -366,6 +379,18 @@ int remote_ask(const char *prompt, int n_predict, char *out, size_t cap, long ti
     g_reason[0] = 0;
     int anth = !strcmp(p->kind, "anthropic");
     snprintf(ep, sizeof(ep), "%s%s", p->base, anth ? "/messages" : "/chat/completions");
+    /* 推理型第三方模型（DeepSeek flash、reasoner 等）会先消耗 reasoning tokens；
+     * UI 的本地默认 96 给思考都不够，正文必然 0 字节。远端默认至少 1024，
+     * 仍允许 AGO_REMOTE_MAX_TOKENS 覆盖，且不比调用方要求更小。 */
+    int mtok = n_predict > 0 ? n_predict : 96;
+    const char *mt_env = getenv("AGO_REMOTE_MAX_TOKENS");
+    if (mt_env && *mt_env) {
+        int v = atoi(mt_env);
+        if (v > 0) mtok = v;
+    } else if (mtok < 1024) {
+        mtok = 1024;
+    }
+    if (mtok != n_predict) logline("remote: max_tokens %d -> %d（给推理留空间）", n_predict, mtok);
     jesc(prompt, pe, sizeof(pe));
     /* 1M 上下文不再截成 3000 字节：g_ctx 由 PID1 维护，这里按实际长度转义。 */
     const char *ctx = g_ctx ? g_ctx : "";
@@ -383,11 +408,11 @@ int remote_ask(const char *prompt, int n_predict, char *out, size_t cap, long ti
             snprintf(body, bcap,
                      "{\"model\":\"%s\",\"max_tokens\":%d,\"stream\":true,\"messages\":["
                      "{\"role\":\"user\",\"content\":\"%s\\n【当前问题】\\n%s\"}]}",
-                     p->model, n_predict, ctxesc, pe);
+                     p->model, mtok, ctxesc, pe);
         else
             snprintf(body, bcap,
                      "{\"model\":\"%s\",\"max_tokens\":%d,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}]}",
-                     p->model, n_predict, pe);
+                     p->model, mtok, pe);
         if (have_key) snprintf(hdr, sizeof(hdr), "-H 'x-api-key: %s' -H 'anthropic-version: 2023-06-01' -H 'content-type: application/json'", key);
         else          snprintf(hdr, sizeof(hdr), "-H 'anthropic-version: 2023-06-01' -H 'content-type: application/json'");
     } else {
@@ -396,12 +421,12 @@ int remote_ask(const char *prompt, int n_predict, char *out, size_t cap, long ti
                      "{\"model\":\"%s\",\"max_tokens\":%d,\"stream\":true,\"messages\":["
                      "{\"role\":\"system\",\"content\":\"你是 AgentOS 的内置助手，回答必须简短、口语化，不要 markdown。\"},"
                      "{\"role\":\"user\",\"content\":\"%s\\n【当前问题】\\n%s\"}]}",
-                     p->model, n_predict, ctxesc, pe);
+                     p->model, mtok, ctxesc, pe);
         else
             snprintf(body, bcap,
                      "{\"model\":\"%s\",\"max_tokens\":%d,\"stream\":true,\"messages\":["
                      "{\"role\":\"system\",\"content\":\"你是 AgentOS 的内置助手，回答必须简短、口语化，不要 markdown。\"},"
-                     "{\"role\":\"user\",\"content\":\"%s\"}]}", p->model, n_predict, pe);
+                     "{\"role\":\"user\",\"content\":\"%s\"}]}", p->model, mtok, pe);
         if (have_key) snprintf(hdr, sizeof(hdr), "-H 'authorization: Bearer %s' -H 'content-type: application/json'", key);
         else          snprintf(hdr, sizeof(hdr), "-H 'content-type: application/json'");
     }
@@ -432,13 +457,23 @@ int remote_ask(const char *prompt, int n_predict, char *out, size_t cap, long ti
     int hits_total = 0;
     int think_total = 0;
     int reason_dirty = 0;
-    uint64_t last_live = 0;
+    int answer_dirty = 0;
+    uint64_t last_live = 0, last_answer_live = 0;
     while (fgets(line, sizeof(line), pf) && used < sizeof(resp) - 2048) {
         if (strncmp(line, "data:", 5) == 0 || strstr(line, "\"delta\"") || strstr(line, "content_block_delta")) {
             int hits = 0; size_t before = strlen(resp);
             sse_collect(line, resp, sizeof(resp), &hits);
             used = strlen(resp);
             hits_total += hits;
+            size_t abefore = before;
+            if (strlen(resp) != abefore) {
+                answer_dirty = 1;
+                uint64_t now = ETICK();
+                if (now - last_answer_live >= 100) {
+                    live_answer_write(resp);
+                    last_answer_live = now;
+                }
+            }
             size_t rbefore = strlen(g_reason);
             { int th = 0; sse_collect_think(line, g_reason, sizeof(g_reason), &th); think_total += th; }
             if (strlen(g_reason) != rbefore) {
@@ -456,6 +491,7 @@ int remote_ask(const char *prompt, int n_predict, char *out, size_t cap, long ti
         if (strstr(line, "[DONE]") || strstr(line, "message_stop")) break;
     }
     if (reason_dirty) live_think_write(g_reason);
+    if (answer_dirty) live_answer_write(resp);
     int rc = pclose(pf);
     unlink(bpath);
     char em[200] = "";

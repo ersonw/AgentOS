@@ -75,6 +75,23 @@ else
   echo "!! 缺 $TUI_SRC（先交叉编 agentos-tui）" >&2
 fi
 
+# SFTP 子系统（aarch64）：dropbear 编译期固定 /usr/libexec/sftp-server，与 x86 同一缺陷。
+# sftp-server 来自 Ubuntu ports 的 openssh-sftp-server:arm64；它依赖 libcrypto.so.3 与 libc.so.6。
+# 执行子系统不继承 init 的 LD_LIBRARY_PATH，统一用绝对 rpath 指向 /opt/agentos/bin。
+SFTP_SERVER_SRC=${SFTP_SERVER_SRC:-/home/user/agentos/arm64/sftp/sftp-server}
+SFTP_LIBCRYPTO=${SFTP_LIBCRYPTO:-/home/user/agentos/arm64/libssl/libcrypto.so.3}
+SFTP_LIBC=${SFTP_LIBC:-/home/user/agentos/arm64/libssl/libc.so.6}
+for f in "$SFTP_SERVER_SRC" "$SFTP_LIBCRYPTO" "$SFTP_LIBC"; do
+  [ -f "$f" ] || { echo "!! 缺 arm64 SFTP 依赖 $f" >&2; exit 1; }
+  file "$f" | grep -q aarch64 || { echo "!! $f 不是 aarch64" >&2; exit 1; }
+done
+mkdir -p "$PAYLOAD/bin"
+install -m 755 "$SFTP_SERVER_SRC" "$PAYLOAD/bin/sftp-server"
+install -m 755 "$SFTP_LIBCRYPTO" "$PAYLOAD/bin/libcrypto.so.3"
+install -m 644 "$SFTP_LIBC" "$PAYLOAD/bin/libc.so.6"
+patchelf --set-rpath '/opt/agentos/bin' "$PAYLOAD/bin/sftp-server"
+echo "  sftp-server: $(stat -c%s "$PAYLOAD/bin/sftp-server") B，rpath=$(patchelf --print-rpath "$PAYLOAD/bin/sftp-server")"
+
 # sshd（aarch64）：静态交叉编的 dropbear 服务端（带密码认证）+ 构建期主机密钥。
 # 授权公钥不再预置；安装器把用户公钥写到目标盘 p1，首启复制到 /root/.ssh/authorized_keys。
 # 09-rootfs-squashfs.sh 会把 bin/ 装到 /opt/agentos/bin、share/ 装到 /opt/agentos/share，

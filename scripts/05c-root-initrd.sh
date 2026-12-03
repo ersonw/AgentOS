@@ -57,13 +57,30 @@ echo "[2b/4] SSH/TUI（安装器与 live 也要能开机自启 SSH）"
 # 这里把同一套 dropbear、TUI、curl（安装器从 URL 下载公钥要用）带进 initramfs，
 # 并补齐 dropbear 取用户/家目录/校验 shell/密码所需的 /etc/passwd、/etc/group、/etc/shadow、/etc/shells。
 PAYLOAD=${PAYLOAD:-$SRC/build/payload}
-for f in dropbear agentos-tui curl; do
+for f in dropbear agentos-tui curl sftp-server; do
   if [ -x "$PAYLOAD/bin/$f" ]; then
     sudo install -m 755 "$PAYLOAD/bin/$f" "$TINY/opt/agentos/bin/$f"
   else
     echo "  ! payload 缺 bin/$f（对应能力不可用）"
   fi
 done
+if [ -x "$PAYLOAD/bin/sftp-server" ]; then
+  sudo mkdir -p "$TINY/usr/libexec"
+  sudo install -m 755 "$PAYLOAD/bin/sftp-server" "$TINY/usr/libexec/sftp-server"
+  case "${AGENTOS_ARCH:-$(uname -m)}" in
+    aarch64|arm64) AGO_LIBDIR=/lib/aarch64-linux-gnu ;;
+    *)             AGO_LIBDIR=/lib/x86_64-linux-gnu ;;
+  esac
+  for lib in libc.so.6 libcrypto.so.3; do
+    if [ -f "$PAYLOAD/bin/$lib" ]; then
+      sudo install -m 755 "$PAYLOAD/bin/$lib" "$TINY/opt/agentos/bin/$lib"
+    fi
+  done
+  if [ -f "$PAYLOAD/bin/libc.so.6" ]; then
+    sudo mkdir -p "$TINY$AGO_LIBDIR"
+    sudo ln -sf /opt/agentos/bin/libc.so.6 "$TINY$AGO_LIBDIR/libc.so.6"
+  fi
+fi
 if [ -f "$PAYLOAD/share/ssh/dropbear_ed25519_host_key" ]; then
   sudo install -m 600 "$PAYLOAD/share/ssh/dropbear_ed25519_host_key" "$TINY/opt/agentos/share/ssh/dropbear_ed25519_host_key"
 else
@@ -80,6 +97,7 @@ if [ -f "$PAYLOAD/share/ca-certificates.crt" ]; then
   sudo mkdir -p "$TINY/etc/ssl/certs"
   sudo install -m 644 "$PAYLOAD/share/ca-certificates.crt" "$TINY/etc/ssl/certs/ca-certificates.crt"
 fi
+sudo chown 0:0 "$TINY/root"
 sudo chmod 700 "$TINY/root" "$TINY/root/.ssh"
 echo "  ssh: dropbear $(stat -c%s "$TINY/opt/agentos/bin/dropbear" 2>/dev/null || echo 0) B, " \
      "tui $(stat -c%s "$TINY/opt/agentos/bin/agentos-tui" 2>/dev/null || echo 0) B, " \
