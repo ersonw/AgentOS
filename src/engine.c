@@ -29,7 +29,11 @@
 int g_eng_status = -999, g_eng_raw = 0;
 static int g_eff_slots = 1;
 static int g_eff_ctx = 2048;    /* 第八十八轮：引擎 -c 摊到单路后的上下文长度，给状态栏 ctx total */
+static char g_engine_reason[131072];   /* 远端 API 最近一轮推理增量；本地引擎为空 */
+static const char *g_engine_ctx = "";  /* 第三方 API 的完整历史对话；本地引擎不使用 */
 int engine_ctx_total(void) { return g_eff_ctx; }
+const char *engine_last_reasoning(void) { return g_engine_reason; }
+void engine_set_context(const char *ctx) { g_engine_ctx = ctx ? ctx : ""; }
 
 #include <stdarg.h>
 static void (*g_log)(const char *) = 0;
@@ -668,12 +672,18 @@ int engine_ask(eng_proc_t *ep, const char *model, const char *prompt,
     /* timeout_ms<=0 是交互式的"不设总时限"：GUI 可一直等首 token，
      * 用户按 Ctrl+C 中断；远端 HTTP 仍有自己的连接上限，不能被 0 变成 10 s。 */
     int no_deadline = timeout_ms <= 0;
+    g_engine_reason[0] = 0;
     /* 用户选了远端平台（/provider use 某平台）时不碰本地引擎：
      * 这是"本机算不动就上云"的开关，切换点只有一个，不做魔改式并存。 */
     if (remote_current()) {
         long rto = no_deadline ? 600000 : timeout_ms;
+        remote_set_context(g_engine_ctx);
         int n = remote_ask(prompt, n_predict, out, cap, rto);
-        if (n > 0) return n;
+        if (n > 0) {
+            const char *r = remote_last_reasoning();
+            if (r && *r) snprintf(g_engine_reason, sizeof(g_engine_reason), "%s", r);
+            return n;
+        }
         /* 用户明确选了远端平台，就不能再偷偷把 1.1G 本地模型装进内存。
          * 远端失败就返回失败，让调用方看见真实错误；切回 local 才会走下面。 */
         logline("remote: %s 没出正文（已配置 provider，不回退本地引擎）", remote_current());
@@ -949,13 +959,15 @@ int engine_ask_start(eng_proc_t *ep, const char *model, const char *prompt,
     memset(job, 0, sizeof(*job));
     job->pid = -1;
     snprintf(job->outpath, sizeof(job->outpath), "/tmp/.ask.%ld.out", (long)getpid());
+    snprintf(job->thinkpath, sizeof(job->thinkpath), "%s.think", job->outpath);
     unlink(job->outpath);
+    unlink(job->thinkpath);
     int fd = open(job->outpath, O_CREAT | O_TRUNC | O_WRONLY, 0600);
     if (fd < 0) { log_eng("ask 临时文件打不开 errno=%d", errno); return -1; }
     close(fd);
     /* 先落盘再 fork：子进程只负责"问 + 写答复"，父进程立刻回去收键盘 */
     pid_t pid = fork();
-    if (pid < 0) { log_eng("ask fork 失败 errno=%d", errno); unlink(job->outpath); return -1; }
+    if (pid < 0) { log_eng("ask fork 失败 errno=%d", errno); unlink(job->outpath); unlink(job->thinkpath); return -1; }
     if (pid == 0) {
         /* 子进程：独立进程组，父进程 Ctrl+C 时能整组清干净 */
         setpgid(0, 0);
@@ -967,6 +979,11 @@ int engine_ask_start(eng_proc_t *ep, const char *model, const char *prompt,
             setenv("AGO_ASK_PROG", pp, 1);
         }
         if (buf) n = engine_ask(ep, model, prompt, n_predict, threads, buf, 8192, timeout_ms);
+        const char *rr = engine_last_reasoning();
+        if (rr && *rr) {
+            FILE *tf = fopen(job->thinkpath, "w");
+            if (tf) { fwrite(rr, 1, strlen(rr), tf); fclose(tf); }
+        }
         FILE *f = fopen(job->outpath, "w");
         if (f) {
             if (buf) fwrite(buf, 1, (size_t)n, f);
@@ -1019,6 +1036,20 @@ int engine_ask_poll(ask_job_t *job, char *out, size_t cap)
     return 1;
 }
 
+int engine_ask_take_reasoning(ask_job_t *job, char *out, size_t cap)
+{
+    if (!out || cap == 0) return 0;
+    out[0] = 0;
+    if (!job || !job->thinkpath[0]) return 0;
+    FILE *f = fopen(job->thinkpath, "r");
+    if (!f) return 0;
+    size_t got = fread(out, 1, cap - 1, f);
+    fclose(f);
+    out[got] = 0;
+    unlink(job->thinkpath);
+    return got > 0 ? 1 : 0;
+}
+
 void engine_ask_cancel(ask_job_t *job)
 {
     if (!job || job->pid <= 0) return;
@@ -1029,4 +1060,5 @@ void engine_ask_cancel(ask_job_t *job)
     waitpid(job->pid, &st, 0);
     job->pid = -1;
     unlink(job->outpath);
+    unlink(job->thinkpath);
 }

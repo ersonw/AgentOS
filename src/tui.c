@@ -186,15 +186,29 @@ static void tui_del_char(void)
     g_dirty = 1;
 }
 
+/* 历史/状态变化时 TUI 必须自己重绘：不能等用户再敲一个键才刷新。
+ * 旧实现把签名检查放在 read() 成功之后，SSH 连接空闲时 read 返回 EAGAIN
+ * 就直接 return；异步推理结束了也不画，用户要按一下键才看到思考和终答。 */
+static void tui_maybe_redraw(ui_state_t *s)
+{
+    if (g_conn < 0) return;
+    unsigned long sig = (unsigned long)s->hist.n * 131 + (s->busy ? 7 : 0) + (unsigned long)s->status[0];
+    if (g_dirty || sig != g_sig) { g_sig = sig; g_dirty = 0; tui_send_screen(s); }
+}
+
 void tui_server_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font, tui_submit_fn submit)
 {
     if (g_listen < 0) return;
     if (g_conn < 0) {
         int c = accept(g_listen, NULL, NULL);
         if (c >= 0) {
+            /* SSH 连接必须非阻塞：否则主循环会卡在 read(g_conn) 等用户按键，
+             * 异步推理结束了也不会 poll/重绘，用户要再按一个键才看到答案。 */
+            int cfl = fcntl(c, F_GETFL, 0);
+            fcntl(c, F_SETFL, cfl | O_NONBLOCK);
             g_conn = c; g_len = 0; g_line[0] = 0; g_sig = 0; g_dirty = 1; g_sel = 0; g_esc = 0;
             tui_send_screen(s);
-            logline("tui: SSH 客户端已连接");
+            logline("tui: SSH 客户端已连接（非阻塞）");
         }
     }
     if (g_conn < 0) return;
@@ -204,10 +218,12 @@ void tui_server_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font, tui_sub
     if (n < 0) {
         if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             close(g_conn); g_conn = -1;
+        } else {
+            tui_maybe_redraw(s);
         }
         return;
     }
-    int submitted = 0, completed = 0;
+    int completed = 0;
     for (ssize_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)buf[i];
         if (g_esc == 1) {
@@ -239,7 +255,6 @@ void tui_server_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font, tui_sub
                     snprintf(s->input, sizeof(s->input), "%s", prompt);
                     logline("tui: 普通文本 \"%s\"", s->input);
                     submit(s, fb, tx, have_font);
-                    submitted = 1;
                 }
             } else if (tui_palette_open() && g_has_cmds) {
                 /* 先补全；已是完整命令名则执行。 */
@@ -247,7 +262,6 @@ void tui_server_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font, tui_sub
                     !strcmp(g_line + 1, g_cmds[g_sel].name)) {
                     snprintf(s->input, sizeof(s->input), "%s", g_line);
                     submit(s, fb, tx, have_font);
-                    submitted = 1;
                 } else {
                     int idx = tui_first_match(g_line + 1);
                     if (idx < 0) idx = g_sel;
@@ -263,10 +277,8 @@ void tui_server_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font, tui_sub
                 snprintf(s->input, sizeof(s->input), "%s", g_line);
                 logline("tui: 输入 \"%s\"", s->input);
                 submit(s, fb, tx, have_font);
-                submitted = 1;
             }
             if (!completed) { g_len = 0; g_line[0] = 0; g_sel = 0; g_dirty = 1; }
-            if (submitted) tui_send_screen(s);
         } else if (c == 0x7f || c == 8) {
             tui_del_char();
         } else if (c >= 0x20 || c == '\t') {
@@ -277,6 +289,5 @@ void tui_server_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font, tui_sub
             }
         }
     }
-    unsigned long sig = (unsigned long)s->hist.n * 131 + (s->busy ? 7 : 0) + (unsigned long)s->status[0];
-    if (g_dirty || sig != g_sig) { g_sig = sig; g_dirty = 0; tui_send_screen(s); }
+    tui_maybe_redraw(s);
 }

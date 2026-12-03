@@ -14,4 +14,8 @@ int  remote_count(void);
 int  remote_list(char *out, size_t cap);      /* 列出可用平台（含参数是否齐全） */
 /* 走远端流式接口跑一轮；成功返回正文字节数 */
 int  remote_ask(const char *prompt, int n_predict, char *out, size_t cap, long timeout_ms);
+/* 最近一轮远端 API 的推理增量；没有返回空字符串，不归 NULL */
+const char *remote_last_reasoning(void);
+/* PID1 维护的完整历史对话；请求时作为上下文发给远端，避免每轮只看到当前问题 */
+void remote_set_context(const char *ctx);
 #endif

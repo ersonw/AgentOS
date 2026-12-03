@@ -31,6 +31,9 @@ typedef struct {
 static prov_t g_p[16];
 static int g_np;
 static int g_cur = -1;          /* -1 = 本地 */
+static char g_reason[131072];   /* 最近一轮远端 API 返回的推理增量 */
+static const char *g_ctx = "";  /* 完整历史对话（由 PID1 维护，按模型 1M 上下文尽量保留） */
+void remote_set_context(const char *ctx) { g_ctx = ctx ? ctx : ""; }
 
 /* secrets 根可写性实测决定：只读 squashfs 根下 /var/agent 写不进去（日志里 errno），退 /tmp */
 static const char *secrets_root(void)
@@ -112,6 +115,7 @@ static int load(void)
 int remote_init(void) { return load(); }
 int remote_count(void) { return g_np; }
 const char *remote_current(void) { return g_cur >= 0 ? g_p[g_cur].name : NULL; }
+const char *remote_last_reasoning(void) { return g_reason; }
 
 /* 当前后端必须跨重启保留。写 providers.current（与 providers.tsv 同一持久目录），
  * 启动时 load() 在环境变量之后读它；/provider use local 写 "local" 而不是删文件，
@@ -266,6 +270,57 @@ done:
     return (int)o;
 }
 
+/* 第三方 API 的推理增量。OpenAI 兼容端常用 "reasoning_content"（DeepSeek/硅基流动等）
+ * 或 "reasoning"（部分网关）；Anthropic 的 thinking_delta 用 "thinking"。
+ * 与正文分开收集，避免思考里的 RUN: 被主对话工具循环误执行。 */
+static int sse_collect_think(const char *s, char *out, size_t cap, int *hits)
+{
+    size_t o = strlen(out);
+    int n = 0;
+    static const char *keys[] = { "\"reasoning_content\":", "\"reasoning\":", "\"thinking\":" };
+    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+        const char *p = s;
+        while ((p = strstr(p, keys[k])) != NULL) {
+            const char *v = p + strlen(keys[k]);
+            while (*v == ' ') v++;
+            if (*v != '"') { p = v; continue; }
+            v++;
+            n++;
+            while (*v && *v != '"' && o + 4 < cap) {
+                if (*v == '\\') {
+                    v++;
+                    switch (*v) {
+                    case 'n': out[o++] = '\n'; break;
+                    case 't': out[o++] = ' '; break;
+                    case 'u': {
+                        unsigned u = 0;
+                        for (int i = 1; i <= 4 && v[i]; i++) {
+                            u <<= 4; char c = v[i];
+                            u += (c >= '0' && c <= '9') ? (unsigned)(c - '0') : (unsigned)((c | 32) - 'a' + 10);
+                        }
+                        if (u < 0x80) out[o++] = (char)u;
+                        else if (u < 0x800) { out[o++] = (char)(0xC0 | (u >> 6)); out[o++] = (char)(0x80 | (u & 0x3F)); }
+                        else { out[o++] = (char)(0xE0 | (u >> 12)); out[o++] = (char)(0x80 | ((u >> 6) & 0x3F)); out[o++] = (char)(0x80 | (u & 0x3F)); }
+                        v += 4; break;
+                    }
+                    case '\0': goto done;
+                    default: out[o++] = *v; break;
+                    }
+                    if (*v) v++;
+                    continue;
+                }
+                out[o++] = *v++;
+            }
+            if (*v == '"') p = v + 1; else p = v;
+            if (o + 4 >= cap) goto done;
+        }
+    }
+done:
+    out[o] = 0;
+    if (hits) *hits = n;
+    return (int)o;
+}
+
 static int get_key(const prov_t *p, char *out, size_t cap)
 {
     out[0] = 0;
@@ -291,41 +346,85 @@ int remote_ask(const char *prompt, int n_predict, char *out, size_t cap, long ti
     int have_key = get_key(p, key, sizeof(key)) == 0;
     if (!have_key) logline("remote: %s 无 key 文件，按匿名请求发送", p->name);
 
-    char ep[512], body[4096], pe[3000], cmd[2000], hdr[900];
+    char ep[512], pe[3000], cmd[2000], hdr[900];
+    char *body = NULL, *ctxesc = NULL;
     static char resp[262144];          /* remote_ask 只被主循环串行调用；放栈上 256KB 不保险 */
     resp[0] = 0;
+    g_reason[0] = 0;
     int anth = !strcmp(p->kind, "anthropic");
     snprintf(ep, sizeof(ep), "%s%s", p->base, anth ? "/messages" : "/chat/completions");
     jesc(prompt, pe, sizeof(pe));
+    /* 1M 上下文不再截成 3000 字节：g_ctx 由 PID1 维护，这里按实际长度转义。 */
+    const char *ctx = g_ctx ? g_ctx : "";
+    size_t cclen = strlen(ctx);
+    if (cclen) {
+        ctxesc = malloc(cclen * 2 + 8);
+        if (!ctxesc) { logline("remote: 上下文内存不足"); return 0; }
+        jesc(ctx, ctxesc, cclen * 2 + 8);
+    }
+    size_t bcap = strlen(p->model) + strlen(pe) + (ctxesc ? strlen(ctxesc) : 0) + 4096;
+    body = malloc(bcap);
+    if (!body) { free(ctxesc); logline("remote: 请求体内存不足"); return 0; }
     if (anth) {
-        snprintf(body, sizeof(body),
-                 "{\"model\":\"%s\",\"max_tokens\":%d,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}]}",
-                 p->model, n_predict, pe);
+        if (ctxesc && *ctxesc)
+            snprintf(body, bcap,
+                     "{\"model\":\"%s\",\"max_tokens\":%d,\"stream\":true,\"messages\":["
+                     "{\"role\":\"user\",\"content\":\"%s\\n【当前问题】\\n%s\"}]}",
+                     p->model, n_predict, ctxesc, pe);
+        else
+            snprintf(body, bcap,
+                     "{\"model\":\"%s\",\"max_tokens\":%d,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}]}",
+                     p->model, n_predict, pe);
         if (have_key) snprintf(hdr, sizeof(hdr), "-H 'x-api-key: %s' -H 'anthropic-version: 2023-06-01' -H 'content-type: application/json'", key);
         else          snprintf(hdr, sizeof(hdr), "-H 'anthropic-version: 2023-06-01' -H 'content-type: application/json'");
     } else {
-        snprintf(body, sizeof(body),
-                 "{\"model\":\"%s\",\"max_tokens\":%d,\"stream\":true,\"messages\":["
-                 "{\"role\":\"system\",\"content\":\"你是 AgentOS 的内置助手，回答必须简短、口语化，不要 markdown。\"},"
-                 "{\"role\":\"user\",\"content\":\"%s\"}]}", p->model, n_predict, pe);
+        if (ctxesc && *ctxesc)
+            snprintf(body, bcap,
+                     "{\"model\":\"%s\",\"max_tokens\":%d,\"stream\":true,\"messages\":["
+                     "{\"role\":\"system\",\"content\":\"你是 AgentOS 的内置助手，回答必须简短、口语化，不要 markdown。\"},"
+                     "{\"role\":\"user\",\"content\":\"%s\\n【当前问题】\\n%s\"}]}",
+                     p->model, n_predict, ctxesc, pe);
+        else
+            snprintf(body, bcap,
+                     "{\"model\":\"%s\",\"max_tokens\":%d,\"stream\":true,\"messages\":["
+                     "{\"role\":\"system\",\"content\":\"你是 AgentOS 的内置助手，回答必须简短、口语化，不要 markdown。\"},"
+                     "{\"role\":\"user\",\"content\":\"%s\"}]}", p->model, n_predict, pe);
         if (have_key) snprintf(hdr, sizeof(hdr), "-H 'authorization: Bearer %s' -H 'content-type: application/json'", key);
         else          snprintf(hdr, sizeof(hdr), "-H 'content-type: application/json'");
     }
+    /* 几 MB 的请求体不能再拼进 shell 命令行（ARG_MAX 会截断），
+     * 先落 /tmp，curl 用 --data-binary @file 读取。 */
+    char bpath[160];
+    snprintf(bpath, sizeof(bpath), "/tmp/.rem.body.%ld", (long)getpid());
+    FILE *bf = fopen(bpath, "w");
+    if (!bf) {
+        logline("remote: 请求体临时文件打不开 %s", bpath);
+        free(body); free(ctxesc);
+        return 0;
+    }
+    fwrite(body, 1, strlen(body), bf);
+    fclose(bf);
+    free(body);
+    body = NULL;
+    free(ctxesc);
+    ctxesc = NULL;
     long secs = timeout_ms / 1000;
     if (secs < 10) secs = 10;
-    snprintf(cmd, sizeof(cmd), "%s -sS -N --connect-timeout 15 --max-time %ld %s --data-binary '%s' '%s' 2>/tmp/.rem.err",
-             cb, secs, hdr, body, ep);
+    snprintf(cmd, sizeof(cmd), "%s -sS -N --connect-timeout 15 --max-time %ld %s --data-binary @%s '%s' 2>/tmp/.rem.err",
+             cb, secs, hdr, bpath, ep);
     FILE *pf = popen(cmd, "r");
-    if (!pf) { logline("remote: popen 失败"); return 0; }
+    if (!pf) { unlink(bpath); logline("remote: popen 失败"); return 0; }
     size_t used = 0;
     char line[2048];
     int hits_total = 0;
+    int think_total = 0;
     while (fgets(line, sizeof(line), pf) && used < sizeof(resp) - 2048) {
         if (strncmp(line, "data:", 5) == 0 || strstr(line, "\"delta\"") || strstr(line, "content_block_delta")) {
             int hits = 0; size_t before = strlen(resp);
             sse_collect(line, resp, sizeof(resp), &hits);
             used = strlen(resp);
             hits_total += hits;
+            { int th = 0; sse_collect_think(line, g_reason, sizeof(g_reason), &th); think_total += th; }
             (void)before;
         } else if (strstr(line, "\"error\"")) {
             snprintf(resp, sizeof(resp), "%s", line);      /* 错误原话留证 */
@@ -333,11 +432,13 @@ int remote_ask(const char *prompt, int n_predict, char *out, size_t cap, long ti
         if (strstr(line, "[DONE]") || strstr(line, "message_stop")) break;
     }
     int rc = pclose(pf);
+    unlink(bpath);
     char em[200] = "";
     FILE *ef = fopen("/tmp/.rem.err", "r");
     if (ef) { if (!fgets(em, sizeof(em), ef)) em[0] = 0; fclose(ef); }
     em[strcspn(em, "\r\n")] = 0;
-    logline("remote: %s/%s rc=%d chunks=%d bytes=%zu%s%s", p->name, p->model, rc, hits_total, strlen(resp),
+    logline("remote: %s/%s rc=%d chunks=%d think_chunks=%d bytes=%zu think_bytes=%zu%s%s",
+            p->name, p->model, rc, hits_total, think_total, strlen(resp), strlen(g_reason),
             em[0] ? " err=" : "", em);
     if (!resp[0]) return 0;
     snprintf(out, cap, "%s", resp);

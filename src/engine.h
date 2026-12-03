@@ -27,16 +27,21 @@ void engine_load_cancel(eng_load_t *L);  /* SIGTERM→2s→SIGKILL 自己 fork �
 /* 一轮问答；返回正文字节数（0 表示失败，out 里带错误说明） */
 int  engine_ask  (eng_proc_t *ep, const char *model, const char *prompt,
                   int n_predict, int threads, char *out, size_t cap, long timeout_ms);
+/* 最近一轮远端 provider 的推理增量；本地引擎返回空字符串 */
+const char *engine_last_reasoning(void);
+/* 把完整历史对话交给远端 provider；本地引擎不使用 */
+void engine_set_context(const char *ctx);
 int  engine_read (eng_proc_t *ep, char *out, size_t cap);
 /* 第六十六轮：可被中断的一轮问答。
  * PID1 里原来直接调 engine_ask，整个 UI 线程跟着 HTTP 请求一起等 20~120 s，Ctrl+C 什么都拦不住。
  * 改成 fork 一个子进程去问：父进程照常收键盘（Ctrl+C 就 kill 这个子进程，socket 一断
  * llama-server 那边会自己放弃这一轮生成），答复落在文件里，poll 到子进程退出再读。 */
-typedef struct { pid_t pid; long t0; char outpath[96];
+typedef struct { pid_t pid; long t0; char outpath[96]; char thinkpath[128];
                  long ctx_tokens; double pps;   /* 第八十八轮：结束时引擎自报的上下文占用与吞吐 */ } ask_job_t;
 int  engine_ask_start(eng_proc_t *ep, const char *model, const char *prompt,
                       int n_predict, int threads, ask_job_t *job, long timeout_ms);
 int  engine_ask_poll (ask_job_t *job, char *out, size_t cap);   /* 1=完成 0=还在跑 -1=起不来 */
+int  engine_ask_take_reasoning(ask_job_t *job, char *out, size_t cap); /* 1=有推理文本，0=无 */
 void engine_ask_cancel(ask_job_t *job);                         /* SIGKILL 子进程并清临时文件 */
 int  engine_reap (eng_proc_t *ep);
 /* 停掉当前引擎进程（换模型时必须真停，端口在跑直接复用会一直用旧模型） */

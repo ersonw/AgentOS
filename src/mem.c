@@ -58,6 +58,21 @@ int mem_add(const char *summary)
 {
     if (!summary || !*summary) return -1;
     mem_init();
+    /* 同一句摘要不重复追加：压缩可能反复触发，append-only 不等于无限重复。 */
+    FILE *rf = fopen(memfile(), "r");
+    if (rf) {
+        char l[600];
+        while (fgets(l, sizeof(l), rf)) {
+            char body[600] = "";
+            long ts = 0;
+            if (sscanf(l, "%ld\t%599[^\n]", &ts, body) == 2 && !strcmp(body, summary)) {
+                fclose(rf);
+                logline("mem: 摘要已存在，跳过重复写入");
+                return 0;
+            }
+        }
+        fclose(rf);
+    }
     FILE *f = fopen(memfile(), "a");
     if (!f) { logline("mem: 写入失败 %s", memfile()); return -1; }
     fprintf(f, "%ld\t%s\n", (long)time(NULL), summary);
@@ -111,8 +126,49 @@ int mem_search(const char *kw, char *out, size_t cap)
     return hit;
 }
 
-/* 压缩：把最早的 (n - keep) 行合成一条记忆。
- * 参数用裸指针是为了不把 ui_state_t 的依赖漏进这一层；调用方传 &s->hist.text / color 跨度。 */
+/* 给 provider 的长期记忆片段：优先按当前问题做关键词命中；
+ * 没有命中时退最近 4 条（模型仍能看到用户长期偏好，而不是完全丢掉记忆）。 */
+int mem_context(const char *query, char *out, size_t cap)
+{
+    if (!out || cap < 64) return 0;
+    out[0] = 0;
+    FILE *f = fopen(memfile(), "r");
+    if (!f) return 0;
+    char hit[16][600], last[4][600];
+    int nh = 0, nl = 0;
+    char l[600];
+    while (fgets(l, sizeof(l), f)) {
+        l[strcspn(l, "\r\n")] = 0;
+        if (!l[0]) continue;
+        if (nl < 4) snprintf(last[nl], sizeof(last[0]), "%s", l);
+        else {
+            for (int k = 0; k < 3; k++) snprintf(last[k], sizeof(last[0]), "%s", last[k + 1]);
+            snprintf(last[3], sizeof(last[0]), "%s", l);
+        }
+        nl++;
+        if (query && *query && strcasestr(l, query) && nh < 16)
+            snprintf(hit[nh++], sizeof(hit[0]), "%s", l);
+    }
+    fclose(f);
+    if (!nh) {
+        int have = nl > 4 ? 4 : nl;
+        for (int i = 0; i < have && nh < 4; i++)
+            snprintf(hit[nh++], sizeof(hit[0]), "%s", last[i]);
+    }
+    if (!nh) return 0;
+    size_t used = snprintf(out, cap, "【长期记忆】\n");
+    for (int i = 0; i < nh && used + 80 < cap; i++) {
+        char body[600] = "";
+        long ts = 0;
+        if (sscanf(hit[i], "%ld\t%599[^\n]", &ts, body) != 2)
+            snprintf(body, sizeof(body), "%s", hit[i]);
+        used += snprintf(out + used, cap - used, "- %s\n", body);
+    }
+    logline("mem: 注入长期记忆 %d 条（query=%.40s）", nh, query ? query : "");
+    return nh;
+}
+
+
 int ctx_compress(unsigned char *hist_base, int maxline, int textsz, int *n, int keep)
 {
     if (!n || *n <= keep + 4) return 0;

@@ -13,6 +13,7 @@
 #include "tool.h"
 #include "install.h"
 #include "tui.h"
+#include "mem.h"
 #include <sys/reboot.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +45,14 @@
 #include "input.h"
 
 #define SHARE "/opt/agentos/share"
+/* 第三方模型普遍支持很长上下文；这里按字节保留完整对话（4MB 约合几十万到百万级
+ * 中文 token）。本地 1.5B 引擎不使用这份缓冲，避免把 TCG 的 prompt eval 拖爆。 */
+/* 第三方 provider 的完整对话上下文：8 MiB 字符量（中文约 1M+ token，
+ * 英文约 0.5–1M token 量级）。现代 API 普遍支持 1M token，这里不再用
+ * 几十行/几 KB 的窗口硬截断；只有真的写满 8 MiB 才按换行边界丢最早一半。 */
+#define CHAT_CTX_MAX (8u * 1024u * 1024u)
+static char g_chat_ctx[CHAT_CTX_MAX];
+static char g_req_ctx[CHAT_CTX_MAX + 8192u];
 
 /* 内核命令行也能带参数：AGO_FRAME=1 AGO_KEYS="nihao SP ENTER"
  * 这样服务器/虚拟机/无键盘机器都能被脚本化验证，不必依赖物理键盘。 */
@@ -1820,6 +1829,42 @@ static void render_answer(ui_state_t *s, const char *A)
     }
 }
 
+/* 第三方 API 的推理增量也要进历史：GUI 和 SSH TUI 共用 ui_state_t，
+ * 这里按 ui_hist_add 落行，SSH 的 tui_server_poll 看到 hist.n 变化会自动重绘。
+ * 只做展示，不把推理文本交给 main_tool_run，避免思考里的 RUN: 被误执行。 */
+static void render_reasoning(ui_state_t *s, const char *R)
+{
+    if (!R || !*R) return;
+    char chunk[220]; size_t cl = 0; int first = 1;
+    size_t total = 0;
+    const char *p = R;
+    for (; *p && total < 6000; p++) {
+        size_t need = 1;
+        if ((unsigned char)*p >= 0xE0) need = 3;
+        else if ((unsigned char)*p >= 0xC0) need = 2;
+        if (cl + need + 8 >= sizeof(chunk) || *p == '\n') {
+            chunk[cl] = 0;
+            if (chunk[0]) {
+                char line[240];
+                snprintf(line, sizeof(line), "%s%s", first ? "思考> " : "      ", chunk);
+                ui_hist_add(s, line, C_DIM);
+                first = 0;
+            }
+            cl = 0;
+            if (*p == '\n') { total++; continue; }
+        }
+        memcpy(chunk + cl, p, need); cl += need; p += need - 1;
+        total++;
+    }
+    chunk[cl] = 0;
+    if (cl) {
+        char line[240];
+        snprintf(line, sizeof(line), "%s%s", first ? "思考> " : "      ", chunk);
+        ui_hist_add(s, line, C_DIM);
+    }
+    if (*p) ui_hist_add(s, "思考> …（推理过长，已截断）", C_DIM);
+}
+
 /* ---------- 第九十六轮：主对话自动工具循环 ----------
  * 第九十五轮只把技能清单做出来了，主对话仍然“问一句、答一句”：模型即使写了
  * RUN: 也没人执行。这里把 /task 子 agent 已经验证过的“RUN → 执行 → 再问”搬到
@@ -1979,6 +2024,67 @@ static void utf8_sanitize(char *s)
     }
     *w = 0;
     if (bad) logline("utf8: 修复 %zu 个非法字节", bad);
+}
+
+/* 完整对话记忆（跨轮、跨重启由调用方持久化）：
+ * 只记用户原话和最终回答，不把工具中间结果/推理链当成用户对话灌回去。 */
+static void chat_ctx_save(void);
+static void chat_ctx_add(const char *q, const char *a)
+{
+    if (!q || !*q || !a || !*a) return;
+    size_t used = strlen(g_chat_ctx);
+    size_t add = strlen(q) + strlen(a) + 16;
+    if (used + add >= sizeof(g_chat_ctx)) {
+        /* 超出 4MB 时丢最早的一半，按换行边界切，避免切坏 UTF-8。 */
+        size_t drop = used / 2;
+        char *nl = strchr(g_chat_ctx + drop, '\n');
+        if (nl) drop = (size_t)(nl - g_chat_ctx) + 1;
+        memmove(g_chat_ctx, g_chat_ctx + drop, used - drop + 1);
+        used -= drop;
+        logline("ctx: 历史超过 %u 字节，丢弃最早 %zu 字节", (unsigned)sizeof(g_chat_ctx), drop);
+    }
+    snprintf(g_chat_ctx + used, sizeof(g_chat_ctx) - used,
+             "用户：%s\n助手：%s\n", q, a);
+    chat_ctx_save();
+    logline("ctx: 追加一轮，历史 %zu 字节", strlen(g_chat_ctx));
+}
+
+static void chat_ctx_build(const char *q)
+{
+    char mem[4096] = "";
+    mem_context(q, mem, sizeof(mem));
+    snprintf(g_req_ctx, sizeof(g_req_ctx), "%s【历史对话】\n%s", mem, g_chat_ctx);
+    utf8_sanitize(g_req_ctx);
+    logline("ctx: 本轮请求上下文 %zu 字节（长期记忆 %zu，历史 %zu）",
+            strlen(g_req_ctx), strlen(mem), strlen(g_chat_ctx));
+}
+
+static const char *chat_ctx_path(void)
+{
+    static char p[320];
+    const char *e = getenv("AGO_STATE");
+    const char *d = (e && *e) ? e : (access("/var/agent", W_OK) == 0 ? "/var/agent" : "/tmp/agent");
+    snprintf(p, sizeof(p), "%s/chat_ctx.log", d);
+    return p;
+}
+
+static void chat_ctx_save(void)
+{
+    FILE *f = fopen(chat_ctx_path(), "w");
+    if (!f) return;
+    fwrite(g_chat_ctx, 1, strlen(g_chat_ctx), f);
+    fclose(f);
+}
+
+static void chat_ctx_load(void)
+{
+    FILE *f = fopen(chat_ctx_path(), "r");
+    if (!f) return;
+    size_t n = fread(g_chat_ctx, 1, sizeof(g_chat_ctx) - 1, f);
+    fclose(f);
+    g_chat_ctx[n] = 0;
+    utf8_sanitize(g_chat_ctx);
+    logline("ctx: 载入历史对话 %zu 字节（跨重启）", strlen(g_chat_ctx));
 }
 
 
@@ -2648,10 +2754,12 @@ static int ask_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
       if (s->ctx_total <= 0) s->ctx_total = engine_ctx_total();
     }
     static char A[8192];
+    char R[8192];
     int r = engine_ask_poll(&g_ask, A, sizeof(A));
     if (r == 0) return 0;
     long dt = (long)ETICK() - g_ask.t0;
     g_ask_busy = 0;
+    if (engine_ask_take_reasoning(&g_ask, R, sizeof(R))) render_reasoning(s, R);
     if (g_ask.pps > 0)   s->tok_s = (float)g_ask.pps;        /* 引擎自报 decode 速度，不是估算 */
     if (g_ask.ctx_tokens > 0) s->ctx_used = (int)g_ask.ctx_tokens;
     s->ctx_total = engine_ctx_total();
@@ -2669,6 +2777,7 @@ static int ask_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                  * 不再让 1.5B 跑一次会随机丢字段/读错列的终答请求。 */
                 logline("main tool deterministic answer (async) bytes=%zu", strlen(g_mt.final_text));
                 render_answer(s, g_mt.final_text);
+                chat_ctx_add(g_mt.base, g_mt.final_text);
                 g_mt.active = 0;
                 s->busy = 0;
                 backend_note_ready(s);
@@ -2702,6 +2811,7 @@ static int ask_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
         }
         g_mt.active = 0;
         render_answer(s, A);
+        chat_ctx_add(g_mt.base, A);
         backend_note_ready(s);
         vram_refresh(s);
     }
@@ -2793,9 +2903,10 @@ static int load_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
 static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
 {
     if (!s->input[0]) return;
-    /* 每轮开始前先看一眼窗口：超过 24 行就把最早的压成一条记忆（跨重启还在） */
-    if (s->hist.n > 24)
-        ctx_compress((unsigned char *)&s->hist.text[0][0], UI_MAXHIST, (int)sizeof(s->hist.text[0]), &s->hist.n, 20);
+    /* UI 历史是显示层，不再每 24 行就压：模型上下文由 g_chat_ctx 独立保留，
+     * 窗口只在接近 UI_MAXHIST 时才把最早一段压进 memory.log，避免滚动条丢早期内容。 */
+    if (s->hist.n > 480)
+        ctx_compress((unsigned char *)&s->hist.text[0][0], UI_MAXHIST, (int)sizeof(s->hist.text[0]), &s->hist.n, 400);
     char q[256];
     snprintf(q, sizeof(q), "%s", s->input);
     /* 脚本化自测用：一个输入行里用 ";;" 分隔多条命令，按顺序各走一遍同一 dispatch。
@@ -3457,6 +3568,9 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     }
 
     logline("submit_turn enter model=%s", model);
+    /* 历史对话 + 长期记忆作为 provider 上下文；本地引擎不使用，避免 TCG 上 prefill 爆炸。 */
+    chat_ctx_build(q);
+    engine_set_context(g_req_ctx);
     /* 远端 provider 已启用时不要为了“本地兜底”先把 1.1G 模型装进 TCG：
      * engine_ask 的 remote 分支直接发 HTTP，本地引擎只会在远端失败时才需要。
      * 把 g_ep_ready 置 1 只是跳过本段本地装载，engine_ask 仍会在真正回退时自己拉起。 */
@@ -3626,6 +3740,8 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
         int n = engine_ask(&g_ep, model, qbuf, 96, 4, A, ACAP, ask_ms);
         logline("ask q=\"%s\" wait=%ldms", q, wait_ms);
         if (n <= 0) break;
+        { const char *rr = engine_last_reasoning();
+          if (rr && *rr) render_reasoning(s, rr); }
         logline("chat done bytes=%zu text=%.60s", strlen(A), A);
         if (g_mt.round + 1 < MAIN_TOOL_ROUNDS) {
             int ran = main_tool_run(s, A);
@@ -3658,6 +3774,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     g_mt.active = 0;
     long dt = (long)ETICK() - t0;
     render_answer(s, A);
+    chat_ctx_add(q, A);
     free(A);
     backend_note_ready(s);
     s->busy = 0;
@@ -4336,6 +4453,7 @@ int main(int argc, char **argv)
         if (stat("/var/agent", &st) == 0 && access("/var/agent", W_OK) == 0) {
             ui_hist_set_store("/var/agent/hist.log");
             ui_hist_load(&ui, "/var/agent/hist.log");
+            chat_ctx_load();
         } else logline("历史: /var/agent 不可写，历史只保留本次会话");
     }
     {   /* 状态栏显示模型文件名，不带路径 */

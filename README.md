@@ -206,6 +206,26 @@ AgentOS 不写死默认模型。`/provider use` 会把当前后端写入
 
 密钥保存在 `/var/agent/secrets/keys/zenlayer.key`；`/provider` 只显示 key 是否存在。
 
+### 推理过程、完整上下文与长期记忆
+
+第三方 provider 的 `reasoning_content` / `reasoning` / Anthropic `thinking` 增量会解析并
+显示为对话里的 `思考>` 缩进行；GUI 和 SSH TUI 共用同一份历史，SSH 空闲时也会自动重绘，
+不需要再按一个键才看到思考或终答。推理文本只展示，不交给工具执行器，避免思考里的
+`RUN:` 被误执行。
+
+每次提问发送完整历史，而不是只发当前一句话：
+
+- `g_chat_ctx` 保留用户原话和最终回答，落盘 `/var/agent/chat_ctx.log`，重启后载入；
+- 请求体上限 8 MiB 字符量（中文约 1M+ token，英文约 0.5–1M token 量级），
+  超过后按换行边界丢最早一半，不再用几十行/4 KB 硬截断；
+- `memory.log` 的长期记忆由 `mem_context()` 按当前问题关键字召回，拼在
+  `【长期记忆】` 段里一起发送；无命中时退最近 4 条；
+- UI 可视历史只在超过 480 行时压到 400 行，压缩只影响显示窗口，完整对话仍由
+  `chat_ctx.log` 保留。
+
+记忆目前是“关键词召回 + 最近条目回退 + 去重追加”，不是向量语义检索，也没有模型自动
+摘要；`/memory` 和 `/recall` 仍可查看/召回 `memory.log`。
+
 ### MCP Gateway（MCPG）
 
 MCPG 是 MCP Streamable HTTP 服务，端点规则为
