@@ -328,9 +328,9 @@ arm64 的 p1 带 `startup.nsh`、串口改成 `ttyAMA0`；`07` 检测到 arm64 �
 release 传下来的越界 `DEFAULT=3` 夹到菜单范围。QEMU 实测：最终 arm64 安装 ISO
 `agentos-e309-arm64-install.iso` 510,136,320 B，装到 8G 空盘 p1 LBA 2048/141312
 （69MB）、p2 LBA 143360/638976（312MB）、p3 LBA 782336/15992833（8.2GB），
-`install: 完成，用时 3.8 s，共写 8191 MB`；冷启动首启把 p3 格式化为 ext4
+`install: 完成，用时 4.4 s，共写 8191 MB`；冷启动首启把 p3 格式化为 ext4
 （8188.3MB，resize 8187.3→新分区末尾），SSH `NONINTERACTIVE_OK`，版本
-`v1.0.0-7-gf1e79f6`。arm64 live ISO 510,136,320 B，`LIVE_OK` 与同版本。x86 用同一份
+`v1.0.0-7-g2420518`。arm64 live ISO 510,136,320 B，`LIVE_OK` 与同版本。x86 用同一份
 `08` 重打 ISO 仍能到 `interactive ready`。arm64 的 p1 GRUB 仍会先打印 `com0` 串口
 告警（内核 `ttyAMA0` 正常），属于下一轮串口终端清理边界；release.yml 的 arm64 job
 仍只产 ISO + p2，img.gz/qcow2 尚未补齐。
