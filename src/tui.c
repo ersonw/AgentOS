@@ -29,7 +29,12 @@ static unsigned long g_sig;
 static int g_dirty;
 static int g_sel;
 static int g_esc;
-static int g_view;      /* 历史从底部上翻的条数；PgUp/PgDn 调整 */
+static int g_view;      /* 历史从底部上翻的条数；↑/↓、PgUp/PgDn 调整 */
+static int g_page;      /* 当前一屏实际显示的条数：PgUp/PgDn 按整屏翻，不再写死 13 */
+static int g_rows = 24; /* SSH 客户端上报的真实终端行数 */
+static int g_cols = 80; /* SSH 客户端上报的真实终端列数 */
+static char g_osc[80];
+static size_t g_osc_len;
 static int g_has_cmds;
 static struct { char name[48]; char desc[80]; } g_cmds[40];
 static int g_ncmds;
@@ -98,63 +103,239 @@ static void tui_move_sel(int dir)
     }
 }
 
+/* E305：终端行列数不再写死。客户端把真实窗口尺寸用 OSC 帧送进来，
+ * 服务端按宽度折行、按高度决定历史区；一条历史占几行也按真实列宽算，
+ * 否则 220 字节的推理在 80 列终端会折成 3 行，13 条就顶穿 24 行窗口。 */
+static int tui_char_width(const char *p, int *bytes)
+{
+    unsigned char c = (unsigned char)p[0];
+    if (c < 0x80) {
+        *bytes = 1;
+        return c == '\t' ? 4 : 1;
+    }
+    uint32_t cp = 0;
+    int n = 0;
+    if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; n = 2; }
+    else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; n = 3; }
+    else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; n = 4; }
+    else { *bytes = 1; return 1; }
+    for (int i = 1; i < n; i++) {
+        if (((unsigned char)p[i] & 0xC0) != 0x80) { *bytes = 1; return 1; }
+        cp = (cp << 6) | ((unsigned char)p[i] & 0x3F);
+    }
+    *bytes = n;
+    /* 常见东亚宽字符：CJK、假名、韩文、全角、常见 emoji。其余按 1 列。 */
+    if (cp == 0x200B || (cp >= 0x0300 && cp <= 0x036F) || cp == 0xFE0F) return 0;
+    if ((cp >= 0x1100 && cp <= 0x115F) ||
+        (cp >= 0x2E80 && cp <= 0xA4CF) ||
+        (cp >= 0xAC00 && cp <= 0xD7A3) ||
+        (cp >= 0xF900 && cp <= 0xFAFF) ||
+        (cp >= 0xFE10 && cp <= 0xFE19) ||
+        (cp >= 0xFE30 && cp <= 0xFE6F) ||
+        (cp >= 0xFF00 && cp <= 0xFF60) ||
+        (cp >= 0xFFE0 && cp <= 0xFFE6) ||
+        (cp >= 0x1F300 && cp <= 0x1FAFF) ||
+        (cp >= 0x20000 && cp <= 0x3FFFD)) return 2;
+    return 1;
+}
+
+/* 按终端列宽截一段 UTF-8，保证不会切出半个汉字。 */
+static void tui_clip(const char *s, int cols, char *out, size_t cap)
+{
+    int w = 0;
+    size_t o = 0;
+    while (*s && o + 1 < cap) {
+        int n = 1, cw = tui_char_width(s, &n);
+        if (w + cw > cols) break;
+        if (o + (size_t)n + 1 > cap) break;
+        memcpy(out + o, s, (size_t)n);
+        o += (size_t)n;
+        s += n;
+        w += cw;
+    }
+    out[o] = 0;
+}
+
+/* 一条历史按真实列宽折成几行；空行也算 1 行。 */
+static int tui_text_rows(const char *s, int cols)
+{
+    if (!s || !*s) return 1;
+    int rows = 0;
+    do {
+        int w = 0;
+        rows++;
+        while (*s) {
+            int n = 1, cw = tui_char_width(s, &n);
+            if (w + cw > cols && w > 0) break;
+            w += cw;
+            s += n;
+        }
+    } while (*s);
+    return rows;
+}
+
+/* 按真实列宽输出一条历史；每段自己加换行，终端不会额外折行。 */
+static void tui_emit_wrapped(char *out, size_t cap, size_t *used, const char *s, int cols)
+{
+    if (!s || !*s) { app(out, cap, used, "\r\n"); return; }
+    do {
+        int w = 0;
+        const char *start = s;
+        while (*s) {
+            int n = 1, cw = tui_char_width(s, &n);
+            if (w + cw > cols && w > 0) break;
+            w += cw;
+            s += n;
+        }
+        app(out, cap, used, "%.*s\r\n", (int)(s - start), start);
+    } while (*s);
+}
+
+static void tui_rule(char *out, size_t cap, size_t *used, int cols)
+{
+    app(out, cap, used, "\033[2m");
+    for (int i = 0; i < cols - 1; i++) app(out, cap, used, "─");
+    app(out, cap, used, "\033[0m\r\n");
+}
+
+/* agentos-tui 发来的窗口尺寸：ESC ] AGO;<rows>;<cols> BEL。
+ * 只用控制帧，不占用普通输入字节；客户端 resize 时重发。 */
+static void tui_set_size(const char *osc)
+{
+    int r = 0, c = 0;
+    if (sscanf(osc, "AGO;%d;%d", &r, &c) != 2) return;
+    if (r < 2) r = 2;
+    if (r > 300) r = 300;
+    if (c < 20) c = 20;
+    if (c > 500) c = 500;
+    if (r != g_rows || c != g_cols) {
+        g_rows = r;
+        g_cols = c;
+        g_dirty = 1;
+        logline("tui: 终端尺寸 %dx%d", g_rows, g_cols);
+    }
+}
+
 static void tui_screen(ui_state_t *s, char *out, size_t cap)
 {
     size_t u = 0;
-    app(out, cap, &u, "\033[?25l\033[H\033[2J");
-    app(out, cap, &u, "\033[1;36m AgentOS\033[0m  \033[2mSSH 对话终端\033[0m\r\n");
-    app(out, cap, &u, " 模型 %s  后端 %s  历史 %d 行%s\r\n",
-        s->model[0] ? s->model : "-", s->backend[0] ? s->backend : "-",
-        s->hist.n, s->busy ? "  思考中…" : "");
-    app(out, cap, &u, "\033[2m────────────────────────────────────────────────────────────\033[0m\r\n");
-    /* 不再按 110 字节硬截断：一条推理/回答在 init.c 里本来就切成 220 字节左右，
-     * 这里再截一半会让用户只看到前半句。交给终端按真实列宽自动折行；
-     * 历史超过一屏时用 PgUp/PgDn 按条翻页，最新一页始终从底部开始。 */
-    int rows = 13;
-    int max_start = s->hist.n > rows ? s->hist.n - rows : 0;
-    if (g_view < 0) g_view = 0;
-    if (g_view > max_start) g_view = max_start;
-    int start = max_start - g_view;
-    int end = start + rows;
-    if (end > s->hist.n) end = s->hist.n;
-    for (int i = start; i < end; i++) {
-        const char *ln = s->hist.text[i];
-        app(out, cap, &u, "%s\r\n", ln);
-    }
-    if (s->hist.n == 0) app(out, cap, &u, "\033[2m（还没有对话，输入 / 选择命令，或直接提问）\033[0m\r\n");
+    int rows = g_rows;
+    int cols = g_cols;
+    if (rows < 8) rows = 8;
+    if (cols < 20) cols = 20;
+    int wrap = cols > 2 ? cols - 1 : 1;
+    char line[512], vis[512];
 
-    if (tui_palette_open() && g_has_cmds) {
+    app(out, cap, &u, "\033[?25l\033[H\033[2J");
+    if (cols >= 40)
+        app(out, cap, &u, "\033[1;36m AgentOS\033[0m  \033[2mSSH 对话终端\033[0m\r\n");
+    else
+        app(out, cap, &u, "\033[1;36m AgentOS\033[0m\r\n");
+    snprintf(line, sizeof(line), " 模型 %s  后端 %s  历史 %d 行%s",
+             s->model[0] ? s->model : "-", s->backend[0] ? s->backend : "-",
+             s->hist.n, s->busy ? "  思考中…" : "");
+    tui_clip(line, wrap, vis, sizeof(vis));
+    app(out, cap, &u, "%s\r\n", vis);
+    tui_rule(out, cap, &u, cols);
+
+    /* 历史区高度按真实窗口算；一条历史按真实列宽折行，不再默认占 1 行。 */
+    int palette = tui_palette_open() && g_has_cmds;
+    int pal_first = -1, pal_last = -1, pal_matches = 0;
+    if (palette) {
         const char *prefix = g_line + 1;
-        int shown = 0, first = -1, last = -1;
         for (int i = 0; i < g_ncmds; i++) {
             if (*prefix && strncmp(g_cmds[i].name, prefix, strlen(prefix))) continue;
-            if (first < 0) first = i;
-            last = i;
-            if (shown < 8) shown++;
+            if (pal_first < 0) pal_first = i;
+            pal_last = i;
+            pal_matches++;
         }
-        if (first < 0) {
+    }
+    /* 固定 3 行头 + 3 行脚（分隔线、输入行、提示行）；候选条再占自己的行。 */
+    int pal_limit = 0, pal_rows = 0;
+    if (palette) {
+        /* 3 行头 + 至少 1 行历史 + 3 行脚之外，剩下的行才能给候选条。 */
+        pal_limit = rows - 8;
+        if (pal_limit < 1) pal_limit = 1;
+        if (pal_limit > 8) pal_limit = 8;
+        pal_rows = 1 + (pal_first >= 0 ? (pal_matches < pal_limit ? pal_matches : pal_limit) : 1);
+    }
+    int body = rows - 6 - pal_rows;
+    if (body < 1) body = 1;
+
+    if (g_view < 0) g_view = 0;
+    /* 上翻上限不是 n-1：那会在“整段历史本来就能一屏放下”时把最新页跳成只剩最老一条。
+     * 先算从最老一条开始能放多少条，g_view 最多藏掉“最新侧放不下”的那些条。 */
+    int max_view = 0;
+    if (s->hist.n > 0) {
+        int fit = 0, fit_rows = 0;
+        while (fit < s->hist.n) {
+            int r = tui_text_rows(s->hist.text[fit], wrap);
+            if (fit_rows + r > body && fit > 0) break;
+            fit_rows += r;
+            fit++;
+        }
+        max_view = s->hist.n - fit;
+    }
+    if (g_view > max_view) g_view = max_view;
+    int end = s->hist.n - g_view;
+    if (end < 0) end = 0;
+    if (end > s->hist.n) end = s->hist.n;
+    int start = end, used = 0;
+    while (start > 0) {
+        int r = tui_text_rows(s->hist.text[start - 1], wrap);
+        if (used + r > body && used > 0) break;
+        start--;
+        used += r;
+    }
+    if (start == end && end > 0) {
+        /* 单条历史比整屏还高：至少显示最新一条，不能空白。 */
+        start--;
+        used = tui_text_rows(s->hist.text[start], wrap);
+    }
+    g_page = end - start;
+    if (g_page < 1) g_page = 1;
+    for (int i = start; i < end; i++)
+        tui_emit_wrapped(out, cap, &u, s->hist.text[i], wrap);
+    if (s->hist.n == 0)
+        app(out, cap, &u, "\033[2m（还没有对话，输入 / 选择命令，或直接提问）\033[0m\r\n");
+
+    if (palette) {
+        if (pal_first < 0) {
             app(out, cap, &u, "\033[2m 无匹配命令；输入空格按普通文本发送\033[0m\r\n");
         } else {
-            if (g_sel < first || g_sel > last) g_sel = first;
+            if (g_sel < pal_first || g_sel > pal_last) g_sel = pal_first;
             app(out, cap, &u, "\033[2m 命令（↑/↓选择，回车补全；再回车执行）\033[0m\r\n");
-            int row = 0;
-            for (int i = first; i <= last && row < 8; i++, row++) {
-                if (*prefix && strncmp(g_cmds[i].name, prefix, strlen(prefix))) continue;
-                if (i == g_sel) app(out, cap, &u, "\033[1;33m > /%s\033[0m  %.58s\r\n", g_cmds[i].name, g_cmds[i].desc);
-                else app(out, cap, &u, "   /%s  \033[2m%.58s\033[0m\r\n", g_cmds[i].name, g_cmds[i].desc);
+            int shown = 0;
+            for (int i = pal_first; i <= pal_last && shown < pal_limit; i++) {
+                if (*g_line && g_line[0] == '/' &&
+                    strncmp(g_cmds[i].name, g_line + 1, strlen(g_line + 1))) continue;
+                snprintf(line, sizeof(line), "%s/%s  %s",
+                         i == g_sel ? " > " : "   ", g_cmds[i].name, g_cmds[i].desc);
+                tui_clip(line, wrap, vis, sizeof(vis));
+                if (i == g_sel) app(out, cap, &u, "\033[1;33m%s\033[0m\r\n", vis);
+                else app(out, cap, &u, "%s\r\n", vis);
+                shown++;
             }
         }
     }
-    app(out, cap, &u, "\033[2m────────────────────────────────────────────────────────────\033[0m\r\n");
-    app(out, cap, &u, "\033[1;33m你>\033[0m %s%s\r\n", g_line,
-        s->busy ? "" : "\033[2m  （回车发送；exit 断开；/ 命令；PgUp/PgDn 历史）\033[0m");
+
+    tui_rule(out, cap, &u, cols);
+    snprintf(line, sizeof(line), "你> %s", g_line);
+    tui_clip(line, wrap, vis, sizeof(vis));
+    app(out, cap, &u, "\033[1;33m%s\033[0m\r\n", vis);
+    if (s->busy)
+        snprintf(line, sizeof(line), "思考中…（↑/↓、PgUp/PgDn 翻历史）");
+    else
+        snprintf(line, sizeof(line), "回车发送；exit 断开；/ 命令；↑/↓/PgUp/PgDn 历史");
+    tui_clip(line, wrap, vis, sizeof(vis));
+    app(out, cap, &u, "\033[2m%s\033[0m", vis);
     app(out, cap, &u, "\033[?25h");
 }
 
 static void tui_send_screen(ui_state_t *s)
 {
     if (g_conn < 0) return;
-    char buf[32768];
+    char buf[65536];
     tui_screen(s, buf, sizeof(buf));
     size_t n = strlen(buf), off = 0;
     int waits = 0;
@@ -227,6 +408,7 @@ void tui_server_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font, tui_sub
             int cfl = fcntl(c, F_GETFL, 0);
             fcntl(c, F_SETFL, cfl | O_NONBLOCK);
             g_conn = c; g_len = 0; g_line[0] = 0; g_sig = 0; g_dirty = 1; g_sel = 0; g_esc = 0; g_view = 0;
+            g_page = 1; g_rows = 24; g_cols = 80; g_osc_len = 0;
             tui_send_screen(s);
             logline("tui: SSH 客户端已连接（非阻塞）");
         }
@@ -249,22 +431,41 @@ void tui_server_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font, tui_sub
         if (g_esc == 1) {
             if (c == '[') { g_esc = 2; continue; }
             if (c == 'O') { g_esc = 3; continue; }
+            if (c == ']') { g_esc = 6; g_osc_len = 0; continue; }
             g_esc = 0;
+        } else if (g_esc == 6) {
+            if (c == 0x07) {
+                g_osc[g_osc_len] = 0;
+                if (!strncmp(g_osc, "AGO;", 4)) tui_set_size(g_osc);
+                g_esc = 0; g_osc_len = 0; g_dirty = 1;
+                continue;
+            }
+            if (g_osc_len + 1 < sizeof(g_osc)) g_osc[g_osc_len++] = (char)c;
+            continue;
         } else if (g_esc == 2) {
-            if (c == 'A') tui_move_sel(-1);
-            else if (c == 'B') tui_move_sel(1);
-            else if (c == '5') { g_esc = 4; continue; }   /* PgUp: ESC [ 5 ~ */
+            if (c == 'A') {
+                if (tui_palette_open()) tui_move_sel(-1);
+                else { g_view++; g_dirty = 1; }
+            } else if (c == 'B') {
+                if (tui_palette_open()) tui_move_sel(1);
+                else { g_view--; if (g_view < 0) g_view = 0; g_dirty = 1; }
+            } else if (c == '5') { g_esc = 4; continue; }   /* PgUp: ESC [ 5 ~ */
             else if (c == '6') { g_esc = 5; continue; }   /* PgDn: ESC [ 6 ~ */
             g_esc = 0; g_dirty = 1; continue;
         } else if (g_esc == 3) {
-            if (c == 'A') tui_move_sel(-1);
-            else if (c == 'B') tui_move_sel(1);
+            if (c == 'A') {
+                if (tui_palette_open()) tui_move_sel(-1);
+                else { g_view++; g_dirty = 1; }
+            } else if (c == 'B') {
+                if (tui_palette_open()) tui_move_sel(1);
+                else { g_view--; if (g_view < 0) g_view = 0; g_dirty = 1; }
+            }
             g_esc = 0; g_dirty = 1; continue;
         } else if (g_esc == 4) {
-            if (c == '~') { g_view += 13; g_dirty = 1; }
+            if (c == '~') { g_view += g_page; g_dirty = 1; }
             g_esc = 0; continue;
         } else if (g_esc == 5) {
-            if (c == '~') { g_view -= 13; if (g_view < 0) g_view = 0; g_dirty = 1; }
+            if (c == '~') { g_view -= g_page; if (g_view < 0) g_view = 0; g_dirty = 1; }
             g_esc = 0; continue;
         } else if (c == 0x1b) { g_esc = 1; continue; }
 

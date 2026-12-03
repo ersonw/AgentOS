@@ -9,9 +9,39 @@
 #include <poll.h>
 #include <signal.h>
 #include <termios.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <errno.h>
+
+static volatile sig_atomic_t g_winch;
+
+static void on_winch(int sig)
+{
+    (void)sig;
+    g_winch = 1;
+}
+
+/* 把真实 PTY 行列数发给 PID1。服务端据此决定历史区高度与折行宽度；
+ * 不这样做，SSH 窗口无论多大都只画 13 条历史。 */
+static int send_size(int fd)
+{
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) != 0 ||
+        ws.ws_row == 0 || ws.ws_col == 0) return -1;
+    char b[64];
+    int n = snprintf(b, sizeof(b), "\033]AGO;%u;%u\007",
+                     (unsigned)ws.ws_row, (unsigned)ws.ws_col);
+    if (n <= 0) return -1;
+    size_t off = 0;
+    while (off < (size_t)n) {
+        ssize_t w = write(fd, b + off, (size_t)n - off);
+        if (w > 0) { off += (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        return -1;
+    }
+    return 0;
+}
 
 static int connect_tui(void)
 {
@@ -49,12 +79,15 @@ int main(int argc, char **argv)
         raw.c_iflag &= ~(ICRNL | IXON);
         raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0;
         tcsetattr(0, TCSANOW, &raw);
+        signal(SIGWINCH, on_winch);
+        send_size(fd);
     }
     struct pollfd p[2];
     p[0].fd = 0; p[0].events = POLLIN;
     p[1].fd = fd; p[1].events = POLLIN;
     for (;;) {
         int r = poll(p, 2, -1);
+        if (g_winch) { g_winch = 0; send_size(fd); }
         if (r < 0) { if (errno == EINTR) continue; break; }
         if (p[0].revents & POLLIN) {
             char b[512];
