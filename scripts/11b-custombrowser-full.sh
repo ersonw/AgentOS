@@ -40,6 +40,24 @@ cp -a "$CACHE/payload/." "$OUT/custombrowser/"
 # 浏览器本体带自己的 Qt/ICU 库，运行时不依赖宿主 Qt；CEF 仍用 11-browser-deps
 # 收进 /opt/agentos/lib/custombrowser 的 GTK/X11/NSS 闭包。
 chmod 755 "$OUT/custombrowser/bin/"* "$OUT/custombrowser/cef/cefclient" 2>/dev/null || true
+# AgentOS 没有 python3；原厂 cb 的 JSON 片段改由静态 jq 承担。
+# jq 放在 payload/bin，09 会装到 /opt/agentos/bin/jq。
+JQ_ARCH=$([ "$CB_ARCH" = x64 ] && echo amd64 || echo arm64)
+JQ_SRC=${JQ_SRC:-$SRC/build/tools/jq-linux-$JQ_ARCH}
+if [ ! -x "$JQ_SRC" ]; then
+    mkdir -p "$SRC/build/tools"
+    curl -fsSL --max-time 60 -o "$JQ_SRC" \
+      "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-$JQ_ARCH" || {
+        echo "11b-custombrowser: 下载 jq 失败（$JQ_SRC）"; exit 1; }
+    chmod 755 "$JQ_SRC"
+fi
+[ -x "$JQ_SRC" ] || { echo "11b-custombrowser: 缺 jq（$JQ_SRC）"; exit 1; }
+mkdir -p "$OUT/bin"
+cp "$JQ_SRC" "$OUT/bin/jq"
+chmod 755 "$OUT/bin/jq"
+# cb-agentos.sh 是 AgentOS 的 no-Python 控制台客户端，覆盖原厂 cb。
+cp "$SRC/scripts/cb-agentos.sh" "$OUT/custombrowser/bin/cb"
+chmod 755 "$OUT/custombrowser/bin/cb"
 {
   echo "source=$RUN"
   sha256sum "$RUN" | awk '{print "sha256="$1}'

@@ -106,7 +106,7 @@ for a in sh ls cat mount umount mkdir ps dmesg sleep echo reboot poweroff \
          cp mv rm ln touch chmod chown chgrp df du free uptime date \
          find xargs env printf seq yes hexdump strings diff cmp \
          wget nc ping hostname ifconfig ip udhcpc route netstat nslookup \
-         ash expr test touch stat du passwd su clear; do
+         ash expr test touch stat du passwd su clear setsid; do
   sudo ln -sf /bin/busybox "$ROOT/bin/$a"
 done
 

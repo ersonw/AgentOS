@@ -131,23 +131,25 @@ GGUF + squashfs-gzip，已接近熵极限，再上更强的算法只是烧 CPU �
 （`Adding CPU backend variant ggml-cpu: ...-mavx2`），运行期按 CPUID 自动选 AVX2，老 CPU 落 SSE，
 所以同一份产物在 2008 年的机器和最新桌面机上都不会 SIGILL。
 
-v1.0.0 E301 重发实测（2026-12-04，x86_64 最终 ISO 真实安装 + arm64 UEFI QEMU）：
+v1.0.0 E302 重发实测（2026-12-04，x86_64 最终 ISO 真实安装 + arm64 UEFI QEMU）：
 
-本版在 E300 基础上闭合 PID1 reboot panic：BusyBox `reboot` 向 PID1 发 `SIGTERM`，旧
-`on_term` 直接 `_exit(0)`，内核报 `Attempted to kill init!`；E301 在信号处理里 `sync()` 后执行
-`reboot(RB_AUTOBOOT)`，`SIGUSR1` / `SIGUSR2` 分别走 halt / poweroff，失败时保持 PID1 存活。
-x86 与 arm64 QEMU 均实测 `reboot: Restarting system` 后重新进入系统，无 panic；x86 `poweroff`
-实测 `reboot: Power down`。同时保留 E300 的 TUI 长行折行/PgUp/PgDn、CustomBrowser 内置和
-E298 的 SFTP 修复、推理 SSE 增量与 `max_tokens=1024`。
+本版在 E301 基础上修复 `/sh cb` 在 AgentOS 上报 `python3 is required`：原厂 `cb` 用
+`python3 -c` 处理 JSON，且默认数据目录落到只读 `/root`、`serve` 依赖 BusyBox 没有的
+`nohup`。E302 改成 `scripts/cb-agentos.sh`，JSON 由静态 `/opt/agentos/bin/jq` 处理，数据目录落
+`/var/agent/cbhome/.local/share/CustomBrowser`，`serve` 用 `setsid`，并让后端使用
+`/opt/agentos/bin/agent-cefclient` 包装器。x86/arm64 真实镜像均实测
+`/sh cb`、`cb serve`、`cb create`、`cb start`、`cb status` 返回 rc=0，CDP `/json/list`
+最终返回 `CEF_PAGE_OK_99`。同时保留 E301 的 PID1 reboot panic 修复、E300 的 TUI 长行
+折行/PgUp/PgDn、CustomBrowser 内置和 E298 的 SFTP 修复、推理 SSE 增量与 `max_tokens=1024`。
 
 | 资产 | 字节 |
 |---|---|
-| `AgentOS-v1.0.0-x86_64-install.iso` | 410,828,800 |
-| `AgentOS-v1.0.0-x86_64.img.gz` | 345,480,571（解压 8.0 GiB） |
-| `AgentOS-v1.0.0-x86_64.qcow2` | 339,771,904 |
+| `AgentOS-v1.0.0-x86_64-install.iso` | 411,877,376 |
+| `AgentOS-v1.0.0-x86_64.img.gz` | 346,492,033（解压 8.0 GiB） |
+| `AgentOS-v1.0.0-x86_64.qcow2` | 340,784,640 |
 | `AgentOS-v1.0.0-arm64-install.iso` | 505,016,320 |
-| `AgentOS-v1.0.0-arm64.img.gz` | 347,494,099（解压 1.87 GiB） |
-| `AgentOS-v1.0.0-arm64.qcow2` | 349,569,024 |
+| `AgentOS-v1.0.0-arm64.img.gz` | 348,274,327（解压 1.87 GiB） |
+| `AgentOS-v1.0.0-arm64.qcow2` | 350,355,456 |
 
 从 Release 拉回 `*.img.gz` → `gzip -t` 校验 → `gzip -dc \| cp --sparse=always`（或直接 dd）→
 QEMU 直接启动到 `interactive ready`，`/var/agent` 落盘、审计链写入正常。
@@ -266,6 +268,23 @@ x86_64 与 arm64 的 CustomBrowser 安装包（用户上传的 `CustomBrowser-li
 `/var/agent/cbhome`，并给 CEF 一个私有 Xvfb（`/opt/agentos/bin/Xvfb`）和 headless 参数；
 `/sh` 子进程会注入 `/opt/agentos/custombrowser/bin`、`/opt/agentos/custombrowser/lib` 和
 `/opt/agentos/lib/custombrowser`，并默认 `CUSTOMBROWSER_CEFCLIENT=/opt/agentos/bin/agent-cefclient`。
+
+E302 起 `/sh cb` 不再依赖 python3：`scripts/11b-custombrowser-full.sh` 会把
+`scripts/cb-agentos.sh` 装成 `custombrowser/bin/cb`，并把静态 `jq` 1.7.1 放到
+`/opt/agentos/bin/jq`。`cb` 的默认数据目录是 `/var/agent/cbhome/.local/share/CustomBrowser`，
+HOME 不可写时自动回退；`cb serve` 用 BusyBox 自带的 `setsid` 脱离 TUI 会话。常用命令：
+
+```sh
+/sh cb
+/sh cb serve
+/sh cb create demo
+/sh cb start demo http://127.0.0.1:8001/page.html
+/sh cb status demo
+/sh cb cdp demo
+/sh cb stop demo
+```
+
+`cb` 的数据目录可用 `CUSTOMBROWSER_DATA_DIR` 覆盖；命令集与原厂 `cb` 一致。
 
 ### MCP Gateway（MCPG）
 
