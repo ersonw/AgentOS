@@ -22,6 +22,12 @@ E2SBIN=""
 for c in /usr/sbin/mke2fs /usr/sbin/resize2fs; do [ -x "$c" ] && E2SBIN="$E2SBIN $c"; done
 if [ -z "$E2SBIN" ]; then echo "!! 缺 mke2fs/resize2fs（apt install e2fsprogs），数据分区将无法创建/扩容"; fi
 mkdir -p "$OUT/bin" "$OUT/lib/backends/base" "$OUT/share"
+# AgentOS 自身命令的 skill：随 payload 分发到 /opt/agentos/share/skills，
+# 首次 /skill show agentos 时由 apps.c 落到 /var/agent/skills/agentos.md。
+if [ -d "$ROOT/skills" ]; then
+    mkdir -p "$OUT/share/skills"
+    cp -a "$ROOT"/skills/. "$OUT/share/skills/"
+fi
 # MCP 假服务端（scripts/mcp-mock.sh）跟着 payload 走：没有真 MCP 服务的机器上，
 # /mcp add mock /opt/agentos/bin/mcp-mock 就能本地验协议链路（研发/诊断用，纯 sh，几十行）。
 if [ -f "$(dirname "$0")/mcp-mock.sh" ]; then

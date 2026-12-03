@@ -215,21 +215,37 @@ done:
 static int session(const char *url, const char *keyfile, const char *tool,
                    const char *args, char *out, size_t cap, int want_list)
 {
-    char body[MAX_BODY], headers[4096], session[256] = "", proto[64] = "2025-06-18";
+    char body[MAX_BODY], headers[4096], session[256] = "", proto[64] = "";
     int st = 0;
-    char init[512];
-    snprintf(init, sizeof(init),
-             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{"
-             "\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},"
-             "\"clientInfo\":{\"name\":\"AgentOS\",\"version\":\"" AGENTOS_VERSION "\"}}}");
-    if (http_post(url, keyfile, NULL, NULL, init, body, sizeof(body), headers, sizeof(headers),
-                  session, sizeof(session), &st, 30) != 0)
-        return -1;
     char payload[8192];
-    extract_payload(body, payload, sizeof(payload));
-    if (!strstr(payload, "\"result\"")) { logline("mcp-http: initialize 无 result %.200s", payload); return -1; }
-    char pv[64];
-    if (json_string(payload, "protocolVersion", pv, sizeof(pv)) == 0) snprintf(proto, sizeof(proto), "%s", pv);
+    const char *versions[] = { "2025-06-18", "2024-11-05" };
+    int init_ok = 0;
+    for (int vi = 0; vi < 2 && !init_ok; vi++) {
+        char init[512];
+        snprintf(init, sizeof(init),
+                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{"
+                 "\"protocolVersion\":\"%s\",\"capabilities\":{},"
+                 "\"clientInfo\":{\"name\":\"AgentOS\",\"version\":\"" AGENTOS_VERSION "\"}}}",
+                 versions[vi]);
+        session[0] = 0;
+        if (http_post(url, keyfile, NULL, NULL, init, body, sizeof(body), headers, sizeof(headers),
+                      session, sizeof(session), &st, 30) != 0) {
+            logline("mcp-http: initialize %s 失败（HTTP %d）", versions[vi], st);
+            if (st == 401 || st == 403) return -1;
+            continue;
+        }
+        extract_payload(body, payload, sizeof(payload));
+        if (strstr(payload, "\"result\"")) {
+            snprintf(proto, sizeof(proto), "%s", versions[vi]);
+            char pv[64];
+            if (json_string(payload, "protocolVersion", pv, sizeof(pv)) == 0)
+                snprintf(proto, sizeof(proto), "%s", pv);
+            init_ok = 1;
+        } else {
+            logline("mcp-http: initialize %s 无 result %.200s", versions[vi], payload);
+        }
+    }
+    if (!init_ok) return -1;
     logline("mcp-http: initialize ok session=%s proto=%s", session[0] ? session : "-", proto);
 
     if (http_post(url, keyfile, session, proto,

@@ -348,6 +348,7 @@ typedef struct {
 } skill_builtin_t;
 
 static const skill_builtin_t g_skill_builtins[] = {
+    {"agentos",  "AgentOS 自身命令总览（先 /skill show agentos）"},
     {"help",     "显示内置命令与用法"},
     {"sh",       "执行任意 shell 命令：/sh <cmd>"},
     {"apps",     "列出已装应用与入口"},
@@ -479,6 +480,41 @@ static int skill_write(const char *name, const char *body)
     return 0;
 }
 
+/* agentos 不是 shell 命令，而是 AgentOS 自身命令的总览；正文随 payload
+ * 放在 /opt/agentos/share/skills/agentos.md，首次 /skill show agentos 时
+ * 原样落到可写数据区的 skill 目录，避免把一页命令表硬编码进 C 字符串。 */
+static int skill_seed_agentos(char *out, size_t cap)
+{
+    const char *candidates[] = {
+        "/opt/agentos/share/skills/agentos.md",
+        "skills/agentos.md",
+        "../skills/agentos.md",
+        NULL
+    };
+    const char *src = NULL;
+    for (int i = 0; candidates[i]; i++)
+        if (access(candidates[i], R_OK) == 0) { src = candidates[i]; break; }
+    if (!src) {
+        snprintf(out, cap, "缺 agentos skill 源（/opt/agentos/share/skills/agentos.md）");
+        return -1;
+    }
+    FILE *rf = fopen(src, "r");
+    if (!rf) { snprintf(out, cap, "读不了 %s", src); return -1; }
+    char p[512];
+    if (skill_path("agentos", p, sizeof(p)) != 0) { fclose(rf); snprintf(out, cap, "skill 路径不合法"); return -1; }
+    mkdirs(skills_root());
+    FILE *wf = fopen(p, "w");
+    if (!wf) { fclose(rf); snprintf(out, cap, "写不进 %s", p); return -1; }
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), rf)) > 0)
+        if (fwrite(buf, 1, n, wf) != n) break;
+    fclose(rf);
+    fclose(wf);
+    snprintf(out, cap, "已写入 skill：agentos（源 %s）", src);
+    return 0;
+}
+
 int skills_probe(const char *name, char *out, size_t cap)
 {
     char n[128];
@@ -486,6 +522,7 @@ int skills_probe(const char *name, char *out, size_t cap)
         snprintf(out, cap, "技能名不合法");
         return -1;
     }
+    if (!strcmp(n, "agentos")) return skill_seed_agentos(out, cap);
     const skill_builtin_t *b = skill_builtin_find(n);
     if (b) {
         char body[400];

@@ -15,6 +15,7 @@ PROTOCOL = "2025-06-18"
 class Handler(BaseHTTPRequestHandler):
     token = "test-key"
     calls = 0
+    accept_version = None
 
     def log_message(self, fmt, *args):
         pass
@@ -62,8 +63,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         rid = req.get("id")
         if method == "initialize":
+            pv = (req.get("params") or {}).get("protocolVersion")
+            if Handler.accept_version and pv != Handler.accept_version:
+                self._send_json(400, {"jsonrpc": "2.0", "id": rid, "error": {
+                    "code": -32602, "message": "unsupported protocolVersion %s" % pv}})
+                return
             self._send_sse({"jsonrpc": "2.0", "id": rid, "result": {
-                "protocolVersion": PROTOCOL,
+                "protocolVersion": pv or PROTOCOL,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "mcp-http-mock", "version": "1.0"},
             }})
@@ -91,8 +97,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=18080)
     ap.add_argument("--token", default="test-key")
+    ap.add_argument("--accept-version", default=None,
+                    help="只接受这个 MCP 协议版本，用于测 2024-11-05 降级")
     a = ap.parse_args()
     Handler.token = a.token
+    Handler.accept_version = a.accept_version
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
     print(f"mcp-http-mock on 127.0.0.1:{a.port}", flush=True)
     srv.serve_forever()

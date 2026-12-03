@@ -209,3 +209,14 @@ MCPG 是 MCP Streamable HTTP 服务，端点规则为
 远程 MCP 客户端实现 `initialize → notifications/initialized → tools/list / tools/call`，
 处理 `Mcp-Session-Id`、`MCP-Protocol-Version`、SSE `data:` 响应；`/mcp tools` 只列出工具名，
 `/mcp call` 返回服务端原始 JSON（含 `content[]`），由上层展示。
+
+### Agent 自身命令 skill
+
+`/skill show agentos` 会读取 AgentOS 内置命令总览（`skills/agentos.md`，随 payload 安装到
+`/opt/agentos/share/skills/agentos.md`，首次读取时落到 `/var/agent/skills/agentos.md`）。
+它列出了所有 `RUN:` 可调用的自身命令、AIG/MCPG 配置方式、MCP 工具“先 tools 再 call”的顺序，
+以及密钥与配置的持久化位置。`/skill list` 也会显示 `agentos`。
+
+MCP 工具目前**不会自动挂进模型工具表**；agent 需要先 `RUN: /mcp tools <server>` 发现工具名，
+再 `RUN: /mcp call <server> <tool> {...}` 调用。`/skill show agentos` 是给 agent 看的，
+不是自动注入 system prompt。
