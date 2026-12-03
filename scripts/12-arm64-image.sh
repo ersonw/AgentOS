@@ -75,21 +75,21 @@ else
   echo "!! 缺 $TUI_SRC（先交叉编 agentos-tui）" >&2
 fi
 
-# sshd（aarch64）：静态交叉编的 dropbear 服务端 + 构建期 ed25519 主机密钥 + authorized_keys。
+# sshd（aarch64）：静态交叉编的 dropbear 服务端（带密码认证）+ 构建期主机密钥。
+# 授权公钥不再预置；安装器把用户公钥写到目标盘 p1，首启复制到 /root/.ssh/authorized_keys。
 # 09-rootfs-squashfs.sh 会把 bin/ 装到 /opt/agentos/bin、share/ 装到 /opt/agentos/share，
-# 并写 /etc/passwd(root→/root)、/root/.ssh/authorized_keys、/bin/{ssh,scp,dropbear} 软链。
+# 并写 /etc/passwd(root→/root)、/etc/shadow、/root/.ssh → /var/agent/ssh、/bin/{ssh,scp,dropbear} 软链。
 SSH_SRV=${SSH_SRV:-/home/user/agentos/dropbear/build-arm64-srv/dropbear}
 SSH_KEYDIR=${SSH_KEYDIR:-/home/user/agentos/keys}
-if [ -f "$SSH_SRV" ] && [ -f "$SSH_KEYDIR/dropbear_ed25519_host_key" ] && [ -f "$SSH_KEYDIR/agentos_ed25519.pub" ]; then
+if [ -f "$SSH_SRV" ] && [ -f "$SSH_KEYDIR/dropbear_ed25519_host_key" ]; then
   file "$SSH_SRV" | grep -q aarch64 || { echo "!! $SSH_SRV 不是 aarch64"; exit 1; }
   mkdir -p "$PAYLOAD/share/ssh"
   cp -a "$SSH_SRV" "$PAYLOAD/bin/dropbear"
   chmod 600 "$SSH_KEYDIR/dropbear_ed25519_host_key"
   cp -a "$SSH_KEYDIR/dropbear_ed25519_host_key" "$PAYLOAD/share/ssh/dropbear_ed25519_host_key"
-  cp -a "$SSH_KEYDIR/agentos_ed25519.pub" "$PAYLOAD/share/ssh/authorized_keys"
-  echo "  sshd: dropbear $(stat -c%s "$PAYLOAD/bin/dropbear") B + hostkey $(stat -c%s "$PAYLOAD/share/ssh/dropbear_ed25519_host_key") B + authorized_keys $(stat -c%s "$PAYLOAD/share/ssh/authorized_keys") B"
+  echo "  sshd: dropbear $(stat -c%s "$PAYLOAD/bin/dropbear") B + hostkey $(stat -c%s "$PAYLOAD/share/ssh/dropbear_ed25519_host_key") B（授权公钥安装时注入）"
 else
-  echo "!! 没有 aarch64 sshd 或密钥（$SSH_SRV），arm64 镜像将无法 SSH 登入" >&2
+  echo "!! 没有 aarch64 sshd 或主机密钥（$SSH_SRV），arm64 镜像将无法 SSH 登入" >&2
 fi
 
 # e2fsprogs（aarch64）：数据分区 p3 首次格式化要 mke2fs。宿主 /usr/sbin/mke2fs 是 x86-64，
@@ -124,7 +124,7 @@ ROOT=/tmp/ago-root-arm64 OUT="$OUTDIR/p2.img" bash "$SRC/scripts/09-rootfs-squas
 
 echo "[3/3] 引导 initrd"
 EXPECT_ARCH=aarch64 KREL="$KREL" KMOD="$AGO/k/lib/modules" \
-KMOD_WANT="$SRC/scripts/kmod-want-arm64.txt" \
+KMOD_WANT="$SRC/scripts/kmod-want-arm64.txt" PAYLOAD="$PAYLOAD" \
 AGENT_INIT="$SRC/build-arm64/agent-init-static" BB="$AGO/bb/bin/busybox" \
 FW=/nonexistent TINY=/tmp/ago-initrd-arm64 OUT="$OUTDIR/initramfs-root.cpio.zst" \
 bash "$SRC/scripts/05c-root-initrd.sh"

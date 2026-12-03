@@ -39,6 +39,7 @@
 #include <linux/uinput.h>
 #include <linux/input.h>
 #include <sys/utsname.h>
+#include <poll.h>
 #include "hw.h"
 #include "input.h"
 
@@ -1632,14 +1633,16 @@ static void cmd_devices(ui_state_t *s)
 static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font);
 
 /* ---- SSH 服务端：dropbear ------------------------------------------------
- * 前三轮只把 dbclient/scp 带进镜像，guest 能"当客户端连出去"，但外面连不进来：
- * 运维/取证只能靠串口。这里起真服务端：
- *   - 只用公钥（-s），不接受密码（镜像里没有 /etc/shadow，开密码等于开洞）
- *   - 主机密钥在构建期生成并随 payload 走（squashfs 只读，运行时无法 dropbear -R 生成）
- *   - 授权公钥放 /root/.ssh/authorized_keys，由 09-rootfs-squashfs.sh 从 payload 拷进去
- *   - 日志写 /var/agent/sshd.log（p3 ext4 可写，重启还在，方便事后取证）
+ * 镜像不再预置固定 authorized_keys；安装器把用户公钥写到目标盘 p1，
+ * 首启由 sshd_prepare_keys() 复制到 /var/agent/ssh/authorized_keys
+ * （/root/.ssh 是指向 /var/agent/ssh 的符号链接）。
+ * 密码登录默认开启，root 默认密码 agentos；首次登录后应立刻改密。
+ * 主机密钥在构建期生成并随 payload 走（squashfs 只读，运行时无法 dropbear -R 生成）。
+ * 日志写 /var/agent/sshd.log（p3 ext4 可写，重启还在，方便事后取证）。
  * 不阻塞 UI：fork + setsid，PID1 继续跑自己的循环。 */
-static pid_t sshd_launch(const char *db, const char *hk, int with_s)
+static char *read_key_text(const char *path);
+
+static pid_t sshd_launch(const char *db, const char *hk)
 {
     pid_t p = fork();
     if (p == 0) {
@@ -1648,13 +1651,78 @@ static pid_t sshd_launch(const char *db, const char *hk, int with_s)
         if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
         setenv("HOME", "/root", 1);
         /* -F 前台（好让父进程判断它是否真起来了）/ -p 22 / -r 显式主机密钥。
+         * 不再传 -s：镜像已带 /etc/shadow，密码认证是交付能力的一部分。
          * 别再传 -E：这个 dropbear 是带 syslog 编的，-E 属非法选项，
          * 直接 "Invalid option -E" + usage 退出，端口上表现为 Connection reset（E146）。 */
-        if (with_s) execl(db, "dropbear", "-F", "-s", "-p", "22", "-r", hk, (char *)NULL);
-        else        execl(db, "dropbear", "-F",     "-p", "22", "-r", hk, (char *)NULL);
+        execl(db, "dropbear", "-F", "-p", "22", "-r", hk, (char *)NULL);
         _exit(127);
     }
     return p;
+}
+
+/* 从 p1 的 /agentos-ssh/authorized_keys 取安装期注入的公钥。
+ * p1 是 FAT32 ESP，标签在 x86/arm64 两条构建链上分别是 AGENTOS / AGENTOSESP。 */
+static void sshd_prepare_keys(void)
+{
+    const char *dst = "/var/agent/ssh/authorized_keys";
+    if (mkdir("/var/agent/ssh", 0700) != 0 && errno != EEXIST)
+        logline("sshd: mkdir /var/agent/ssh 失败 errno=%d", errno);
+    chmod("/var/agent/ssh", 0700);
+
+    struct stat st;
+    if (stat(dst, &st) == 0 && st.st_size > 0) {
+        logline("sshd: 已有 /root/.ssh/authorized_keys（%lld B），不再覆盖", (long long)st.st_size);
+        return;
+    }
+
+    char root[128] = "", p1[160] = "";
+    if (find_root_dev(root, sizeof(root)) == 0) {
+        size_t l = strlen(root);
+        if (l > 0 && root[l-1] >= '0' && root[l-1] <= '9') {
+            if (strstr(root, "nvme") || strstr(root, "mmcblk"))
+                snprintf(p1, sizeof(p1), "%.*sp1", (int)(l - 1), root);
+            else
+                snprintf(p1, sizeof(p1), "%.*s1", (int)(l - 1), root);
+        }
+    }
+    const char *labels[] = {
+        "/dev/disk/by-label/AGENTOS",
+        "/dev/disk/by-label/AGENTOSESP",
+        "/dev/disk/by-label/AGENTOSEFI",
+        NULL
+    };
+    const char *mnt = "/tmp/agentos-esp";
+    mkdir(mnt, 0755);
+    int mounted = 0;
+    if (p1[0] && mount(p1, mnt, "vfat", MS_RDONLY, "iocharset=utf8") == 0) mounted = 1;
+    for (int i = 0; !mounted && labels[i]; i++) {
+        if (access(labels[i], F_OK) == 0 && mount(labels[i], mnt, "vfat", MS_RDONLY, "iocharset=utf8") == 0)
+            mounted = 1;
+    }
+    if (!mounted) {
+        logline("sshd: 没有找到 p1 引导分区，安装期公钥注入跳过（密码登录仍可用）");
+        return;
+    }
+    char src[256];
+    snprintf(src, sizeof(src), "%s/agentos-ssh/authorized_keys", mnt);
+    if (access(src, R_OK) != 0) {
+        logline("sshd: p1 里没有 /agentos-ssh/authorized_keys（仅密码登录）");
+    } else {
+        char *k = read_key_text(src);
+        if (k) {
+            int f = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (f >= 0) {
+                size_t n = strlen(k);
+                if (write(f, k, n) == (ssize_t)n && (n == 0 || k[n-1] == '\n' || write(f, "\n", 1) == 1)) {
+                    fsync(f);
+                    logline("sshd: 已从 p1 注入 /root/.ssh/authorized_keys（%zu B）", n);
+                } else logline("sshd: 写 /root/.ssh/authorized_keys 失败 errno=%d", errno);
+                close(f);
+            } else logline("sshd: 打不开 /root/.ssh/authorized_keys errno=%d", errno);
+            free(k);
+        }
+    }
+    umount2(mnt, MNT_DETACH);
 }
 
 static void sshd_spawn(void)
@@ -1665,32 +1733,18 @@ static void sshd_spawn(void)
     if (getenv("AGO_NO_SSHD")) { logline("sshd: AGO_NO_SSHD 已设，跳过"); return; }
     if (access(db, X_OK) != 0) { logline("sshd: 缺 %s，远端登录不可用", db); return; }
     if (access(hk, R_OK) != 0)  logline("sshd: 宿主密钥读不到（%s），启动会失败", hk);
-    if (access(ak, R_OK) != 0)  logline("sshd: 没有 %s（只有公钥认证，没人能登进来）", ak);
     mkdir("/var/agent", 0755);
-    pid_t p = sshd_launch(db, hk, 1);
-    /* -s（禁密码认证）只在编进了密码认证的 dropbear 里存在。arm64 那份是用交叉工具链
-     * 静态编的（交叉 sysroot 没有 libcrypt，只能用 localoptions.h 把密码认证整段编掉，
-     * 于是 dropbear 变成 "Invalid option -s" 当场退出），端口上表现为 Connection reset。
-     * 不猜哪一份支持：先带 -s 起，400ms 内自己退掉就重起一次不带 -s，并在日志里写明。
-     * 没有密码认证的二进制不带 -s 也一样安全（镜像里本来就没有 /etc/shadow）。 */
-    int tries = 0, via_no_s = 0;
-    while (p > 0 && tries < 3) {
-        int st = 0;
-        usleep(200 * 1000); tries++;
-        pid_t w = waitpid(p, &st, WNOHANG);
-        if (w == 0) break;                      /* 还活着：在监听 */
-        logline("sshd: dropbear 带 -s 起不来（status=%d），改不带 -s 重起", st);
-        p = sshd_launch(db, hk, 0);
-        via_no_s = 1;
-        if (p > 0) {
-            usleep(200 * 1000);
-            int st2 = 0;
-            if (waitpid(p, &st2, WNOHANG) == p) { logline("sshd: 不带 -s 也退出了（status=%d）", st2); p = -1; }
-            else logline("sshd: dropbear pid=%d 监听 0.0.0.0:22（该版本无密码认证，无需 -s）", (int)p);
-            break;
-        }
+    sshd_prepare_keys();
+    if (access(ak, R_OK) != 0) logline("sshd: 没有 %s；仅密码登录（root/agentos）", ak);
+    pid_t p = sshd_launch(db, hk);
+    if (p <= 0) { logline("sshd: fork 失败"); return; }
+    usleep(300 * 1000);
+    int st = 0;
+    if (waitpid(p, &st, WNOHANG) == p) {
+        logline("sshd: dropbear 启动后退出 status=%d（看 /var/agent/sshd.log）", st);
+        return;
     }
-    if (p > 0 && !via_no_s) logline("sshd: dropbear pid=%d 监听 0.0.0.0:22（仅公钥认证）", (int)p);
+    logline("sshd: dropbear pid=%d 监听 0.0.0.0:22（密码+公钥）", (int)p);
 }
 
 /* 定时任务到点就真的跑一轮：当成一条用户输入走同一条 dispatch，
@@ -3989,6 +4043,144 @@ static const char *medium_mount(const char *dev)
     return NULL;
 }
 
+/* ---- 安装期 SSH 公钥注入 ------------------------------------------------
+ * 镜像不再预置固定 authorized_keys。安装器在落盘前给一次机会：
+ *   AGO_SSH_KEY=<一行公钥>        （内核参数里带空格不方便，主要用于 shell/测试）
+ *   AGO_SSH_KEY_FILE=<路径>        （安装介质上的文件，适合无人值守）
+ *   AGO_SSH_KEY_URL=<http(s) URL>  （从 URL 下载）
+ *   AGO_SSH_KEY_SKIP=1             （明确跳过）
+ * 交互安装则显示 1=粘贴 / 2=URL / 3=跳过，10 秒不选自动跳过。
+ * 公钥只落到目标盘 p1 的 /agentos-ssh/authorized_keys，首启再复制到
+ * /root/.ssh/authorized_keys；预制的 raw/qcow2 里没有固定公钥。 */
+static void trim_text(char *s)
+{
+    size_t n = strlen(s);
+    while (n && (s[n-1] == '\n' || s[n-1] == '\r' || s[n-1] == ' ' || s[n-1] == '\t')) s[--n] = 0;
+    while (*s == ' ' || *s == '\t') memmove(s, s + 1, strlen(s));
+}
+
+static int looks_like_pubkey(const char *s)
+{
+    if (!s || !*s) return 0;
+    if (strncmp(s, "ssh-", 4) && strncmp(s, "ecdsa-", 6) && strncmp(s, "sk-", 3)) return 0;
+    const char *sp = strchr(s, ' ');
+    return sp && sp[1] && strlen(s) >= 32 && strlen(s) <= 8192;
+}
+
+static char *read_key_text(const char *path)
+{
+    int f = open(path, O_RDONLY);
+    if (f < 0) { logline("装机: SSH 公钥文件 %s 打不开 errno=%d", path, errno); return NULL; }
+    char *b = malloc(8700);
+    if (!b) { close(f); return NULL; }
+    ssize_t n = read(f, b, 8192);
+    close(f);
+    if (n <= 0) { free(b); logline("装机: SSH 公钥文件 %s 为空", path); return NULL; }
+    b[n] = 0;
+    trim_text(b);
+    if (!looks_like_pubkey(b)) { logline("装机: %s 不是合法 SSH 公钥（首行 %.60s）", path, b); free(b); return NULL; }
+    return b;
+}
+
+static char *fetch_key_url(const char *url)
+{
+    if (!url || (strncmp(url, "http://", 7) && strncmp(url, "https://", 8)) || strlen(url) > 2048) {
+        logline("装机: SSH 公钥 URL 不合法（只接受 http/https，长度 <=2048）");
+        return NULL;
+    }
+    const char *curl = "/opt/agentos/bin/curl";
+    if (access(curl, X_OK) != 0) { logline("装机: 缺 %s，无法从 URL 下载公钥", curl); return NULL; }
+    int p[2];
+    if (pipe(p) != 0) return NULL;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(p[0]);
+        dup2(p[1], STDOUT_FILENO);
+        close(p[1]);
+        execl(curl, "curl", "-fsSL", "--max-time", "20", url, (char *)NULL);
+        _exit(127);
+    }
+    close(p[1]);
+    char *b = malloc(8700);
+    ssize_t n = 0;
+    if (b) {
+        while (n < 8192) {
+            ssize_t r = read(p[0], b + n, (size_t)(8192 - n));
+            if (r <= 0) break;
+            n += r;
+        }
+    }
+    close(p[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (!b) return NULL;
+    if (n <= 0) { free(b); logline("装机: URL 下载公钥失败（curl status=%d）", WIFEXITED(st) ? WEXITSTATUS(st) : -1); return NULL; }
+    b[n] = 0;
+    trim_text(b);
+    if (!looks_like_pubkey(b)) { logline("装机: URL 返回的不是合法 SSH 公钥（%.60s）", b); free(b); return NULL; }
+    logline("装机: 已从 URL 取得 SSH 公钥（%zd B）", n);
+    return b;
+}
+
+static int read_line_timeout(char *buf, size_t cap, int secs)
+{
+    struct pollfd pf = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
+    int r = poll(&pf, 1, secs * 1000);
+    if (r <= 0) return 0;
+    if (!fgets(buf, (int)cap, stdin)) return 0;
+    trim_text(buf);
+    return buf[0] != 0;
+}
+
+static char *installer_ssh_key(void)
+{
+    char *k = NULL;
+    const char *env = getenv("AGO_SSH_KEY");
+    if (env && *env) { k = strdup(env); trim_text(k); if (!looks_like_pubkey(k)) { free(k); k = NULL; } }
+    if (!k && getenv("AGO_SSH_KEY_FILE")) k = read_key_text(getenv("AGO_SSH_KEY_FILE"));
+    if (!k && getenv("AGO_SSH_KEY_URL"))  k = fetch_key_url(getenv("AGO_SSH_KEY_URL"));
+    if (k) { logline("装机: SSH 公钥已获取（%zu B），将写入目标盘 p1", strlen(k)); return k; }
+    if (getenv("AGO_SSH_KEY_SKIP")) { logline("装机: AGO_SSH_KEY_SKIP 已设，跳过公钥注入（仅密码登录）"); return NULL; }
+
+    if (!isatty(STDIN_FILENO)) {
+        logline("装机: 非交互终端，跳过 SSH 公钥注入（默认密码登录 root/agentos）");
+        return NULL;
+    }
+
+    printf("\r\nSSH 登录设置（10 秒后自动跳过）\r\n"
+           "  1) 粘贴一行公钥（ssh-ed25519/ssh-rsa/ecdsa-...）\r\n"
+           "  2) 从 http(s) URL 下载公钥\r\n"
+           "  3) 跳过（安装后仅密码登录，root / agentos）\r\n"
+           "选择 [1/2/3]: ");
+    fflush(stdout);
+    char line[64] = "";
+    if (!read_line_timeout(line, sizeof(line), 10)) {
+        logline("装机: 公钥注入等待超时，跳过");
+        return NULL;
+    }
+    if (!strcmp(line, "1")) {
+        printf("粘贴公钥（一行，回车结束）: ");
+        fflush(stdout);
+        char key[8700] = "";
+        if (read_line_timeout(key, sizeof(key), 60) && looks_like_pubkey(key)) {
+            logline("装机: 已读取手输公钥（%zu B）", strlen(key));
+            return strdup(key);
+        }
+        logline("装机: 手输公钥为空或不合法，跳过");
+        return NULL;
+    }
+    if (!strcmp(line, "2")) {
+        printf("公钥 URL（http:// 或 https://）: ");
+        fflush(stdout);
+        char url[2048] = "";
+        if (read_line_timeout(url, sizeof(url), 30)) return fetch_key_url(url);
+        logline("装机: URL 输入为空，跳过");
+        return NULL;
+    }
+    logline("装机: 选择跳过 SSH 公钥注入（仅密码登录 root/agentos）");
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -4412,7 +4604,9 @@ int main(int argc, char **argv)
         }
 
         logline("装机: 目标 %s，资产 %s", tgt ? tgt : "(无)", assets);
-        int rc = tgt ? install_to_disk(tgt, assets) : -1;
+        char *ssh_key = tgt ? installer_ssh_key() : NULL;
+        int rc = tgt ? install_to_disk(tgt, assets, ssh_key) : -1;
+        free(ssh_key);
         logline("装机: %s (rc=%d)", rc == 0 ? "成功" : (rc == 2 ? "跳过（目标盘已装过）" : "失败"), rc);
         if (rc == 2) {
             /* 不擦盘、也不自动重启回介质：真机上那样会"装一次 → 重启 → 再擦一次"死循环。

@@ -234,7 +234,20 @@ MCPG 是 MCP Streamable HTTP 服务，端点规则为
 root 的登录 shell 是 `/opt/agentos/bin/agentos-tui`，它通过 `/var/agent/tui.sock` 连到 PID1
 正在渲染的同一份 `ui_state_t`，所以 SSH 上来看到的是 AgentOS 对话框，不是裸 shell。
 `/etc/shells` 同时登记 `/bin/sh` 和 `/opt/agentos/bin/agentos-tui`，否则 dropbear 会以
-“invalid shell” 直接拒绝 root 公钥登录。
+“invalid shell” 直接拒绝登录。
+
+镜像**不预置固定的客户端公钥**，安装器在写盘前给一次 SSH 公钥设置机会：
+
+- 交互安装显示 `1=粘贴 / 2=URL / 3=跳过`，10 秒不选自动跳过；
+- 无人值守可用内核参数 / 环境变量 `AGO_SSH_KEY_FILE=<介质上的公钥文件>` 或
+  `AGO_SSH_KEY_URL=<http(s) URL>`；`AGO_SSH_KEY_SKIP=1` 明确跳过；
+- 公钥写到目标盘 p1 的 `/agentos-ssh/authorized_keys`，首次启动复制到
+  `/root/.ssh/authorized_keys`（`/root/.ssh` 是指向 `/var/agent/ssh` 的符号链接）；
+- 没有注入公钥时仍可登录：root 默认密码 `agentos`。预制的 `raw/qcow2` 里没有
+  `authorized_keys`，首次登录后请立刻执行 `passwd` 改密。
+
+`authorized_keys` 放在可写数据分区，squashfs 只读也不影响新增公钥；dropbear 以
+“密码 + 公钥”模式监听 22 端口。
 
 终端输入 `/` 会列出内置命令候选，↑/↓ 选择，回车补全、再回车执行；输入 `/ `（斜杠后一个空格）
 则把后面的内容当普通聊天文本，不走命令分发。退格按 UTF-8 码点删除，方向键和退格由

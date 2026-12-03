@@ -121,23 +121,21 @@ else
     echo "!! 缺 $SSH_BIN_DIR/dbclient，远端登录不可用" >&2
 fi
 
-# 2d) SSH 服务端 + 密钥：客户端只能往外连，外面连不进来（第四十八轮账本里记的缺口）。
-#     dropbear 服务端是静态的；主机密钥/授权公钥在构建期生成（squashfs 只读，运行时 -R 生成不了）。
+# 2d) SSH 服务端 + 主机密钥：客户端只能往外连，外面连不进来（第四十八轮账本里记的缺口）。
+#     dropbear 服务端是静态的；主机密钥在构建期生成（squashfs 只读，运行时 -R 生成不了）。
+#     授权公钥不再预置：安装器按用户输入/URL 注入到目标盘 p1，首启复制到
+#     /root/.ssh/authorized_keys；预制的 raw/qcow2 里没有固定公钥。
 SSH_KEYDIR=${SSH_KEYDIR:-/home/user/agentos/keys}
 if [ -x "$SSH_BIN_DIR/dropbear" ]; then
     install -m 755 "$SSH_BIN_DIR/dropbear" "$OUT/bin/dropbear"
     mkdir -p "$OUT/share/ssh"
+    rm -f "$OUT/share/ssh/authorized_keys"   # 旧构建残留也必须清掉，不能再把固定公钥带进镜像
     if [ -f "$SSH_KEYDIR/dropbear_ed25519_host_key" ]; then
         install -m 600 "$SSH_KEYDIR/dropbear_ed25519_host_key" "$OUT/share/ssh/dropbear_ed25519_host_key"
     else
         echo "!! 缺 $SSH_KEYDIR/dropbear_ed25519_host_key（dropbearkey -t ed25519 生成），sshd 起不来" >&2
     fi
-    if [ -f "$SSH_KEYDIR/agentos_ed25519.pub" ]; then
-        install -m 644 "$SSH_KEYDIR/agentos_ed25519.pub" "$OUT/share/ssh/authorized_keys"
-    else
-        echo "!! 缺 $SSH_KEYDIR/agentos_ed25519.pub，镜像里没有授权公钥" >&2
-    fi
-    echo "-- sshd: dropbear $(stat -c%s "$OUT/bin/dropbear") B + hostkey $(stat -c%s "$OUT/share/ssh/dropbear_ed25519_host_key" 2>/dev/null || echo 0) B + authorized_keys $(stat -c%s "$OUT/share/ssh/authorized_keys" 2>/dev/null || echo 0) B"
+    echo "-- sshd: dropbear $(stat -c%s "$OUT/bin/dropbear") B + hostkey $(stat -c%s "$OUT/share/ssh/dropbear_ed25519_host_key" 2>/dev/null || echo 0) B（授权公钥安装时注入）"
 else
     echo "!! 缺 $SSH_BIN_DIR/dropbear（服务端），远端登录不可用" >&2
 fi

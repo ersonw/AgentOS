@@ -19,6 +19,7 @@ if command -v zstd >/dev/null; then INITRD_EXT=zst; else INITRD_EXT=gz; fi
 OUT=${OUT:-$SRC/build/install/initramfs-root.cpio.$INITRD_EXT}
 KREL=${KREL:-6.1.0-50-amd64}
 KMOD=${KMOD:-/home/user/agentos/rootfs-clean/lib/modules}
+KMOD_WANT=${KMOD_WANT:-$SRC/scripts/kmod-want.txt}
 
 AGENT_INIT=${AGENT_INIT:-$SRC/build/agent-init-static}
 [ -x "$AGENT_INIT" ] || { echo "缺 $AGENT_INIT（先 make init）"; exit 1; }
@@ -53,14 +54,14 @@ cmp -s "$AGENT_INIT" "$TINY/init" || { echo "init 与 build 产物不一致"; ex
 echo "[2b/4] SSH/TUI（安装器与 live 也要能开机自启 SSH）"
 # 安装器/live 不 switch_root 到 p2，直接跑 initramfs；早期只把 dropbear 放进 p2，
 # 于是安装阶段日志只有 "sshd: 缺 /opt/agentos/bin/dropbear"，远端进不来。
-# 这里把同一套 dropbear、TUI、主机密钥和授权公钥带进 initramfs，并补齐 dropbear
-# 取用户/家目录/校验 shell 所需的 /etc/passwd、/etc/group、/etc/shells。
+# 这里把同一套 dropbear、TUI、curl（安装器从 URL 下载公钥要用）带进 initramfs，
+# 并补齐 dropbear 取用户/家目录/校验 shell/密码所需的 /etc/passwd、/etc/group、/etc/shadow、/etc/shells。
 PAYLOAD=${PAYLOAD:-$SRC/build/payload}
-for f in dropbear agentos-tui; do
+for f in dropbear agentos-tui curl; do
   if [ -x "$PAYLOAD/bin/$f" ]; then
     sudo install -m 755 "$PAYLOAD/bin/$f" "$TINY/opt/agentos/bin/$f"
   else
-    echo "  ! payload 缺 bin/$f（对应登录能力不可用）"
+    echo "  ! payload 缺 bin/$f（对应能力不可用）"
   fi
 done
 if [ -f "$PAYLOAD/share/ssh/dropbear_ed25519_host_key" ]; then
@@ -68,17 +69,21 @@ if [ -f "$PAYLOAD/share/ssh/dropbear_ed25519_host_key" ]; then
 else
   echo "!! payload 缺 dropbear 主机密钥，initramfs 的 SSH 无法启动" >&2
 fi
-if [ -f "$PAYLOAD/share/ssh/authorized_keys" ]; then
-  sudo install -m 600 "$PAYLOAD/share/ssh/authorized_keys" "$TINY/root/.ssh/authorized_keys"
-else
-  echo "  ! payload 缺 authorized_keys（initramfs 的 SSH 只能连接、无人能登录）"
-fi
+# 安装器不再带固定 authorized_keys；公钥由安装流程写入目标盘 p1。
 printf 'root:x:0:0:root:/root:/opt/agentos/bin/agentos-tui\nagent:x:1000:1000:Agent:/var/agent:/bin/sh\n' | sudo tee "$TINY/etc/passwd" >/dev/null
 printf 'root:x:0:\nagent:x:1000:\n' | sudo tee "$TINY/etc/group" >/dev/null
 printf '/bin/sh\n/opt/agentos/bin/agentos-tui\n' | sudo tee "$TINY/etc/shells" >/dev/null
+ROOT_PW_HASH='$6$agentosagentos$Je1tWzwQYIATbPv4z3NgQVB78fdoY9gJ03hPRTDV4.tIAS9VR5Mh7AsISwe1efRDyGoZVkJFq/hNK5UezYved/'
+printf 'root:%s:0:0:99999:7:::\nagent:!:0:0:99999:7:::\n' "$ROOT_PW_HASH" | sudo tee "$TINY/etc/shadow" >/dev/null
+sudo chmod 600 "$TINY/etc/shadow"
+if [ -f "$PAYLOAD/share/ca-certificates.crt" ]; then
+  sudo mkdir -p "$TINY/etc/ssl/certs"
+  sudo install -m 644 "$PAYLOAD/share/ca-certificates.crt" "$TINY/etc/ssl/certs/ca-certificates.crt"
+fi
 sudo chmod 700 "$TINY/root" "$TINY/root/.ssh"
 echo "  ssh: dropbear $(stat -c%s "$TINY/opt/agentos/bin/dropbear" 2>/dev/null || echo 0) B, " \
      "tui $(stat -c%s "$TINY/opt/agentos/bin/agentos-tui" 2>/dev/null || echo 0) B, " \
+     "curl $(stat -c%s "$TINY/opt/agentos/bin/curl" 2>/dev/null || echo 0) B, " \
      "key $(stat -c%s "$TINY/opt/agentos/share/ssh/dropbear_ed25519_host_key" 2>/dev/null || echo 0) B"
 
 echo "[3/4] 内核模块（依赖按 modules.dep 闭合）"

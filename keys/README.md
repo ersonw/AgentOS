@@ -1,10 +1,14 @@
-# AgentOS SSH 公钥
+# AgentOS SSH 密钥边界
 
-这里只放**公钥** `agentos_ed25519.pub`，用于镜像构建时写入
-`/root/.ssh/authorized_keys`（客户端仍需持有对应私钥才能登录）。
+AgentOS 镜像**不再预置固定的客户端公钥**，所以这个目录不再保存
+`agentos_ed25519.pub` 之类的授权公钥。
 
-私钥 `agentos_ed25519` 与 dropbear 主机私钥
-`dropbear_ed25519_host_key` **不属于仓库、Release 或任何公开资产**：
-一旦公开，任何拿到仓库的人都能以 root 登录所有使用该公钥的 AgentOS
-镜像。CI 如果需要私钥，只能写入 GitHub Actions Secret（加密、不进仓库），
-或改为每个环境单独生成密钥对。
+- 构建期只生成/携带 dropbear **主机密钥**，用于 SSH 服务端身份。
+- 安装器在落盘前询问用户：粘贴一行公钥、从 URL 下载，或跳过。
+- 公钥写到目标盘 p1 的 `/agentos-ssh/authorized_keys`，首次启动复制到
+  `/root/.ssh/authorized_keys`（`/root/.ssh` 指向 `/var/agent/ssh`）。
+- 预制的 `raw/qcow2` 镜像不含 `/root/.ssh/authorized_keys`；没有注入公钥时
+  仍可用默认密码登录：`root / agentos`。首次登录后请立即改密。
+
+私钥 `agentos_ed25519` 与 `dropbear_ed25519_host_key` 只留在构建机本地，
+不属于仓库、Release 或任何公开资产。

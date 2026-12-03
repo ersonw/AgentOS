@@ -19,6 +19,7 @@
 #include <time.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
 #include <linux/fs.h>
 
 #include "install.h"
@@ -88,6 +89,71 @@ static long long copy_at(int fd, const char *path, long long off, const char *wh
     }
     free(buf); close(f);
     return done == sz ? done : -1;
+}
+
+/* 安装器把用户公钥落到目标盘 p1（FAT32 ESP）的 /agentos-ssh/authorized_keys。
+ * 为什么放 p1 而不是 p3：p3 在安装阶段还没有 ext4（首次启动才 mke2fs），
+ * 而 p1 是安装器刚写完、内核能立即挂载的 FAT32；首启再把它复制到
+ * /root/.ssh/authorized_keys（/root/.ssh 已是指向 /var/agent/ssh 的符号链接）。
+ * 这样预制的 raw/qcow2 里没有固定公钥，安装盘才带用户自己的那一把。 */
+static void part1_path(const char *dev, char *out, size_t cap)
+{
+    if (strstr(dev, "nvme") || strstr(dev, "mmcblk"))
+        snprintf(out, cap, "%sp1", dev);
+    else
+        snprintf(out, cap, "%s1", dev);
+}
+
+static int write_boot_ssh_key(const char *dev, const char *keys)
+{
+    if (!keys || !*keys) return 0;
+    char p1[160], mnt[] = "/tmp/agentos-p1";
+    part1_path(dev, p1, sizeof(p1));
+
+    /* BLKRRPART 之后分区节点不一定立刻出现，重试 3 秒；失败就明确报出来。 */
+    for (int i = 0; i < 30; i++) {
+        if (access(p1, F_OK) == 0) break;
+        usleep(100 * 1000);
+    }
+    if (access(p1, F_OK) != 0) {
+        fprintf(stderr, "install: SSH key 注入失败：分区节点 %s 未出现\n", p1);
+        return -1;
+    }
+    mkdir(mnt, 0755);
+    if (mount(p1, mnt, "vfat", 0, "iocharset=utf8") != 0) {
+        fprintf(stderr, "install: SSH key 注入失败：mount %s errno=%d (%s)\n", p1, errno, strerror(errno));
+        return -1;
+    }
+
+    char dir[220], path[260];
+    snprintf(dir, sizeof(dir), "%s/agentos-ssh", mnt);
+    if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "install: SSH key 注入失败：mkdir %s errno=%d\n", dir, errno);
+        umount2(mnt, 0);
+        return -1;
+    }
+    snprintf(path, sizeof(path), "%s/authorized_keys", dir);
+    int f = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (f < 0) {
+        fprintf(stderr, "install: SSH key 注入失败：open %s errno=%d\n", path, errno);
+        umount2(mnt, 0);
+        return -1;
+    }
+    size_t n = strlen(keys);
+    int wr = write_full(f, keys, n, 0);
+    if (wr == 0 && n && keys[n-1] != '\n') wr = write_full(f, "\n", 1, (long long)n);
+    if (wr != 0) {
+        fprintf(stderr, "install: SSH key 注入失败：写 %s 出错\n", path);
+        close(f);
+        umount2(mnt, 0);
+        return -1;
+    }
+    fsync(f);
+    close(f);
+    sync();
+    umount2(mnt, 0);
+    fprintf(stderr, "install: SSH key 注入 ok：%s（%zu B）\n", path, n);
+    return 0;
 }
 
 /* 目标盘上是否已经装过 AgentOS：p2 首扇区 "hsqs" + p3 里 ext4 超级块魔数 0xEF53（偏移 0x438）。
@@ -187,7 +253,7 @@ static int gpt_write_hdr(int fd, struct gpt_hdr *h, int primary)
 }
 
 static int install_gpt(const char *dev, const char *p1, const char *p2,
-                       long long p1sz, long long p2sz)
+                       long long p1sz, long long p2sz, const char *ssh_keys)
 {
     int fd = open(dev, O_RDWR | O_SYNC);
     if (fd < 0) { fprintf(stderr, "install: 打不开 %s: %s\n", dev, strerror(errno)); return -1; }
@@ -312,6 +378,7 @@ static int install_gpt(const char *dev, const char *p1, const char *p2,
     fsync(fd);
     ioctl(fd, BLKFLSBUF, 0);
     ioctl(fd, BLKRRPART, 0);
+    if (ssh_keys && *ssh_keys) write_boot_ssh_key(dev, ssh_keys);
 
     /* ---- 5. 回读校验：GPT 签名 + 头 CRC + 三项几何 + p1/p2 魔数 ---- */
     int bad = 0;
@@ -386,7 +453,7 @@ static int install_gpt(const char *dev, const char *p1, const char *p2,
     return 0;
 }
 
-int install_to_disk(const char *dev, const char *assets)
+int install_to_disk(const char *dev, const char *assets, const char *ssh_keys)
 {
     char p1[512], p2[512], bp[512], ci[512];
     snprintf(p1, sizeof(p1), "%s/p1.img", assets);
@@ -404,7 +471,7 @@ int install_to_disk(const char *dev, const char *assets)
      * 没有 → GPT/ESP 路径（aarch64，固件只认 ESP 里的 BOOTAA64.EFI） */
     if (cisz <= 0 || bpsz != (long long)SECTOR) {
         fprintf(stderr, "install: 没有 boot.img/core.img，按 GPT+ESP 写入（arm64 形态）\n");
-        return install_gpt(dev, p1, p2, p1sz, p2sz);
+        return install_gpt(dev, p1, p2, p1sz, p2sz, ssh_keys);
     }
     unsigned p1sec = (unsigned)((p1sz + SECTOR - 1) / SECTOR);
     unsigned p2start = (PART_START + p1sec + ALIGN_SECT - 1) / ALIGN_SECT * ALIGN_SECT;
@@ -534,6 +601,7 @@ int install_to_disk(const char *dev, const char *assets)
     fsync(fd);
     ioctl(fd, BLKFLSBUF, 0);
     ioctl(fd, BLKRRPART, 0);      /* 让内核重读分区表：/dev/vda1、/dev/vda2 立刻出现 */
+    if (ssh_keys && *ssh_keys) write_boot_ssh_key(dev, ssh_keys);
 
     /* ---- 4. 回读校验 ---- */
     unsigned char chk[SECTOR];

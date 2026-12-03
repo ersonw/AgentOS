@@ -91,18 +91,19 @@ printf 'root:x:0:0:root:/root:/opt/agentos/bin/agentos-tui\nagent:x:1000:1000:Ag
 printf '/bin/sh\n/opt/agentos/bin/agentos-tui\n' | sudo tee "$ROOT/etc/shells" >/dev/null
 printf 'root:x:0:\nagent:x:1000:\n' | sudo tee "$ROOT/etc/group" >/dev/null
 printf 'agentos\n' | sudo tee "$ROOT/etc/hostname" >/dev/null
-sudo mkdir -p "$ROOT/root" "$ROOT/var/agent"
-sudo chmod 700 "$ROOT/root"
-# /root/.ssh/authorized_keys：dropbear 只认 $HOME/.ssh/authorized_keys，而切换根之后 HOME=/root。
-# 只读 squashfs 里放好即可（不再需要运行时拷贝）：权限 600 属 root。
-if [ -f "$PAYLOAD/share/ssh/authorized_keys" ]; then
-  sudo mkdir -p "$ROOT/root/.ssh"
-  sudo install -m 600 "$PAYLOAD/share/ssh/authorized_keys" "$ROOT/root/.ssh/authorized_keys"
-  echo "  /root/.ssh/authorized_keys: $(wc -l < "$PAYLOAD/share/ssh/authorized_keys") 个公钥"
-else
-  echo "!! payload 里没有 authorized_keys，sshd 无人能登" >&2
-fi
-echo "  /etc/passwd: root(0) + agent(1000)，/etc/group 同名组"
+sudo mkdir -p "$ROOT/root" "$ROOT/var/agent" "$ROOT/var/agent/ssh"
+sudo chmod 700 "$ROOT/root" "$ROOT/var/agent/ssh"
+# /root/.ssh 指向 p3 上的 /var/agent/ssh：squashfs 只读，但 dropbear 仍按
+# $HOME/.ssh/authorized_keys 查找；安装器注入的公钥首启落到这里。
+sudo rm -rf "$ROOT/root/.ssh"
+sudo ln -s /var/agent/ssh "$ROOT/root/.ssh"
+# 密码登录默认开启：root / agentos。哈希是 SHA-512 crypt，x86 与 aarch64 的
+# libcrypt 都支持；首次登录后应立刻 passwd 改密。镜像里不再预置固定公钥。
+ROOT_PW_HASH='$6$agentosagentos$Je1tWzwQYIATbPv4z3NgQVB78fdoY9gJ03hPRTDV4.tIAS9VR5Mh7AsISwe1efRDyGoZVkJFq/hNK5UezYved/'
+printf 'root:%s:0:0:99999:7:::\nagent:!:0:0:99999:7:::\n' "$ROOT_PW_HASH" | sudo tee "$ROOT/etc/shadow" >/dev/null
+sudo chmod 600 "$ROOT/etc/shadow"
+echo "  /etc/shadow: root 默认密码 agentos（仅密码+公钥登录，无固定 authorized_keys）"
+echo "  /root/.ssh -> /var/agent/ssh（安装器公钥首启落这里）"
 
 # ssh/scp 必须在 /bin 里也有名字：远端 exec 走的是 /bin/sh，PATH 只有 /bin:/sbin 时
 # 宿主 `scp -O` 会在 guest 侧找 `scp`（实测 "sh: scp: not found / lost connection"），
@@ -175,18 +176,18 @@ fi
 mkdir -p "$(dirname "$OUT")"
 rm -f "$OUT"
 # 必须 sudo：/root 是 0700 root-owned，非 root 跑 mksquashfs 读不进去 —— 实测它**静默跳过**
-# 整个 /root（exit 0、无告警），装好后 sshd 只会说"没有 authorized_keys，没人能登进来"（E145）。
+# 整个 /root（exit 0、无告警），装好后 sshd 的密钥路径就整个消失（E145）。
 sudo mksquashfs "$ROOT" "$OUT" -noappend -comp gzip -b 131072 -no-progress >/dev/null
 sudo chown "$(id -u):$(id -g)" "$OUT"
-# 装配校验：镜像里必须有 PID1、引擎、公钥，缺任何一个都当场失败，别等到开机才发现
+# 装配校验：镜像里必须有 PID1、引擎、密码库，缺任何一个都当场失败，别等到开机才发现
 # 清单先落到文件里：`unsquashfs -l | grep -q` 在 set -o pipefail 下会被 SIGPIPE 判成失败
 # （grep -q 命中即退出 → 上游 SIGPIPE → 整条管道非 0），实测会让"装配校验"误报缺 agent-init。
 SLIST=/tmp/.ago-sqlist
 unsquashfs -l "$OUT" > "$SLIST"
-for chk in opt/agentos/bin/agent-init opt/agentos/bin/llama-server root/.ssh/authorized_keys; do
+for chk in opt/agentos/bin/agent-init opt/agentos/bin/llama-server etc/shadow; do
   grep -q "squashfs-root/$chk" "$SLIST" || { echo "!! p2.img 缺 /$chk（mksquashfs 权限问题？）" >&2; exit 1; }
 done
-echo "  装配校验 ok：/init、llama-server、/root/.ssh/authorized_keys 都在镜像里"
+echo "  装配校验 ok：/init、llama-server、/etc/shadow 都在镜像里（无固定 authorized_keys）"
 # 补齐到 1MB 整数倍：squashfs 只按 bytes_used 读数据，尾部填充无副作用；
 # 而分区大小由镜像文件长度算出来，两边都对齐 1MB 才不会出现"镜像比分区大 4KB"→mount EINVAL（账本 E51）
 SZ=$(stat -c%s "$OUT"); PAD=$(( (SZ + 1048576 - 1) / 1048576 * 1048576 ))
