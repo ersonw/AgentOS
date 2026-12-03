@@ -333,6 +333,19 @@ static int get_key(const prov_t *p, char *out, size_t cap)
     return out[0] ? 0 : -1;
 }
 
+/* 推理增量落盘：PID1 的 UI 线程轮询这个文件，SSE 每来一段就重绘一次。
+ * 只给子进程设了 AGO_ASK_LIVE；同步调用（/provider 测试）没有这个变量，不写文件。 */
+static void live_think_write(const char *text)
+{
+    const char *p = getenv("AGO_ASK_LIVE");
+    if (!p || !*p || !text || !*text) return;
+    FILE *f = fopen(p, "w");
+    if (!f) return;
+    fwrite(text, 1, strlen(text), f);
+    fflush(f);
+    fclose(f);
+}
+
 int remote_ask(const char *prompt, int n_predict, char *out, size_t cap, long timeout_ms)
 {
     if (g_cur < 0) return 0;
@@ -418,19 +431,31 @@ int remote_ask(const char *prompt, int n_predict, char *out, size_t cap, long ti
     char line[2048];
     int hits_total = 0;
     int think_total = 0;
+    int reason_dirty = 0;
+    uint64_t last_live = 0;
     while (fgets(line, sizeof(line), pf) && used < sizeof(resp) - 2048) {
         if (strncmp(line, "data:", 5) == 0 || strstr(line, "\"delta\"") || strstr(line, "content_block_delta")) {
             int hits = 0; size_t before = strlen(resp);
             sse_collect(line, resp, sizeof(resp), &hits);
             used = strlen(resp);
             hits_total += hits;
+            size_t rbefore = strlen(g_reason);
             { int th = 0; sse_collect_think(line, g_reason, sizeof(g_reason), &th); think_total += th; }
+            if (strlen(g_reason) != rbefore) {
+                reason_dirty = 1;
+                uint64_t now = ETICK();
+                if (now - last_live >= 100) {
+                    live_think_write(g_reason);
+                    last_live = now;
+                }
+            }
             (void)before;
         } else if (strstr(line, "\"error\"")) {
             snprintf(resp, sizeof(resp), "%s", line);      /* 错误原话留证 */
         }
         if (strstr(line, "[DONE]") || strstr(line, "message_stop")) break;
     }
+    if (reason_dirty) live_think_write(g_reason);
     int rc = pclose(pf);
     unlink(bpath);
     char em[200] = "";

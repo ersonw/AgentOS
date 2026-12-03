@@ -30,6 +30,7 @@ void ui_init(ui_state_t *s) { memset(s, 0, sizeof(*s)); }
  * /var/agent/hist.log（ext4，跨重启在），启动时读回最后若干条。 */
 static char g_store[256];
 static int  g_loading;
+static int  g_transient;
 
 void ui_hist_set_store(const char *path)
 {
@@ -111,6 +112,8 @@ size_t ui_capture_end(void)
     return n;
 }
 
+void ui_hist_set_transient(int on) { g_transient = on ? 1 : 0; }
+
 void ui_hist_add(ui_state_t *s, const char *text, uint32_t color)
 {
     if (g_cap_out && g_cap_cap) {
@@ -132,7 +135,8 @@ void ui_hist_add(ui_state_t *s, const char *text, uint32_t color)
     snprintf(s->hist.text[i], sizeof(s->hist.text[i]), "%s", text);
     s->hist.color[i] = color;
     s->hist.scroll = 0;
-    hist_store_append(&s->hist);
+    s->hist.rev++;
+    if (!g_transient) hist_store_append(&s->hist);
 }
 
 void ui_set_status(ui_state_t *s, const char *fmt, ...)

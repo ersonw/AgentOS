@@ -13,6 +13,7 @@ typedef struct {
     uint32_t color[UI_MAXHIST];
     int n;
     int scroll;          /* 行偏移 */
+    unsigned long rev;   /* 内容版本：流式重画同一行号时 TUI 也必须重绘 */
 } ui_hist_t;
 
 typedef struct {
@@ -42,6 +43,8 @@ typedef struct {
 
 void ui_init(ui_state_t *s);
 void ui_hist_add(ui_state_t *s, const char *text, uint32_t color);
+/* 流式推理的临时重画：只进内存，不写 /var/agent/hist.log，避免每 100 ms 一次 fsync。 */
+void ui_hist_set_transient(int on);
 void ui_set_status(ui_state_t *s, const char *fmt, ...);
 
 /* 第八十八轮：对话历史跨重启保留。set_store 给出落盘文件（/var/agent 可写时才设）；

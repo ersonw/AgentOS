@@ -960,8 +960,10 @@ int engine_ask_start(eng_proc_t *ep, const char *model, const char *prompt,
     job->pid = -1;
     snprintf(job->outpath, sizeof(job->outpath), "/tmp/.ask.%ld.out", (long)getpid());
     snprintf(job->thinkpath, sizeof(job->thinkpath), "%s.think", job->outpath);
+    snprintf(job->livepath, sizeof(job->livepath), "%s.live.think", job->outpath);
     unlink(job->outpath);
     unlink(job->thinkpath);
+    unlink(job->livepath);
     int fd = open(job->outpath, O_CREAT | O_TRUNC | O_WRONLY, 0600);
     if (fd < 0) { log_eng("ask 临时文件打不开 errno=%d", errno); return -1; }
     close(fd);
@@ -977,6 +979,7 @@ int engine_ask_start(eng_proc_t *ep, const char *model, const char *prompt,
             char pp[160];
             snprintf(pp, sizeof(pp), "%s.prog", job->outpath);
             setenv("AGO_ASK_PROG", pp, 1);
+            setenv("AGO_ASK_LIVE", job->livepath, 1);
         }
         if (buf) n = engine_ask(ep, model, prompt, n_predict, threads, buf, 8192, timeout_ms);
         const char *rr = engine_last_reasoning();
@@ -1032,6 +1035,7 @@ int engine_ask_poll(ask_job_t *job, char *out, size_t cap)
         unlink(pp);
     }
     unlink(job->outpath);
+    unlink(job->livepath);
     if (got == 0 && !WIFEXITED(st)) log_eng("ask 子进程异常退出 status=%d", st);
     return 1;
 }
@@ -1061,4 +1065,5 @@ void engine_ask_cancel(ask_job_t *job)
     job->pid = -1;
     unlink(job->outpath);
     unlink(job->thinkpath);
+    unlink(job->livepath);
 }

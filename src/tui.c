@@ -147,10 +147,20 @@ static void tui_send_screen(ui_state_t *s)
     char buf[32768];
     tui_screen(s, buf, sizeof(buf));
     size_t n = strlen(buf), off = 0;
+    int waits = 0;
     while (off < n) {
         ssize_t w = write(g_conn, buf + off, n - off);
-        if (w <= 0) { if (errno == EINTR) continue; close(g_conn); g_conn = -1; return; }
-        off += (size_t)w;
+        if (w > 0) { off += (size_t)w; waits = 0; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            /* 非阻塞 socket 发送缓冲满时不能直接 close：流式推理每 150 ms
+             * 重绘一次整屏，客户端稍慢就会 EAGAIN，旧代码会把 SSH 会话断掉。 */
+            if (++waits > 20) { close(g_conn); g_conn = -1; return; }
+            struct pollfd pfd = { .fd = g_conn, .events = POLLOUT };
+            poll(&pfd, 1, 50);
+            continue;
+        }
+        close(g_conn); g_conn = -1; return;
     }
 }
 
@@ -192,7 +202,7 @@ static void tui_del_char(void)
 static void tui_maybe_redraw(ui_state_t *s)
 {
     if (g_conn < 0) return;
-    unsigned long sig = (unsigned long)s->hist.n * 131 + (s->busy ? 7 : 0) + (unsigned long)s->status[0];
+    unsigned long sig = s->hist.rev * 131 + (unsigned long)s->hist.n * 7 + (s->busy ? 3 : 0) + (unsigned long)s->status[0];
     if (g_dirty || sig != g_sig) { g_sig = sig; g_dirty = 0; tui_send_screen(s); }
 }
 

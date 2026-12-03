@@ -2705,6 +2705,12 @@ static int main_tool_answer_wants_run(const char *ans)
 
 static ask_job_t g_ask;
 static int  g_ask_busy = 0;
+/* 远端推理增量的显示基线：流式期间反复从 hist[base] 重画整段推理，
+ * 避免每个 SSE 片段都追加一行、最后收尾时又重复一遍。 */
+static int  g_live_base = -1;
+static uint64_t g_live_last_draw = 0;
+static char g_live_text[8192];
+static size_t g_live_len = 0;
 
 /* 第六十七轮：装载任务的结构。engine_load_begin 只 fork 不等待，主循环每轮 poll 一次；
  * 装载过程中 Ctrl+C 直接 SIGTERM 掉自己 fork 的 llama-server。
@@ -2801,10 +2807,52 @@ static int ask_poll_ui(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
     }
     static char A[8192];
     char R[8192];
+    int live_drawn = 0;
+    /* 远端 reasoning 是边收边写的；本地引擎没有这个文件。
+     * 每次从基线重画整段，而不是追加片段，收尾时才能用最终文本干净替换。 */
+    if (g_ask.livepath[0]) {
+        char LR[8192];
+        FILE *lf = fopen(g_ask.livepath, "r");
+        if (lf) {
+            size_t ln = fread(LR, 1, sizeof(LR) - 1, lf);
+            fclose(lf);
+            LR[ln] = 0;
+            if (ln > 0) {
+                if (g_live_base < 0) {
+                    g_live_base = s->hist.n;
+                    g_live_last_draw = 0;
+                    g_live_len = 0;
+                    g_live_text[0] = 0;
+                }
+                if (ln != g_live_len || memcmp(LR, g_live_text, ln) != 0) {
+                    memcpy(g_live_text, LR, ln);
+                    g_live_text[ln] = 0;
+                    g_live_len = ln;
+                    if (s->hist.n < g_live_base) g_live_base = s->hist.n;
+                    s->hist.n = g_live_base;
+                    ui_hist_set_transient(1);
+                    render_reasoning(s, LR);
+                    ui_hist_set_transient(0);
+                    long now = (long)ETICK();
+                    if (now - (long)g_live_last_draw >= 150) {
+                        g_live_last_draw = (uint64_t)now;
+                        ui_set_status(s, "思考中…（推理增量，Ctrl+C 中断）");
+                        if (have_font) ui_render(fb, tx, s);
+                    }
+                    live_drawn = 1;
+                }
+            }
+        }
+    }
     int r = engine_ask_poll(&g_ask, A, sizeof(A));
-    if (r == 0) return 0;
+    if (r == 0) return live_drawn;
     long dt = (long)ETICK() - g_ask.t0;
     g_ask_busy = 0;
+    /* 去掉流式期间的临时重画，下面用最终推理原文重画一次。 */
+    if (g_live_base >= 0 && s->hist.n > g_live_base) s->hist.n = g_live_base;
+    g_live_base = -1;
+    g_live_len = 0;
+    g_live_text[0] = 0;
     if (engine_ask_take_reasoning(&g_ask, R, sizeof(R))) render_reasoning(s, R);
     if (g_ask.pps > 0)   s->tok_s = (float)g_ask.pps;        /* 引擎自报 decode 速度，不是估算 */
     if (g_ask.ctx_tokens > 0) s->ctx_used = (int)g_ask.ctx_tokens;
