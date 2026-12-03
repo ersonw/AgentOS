@@ -1994,14 +1994,57 @@ static int main_tool_wants_root(void)
             strstr(q, "第一条") || strstr(q, "第一"));
 }
 
+/* 问“根目录有多少条目”时，1.5B 会自己给 `ls / | head -n 3`（r114a 实测），
+ * 这时只拿回前三行，既不知道总数，也会把“已知信息：bin”当终答。计数必须
+ * 从完整 `ls /` 结果里算，所以执行前把只用于截行的 `| head` 去掉；只对
+ * 精确的根目录列表生效，`ls /bin`、`ls /tmp | head` 等不改。 */
+static int main_tool_wants_ls_count(void)
+{
+    const char *q = g_mt.base;
+    return strcasestr(q, "how many entries") ||
+           strcasestr(q, "number of entries") ||
+           strcasestr(q, "count entries") ||
+           strcasestr(q, "how many files") ||
+           strcasestr(q, "how many directories") ||
+           strcasestr(q, "how many items") ||
+           strstr(q, "多少个条目") || strstr(q, "多少条目") ||
+           strstr(q, "几个条目") || strstr(q, "多少个文件");
+}
+
+static void main_tool_normalize_ls(const char *in, char *out, size_t cap)
+{
+    out[0] = 0;
+    if (!in || !*in) return;
+    const char *rest = NULL;
+    const char *base = NULL;
+    if (!strncmp(in, "ls -l /", 7)) {
+        /* 计数问题不能靠长格式：`ls -l /` 的 600 字节输出先被截断，r114c
+         * 实测只能数到 9 条，而实际根目录是 15 条。计数时改跑紧凑 `ls /`。 */
+        base = main_tool_wants_ls_count() ? "ls /" : "ls -l /";
+        rest = in + 7;
+    }
+    else if (!strncmp(in, "ls /", 4)) { base = "ls /"; rest = in + 4; }
+    if (base) {
+        while (*rest == ' ' || *rest == '\t') rest++;
+        if (!*rest || *rest == '|') {
+            snprintf(out, cap, "%s", base);
+            return;
+        }
+    }
+    snprintf(out, cap, "%s", in);
+}
+
 static void main_tool_make_ls_answer(const char *cmd, const char *out)
 {
-    if (!cmd || !out || !*out || !main_tool_wants_root()) return;
+    if (!cmd || !out || !*out) return;
     int longfmt = !strcmp(cmd, "ls -l /");
     if (!longfmt && strcmp(cmd, "ls /")) return;
+    if (!main_tool_wants_root() && !main_tool_wants_ls_count()) return;
 
     char buf[MAIN_TOOL_OUT];
     snprintf(buf, sizeof(buf), "%s", out);
+    char names[3][80];
+    int n_names = 0, count = 0;
     char *save = NULL;
     char *line = strtok_r(buf, "\n", &save);
     while (line) {
@@ -2026,16 +2069,34 @@ static void main_tool_make_ls_answer(const char *cmd, const char *out)
             for (int k = 1; k < nt; k++)
                 if (!strcmp(tok[k], "->") && k > 0) { nm = tok[k - 1]; break; }
         }
-        if (!nm || !*nm) return;
-        char add[160];
-        snprintf(add, sizeof(add), "根目录第一个条目：%s。", nm);
-        size_t used = strlen(g_mt.final_text);
-        if (used + strlen(add) + 1 >= sizeof(g_mt.final_text)) return;
-        snprintf(g_mt.final_text + used, sizeof(g_mt.final_text) - used, "%s", add);
-        g_mt.fact_root = 1;
-        logline("main tool %s -> deterministic answer root=%s", cmd, nm);
-        return;
+        if (!nm || !*nm) { line = strtok_r(NULL, "\n", &save); continue; }
+        count++;
+        if (n_names < 3) {
+            snprintf(names[n_names], sizeof(names[n_names]), "%s", nm);
+            n_names++;
+        }
+        line = strtok_r(NULL, "\n", &save);
     }
+    if (count <= 0) return;
+
+    char add[320];
+    if (main_tool_wants_ls_count()) {
+        if (n_names >= 3)
+            snprintf(add, sizeof(add), "根目录共 %d 个条目，前三个：%s、%s、%s。",
+                     count, names[0], names[1], names[2]);
+        else if (n_names == 2)
+            snprintf(add, sizeof(add), "根目录共 %d 个条目，前两个：%s、%s。",
+                     count, names[0], names[1]);
+        else
+            snprintf(add, sizeof(add), "根目录共 %d 个条目：%s。", count, names[0]);
+    } else {
+        snprintf(add, sizeof(add), "根目录第一个条目：%s。", names[0]);
+    }
+    size_t used = strlen(g_mt.final_text);
+    if (used + strlen(add) + 1 >= sizeof(g_mt.final_text)) return;
+    snprintf(g_mt.final_text + used, sizeof(g_mt.final_text) - used, "%s", add);
+    g_mt.fact_root = 1;
+    logline("main tool %s -> deterministic answer count=%d root=%s", cmd, count, names[0]);
 }
 
 /* df -h / 的表格列语义固定：Filesystem Size Used Avail Use% Mounted on。
@@ -2142,10 +2203,14 @@ static int main_tool_run(ui_state_t *s, const char *ans)
     for (int i = 0; i < nc; i++) {
         if (strlen(g_mt.ctx) + 400 >= sizeof(g_mt.ctx)) break;
         char line[420];
+        char exec_cmd[300];
+        main_tool_normalize_ls(cmds[i], exec_cmd, sizeof(exec_cmd));
+        if (strcmp(cmds[i], exec_cmd))
+            logline("main tool normalize %s -> %s", cmds[i], exec_cmd);
 
         int seen = 0;
         for (int d = 0; d < g_mt.ndone; d++)
-            if (!strcmp(g_mt.done[d], cmds[i])) { seen = 1; break; }
+            if (!strcmp(g_mt.done[d], exec_cmd)) { seen = 1; break; }
         /* 已经产出确定性终答后，模型还可能在同一条答复里继续编后续 RUN
          * （r113b 的 `3 builtin commands`、`/etc is the first root entry`）。
          * 只允许继续执行“本题还需要、且能补确定性事实”的那一条；其余一律
@@ -2153,8 +2218,8 @@ static int main_tool_run(ui_state_t *s, const char *ans)
         if (g_mt.final_text[0]) {
             int need_s = main_tool_wants_skills() && !g_mt.fact_skills;
             int need_r = main_tool_wants_root() && !g_mt.fact_root;
-            int allow = (need_s && !strcmp(cmds[i], "/skill list")) ||
-                        (need_r && (!strcmp(cmds[i], "ls -l /") || !strcmp(cmds[i], "ls /")));
+            int allow = (need_s && !strcmp(exec_cmd, "/skill list")) ||
+                        (need_r && (!strcmp(exec_cmd, "ls -l /") || !strcmp(exec_cmd, "ls /")));
             if (!allow || seen) {
                 snprintf(line, sizeof(line), "AI> 工具跳过（已有确定性终答）：%.220s", cmds[i]);
                 ui_hist_add(s, line, C_DIM);
@@ -2167,7 +2232,7 @@ static int main_tool_run(ui_state_t *s, const char *ans)
             snprintf(line, sizeof(line), "AI> 工具跳过（已执行过）：%.220s", cmds[i]);
             ui_hist_add(s, line, C_DIM);
             snprintf(g_mt.ctx + strlen(g_mt.ctx), sizeof(g_mt.ctx) - strlen(g_mt.ctx),
-                     "[工具] $ %s\n（此前已执行，结果见上方；不要重复）\n", cmds[i]);
+                     "[工具] $ %s\n（此前已执行，结果见上方；不要重复）\n", exec_cmd);
             logline("main agent RUN %s skipped=dup", cmds[i]);
             dup++;
             continue;
@@ -2178,7 +2243,7 @@ static int main_tool_run(ui_state_t *s, const char *ans)
 
         char out[MAIN_TOOL_OUT]; out[0] = 0;
         long ms = 0; int trunc = 0, internal = 0;
-        int rc = agent_exec_one(s, cmds[i], out, sizeof(out), 60000, &ms, &trunc, &internal);
+        int rc = agent_exec_one(s, exec_cmd, out, sizeof(out), 60000, &ms, &trunc, &internal);
         /* 中文命令输出可能被工具/捕获缓冲按字节截断；先按码点修尾，再交给
          * 摘要、上下文和下一次模型请求。r112b 的 /agent status 就是在这里
          * 把“线程 4，历史…”切成了半截，第二轮 prompt 被 llama-server 400。 */
@@ -2206,19 +2271,19 @@ static int main_tool_run(ui_state_t *s, const char *ans)
          * 但只留第一行会把 df -h 第二行的使用率、ls 的其余目录全部丢掉，
          * 1.5B 只能重复执行同一条命令。现在保留前 10 行/360 字节，
          * 系统信息三件套仍按首行解析，其他工具也能读到正文。 */
-        main_tool_digest_add(cmds[i], out);
-        if (nc == 1 && rc == 0 && !strcmp(cmds[i], "df -h /"))
+        main_tool_digest_add(exec_cmd, out);
+        if (nc == 1 && rc == 0 && !strcmp(exec_cmd, "df -h /"))
             main_tool_make_df_answer(out);
-        else if (nc == 1 && rc == 0 && !strcmp(cmds[i], "free -m"))
+        else if (nc == 1 && rc == 0 && !strcmp(exec_cmd, "free -m"))
             main_tool_make_free_answer(out);
         else if (rc == 0 && main_tool_wants_ip() &&
-                 (!strcmp(cmds[i], "ip addr") || !strcmp(cmds[i], "ip addr show")))
+                 (!strcmp(exec_cmd, "ip addr") || !strcmp(exec_cmd, "ip addr show")))
             main_tool_make_ip_answer(out);
-        else if (rc == 0 && !strcmp(cmds[i], "/skill list"))
+        else if (rc == 0 && !strcmp(exec_cmd, "/skill list"))
             main_tool_make_skills_answer(out);
-        else if (rc == 0 && (!strcmp(cmds[i], "ls -l /") || !strcmp(cmds[i], "ls /")))
-            main_tool_make_ls_answer(cmds[i], out);
-        else if (rc == 0 && !strcmp(cmds[i], "/agent status"))
+        else if (rc == 0 && (!strcmp(exec_cmd, "ls -l /") || !strcmp(exec_cmd, "ls /")))
+            main_tool_make_ls_answer(exec_cmd, out);
+        else if (rc == 0 && !strcmp(exec_cmd, "/agent status"))
             main_tool_make_agent_answer(out);
 
         /* 按码点截断：旧代码用 %.*s 硬切 300 字节，中文会在中间断成半截；
@@ -2226,12 +2291,12 @@ static int main_tool_run(ui_state_t *s, const char *ans)
         size_t on = utf8_prefix_len(out, (size_t)MAIN_TOOL_OUT / 2);
         snprintf(g_mt.ctx + strlen(g_mt.ctx), sizeof(g_mt.ctx) - strlen(g_mt.ctx),
                  "[工具 #%d] $ %s\n退出码=%d 耗时=%ldms%s\n%.*s\n",
-                 ++g_mt.tools, cmds[i], rc, ms, trunc ? "（输出已截断）" : "",
+                 ++g_mt.tools, exec_cmd, rc, ms, trunc ? "（输出已截断）" : "",
                  (int)on, out);
         if (g_mt.ndone < (int)(sizeof(g_mt.done) / sizeof(g_mt.done[0])))
-            snprintf(g_mt.done[g_mt.ndone++], sizeof(g_mt.done[0]), "%s", cmds[i]);
-        logline("main agent RUN %s rc=%d %ldms internal=%d out=%.100s",
-                cmds[i], rc, ms, internal, first);
+            snprintf(g_mt.done[g_mt.ndone++], sizeof(g_mt.done[0]), "%s", exec_cmd);
+        logline("main agent RUN %s rc=%d %ldms internal=%d exec=%s out=%.100s",
+                cmds[i], rc, ms, internal, exec_cmd, first);
         ran++;
         /* 单工具已产出确定性事实时，模型后面凭猜测补出的 RUN 不必执行；
          * 但模型一次明确给出多条（例如 /skill list + ls -l /）时不能在这里
