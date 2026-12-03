@@ -23,6 +23,21 @@ KERNEL=${KERNEL:-/home/user/agentos/rootfs/boot/vmlinuz-$KREL_DEF}
 INITRD=${INITRD:-$(ls $SRC/build/install/initramfs-root.cpio.zst 2>/dev/null || echo $SRC/build/install/initramfs-root.cpio.gz)}   # 磁盘形态只放引导件（05c），不再塞模型
 OUTDIR=${OUTDIR:-$SRC/build/install}
 P1_MB=${P1_MB:-64}           # 只放引导件：内核 8MB + initrd 十几 MB + GRUB 模块；系统本体在 p2（09）
+# E308：zstd initrd 约 26MB 时 64MB 够；gzip fallback 约 48MB，再加内核 8MB 与
+# x86 GRUB 两套模块 15MB 就超过 64MB（mcopy 直接 "Disk full"）。按实际资产给 p1 一个
+# 下限，显式更大的 P1_MB 仍然优先；安装器的 p1/p2 几何是从 p1.img 实测大小算的，不写死。
+KERNEL_MB=$(( ($(stat -c%s "$KERNEL") + 1048575) / 1048576 ))
+INITRD_MB=$(( ($(stat -c%s "$INITRD") + 1048575) / 1048576 ))
+GRUB_MB=0
+for d in "/usr/lib/grub/$EFI_FMT"; do
+  [ -d "$d" ] && GRUB_MB=$((GRUB_MB + $(du -sm "$d" | cut -f1)))
+done
+[ "$ARCH" = x86_64 ] && GRUB_MB=$((GRUB_MB + $(du -sm /usr/lib/grub/i386-pc | cut -f1)))
+P1_NEED=$((KERNEL_MB + INITRD_MB + GRUB_MB + 8))
+if [ "$P1_MB" -lt "$P1_NEED" ]; then
+  echo "  p1 自动放大：${P1_MB}MB -> ${P1_NEED}MB（kernel ${KERNEL_MB} + initrd ${INITRD_MB} + GRUB ${GRUB_MB} + 8 余量）"
+  P1_MB=$P1_NEED
+fi
 WORK=/tmp/ago-inst
 
 for b in grub-mkimage mkfs.vfat mcopy; do command -v $b >/dev/null || { echo "缺 $b"; exit 1; }; done

@@ -73,7 +73,7 @@ jobs:
           bash scripts/05c-root-initrd.sh
           bash scripts/09-rootfs-squashfs.sh
           bash scripts/08-install-assets.sh
-          INITRD=build/install/initramfs-root.cpio.gz OUT=build/agentos-install2.iso DEFAULT=3 bash scripts/07-iso.sh
+          OUT=build/agentos-install2.iso DEFAULT=3 bash scripts/07-iso.sh
 
       - name: 装机并产出 raw.img / qcow2
         run: bash scripts/ci-install-image.sh
@@ -172,8 +172,7 @@ jobs:
             EXPECT_ARCH=aarch64 bash scripts/05c-root-initrd.sh
           bash scripts/09-rootfs-squashfs.sh
           ARCH=aarch64 bash scripts/08-install-assets.sh
-          ARCH=aarch64 INITRD=build/install/initramfs-root.cpio.gz \
-            OUT=build/agentos-arm64.iso DEFAULT=3 bash scripts/07-iso.sh
+          ARCH=aarch64 OUT=build/agentos-arm64.iso DEFAULT=3 bash scripts/07-iso.sh
 
       - name: 命名与摘要（arm64）
         run: |

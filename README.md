@@ -159,9 +159,10 @@ x86 安装 ISO 默认进 GRUB 安装菜单；arm64 介质带 `startup.nsh` 兜�
 ```bash
 bash scripts/ci-inputs.sh
 make init
-bash scripts/05c-root-initrd.sh && bash scripts/06-payload.sh
+bash scripts/06-payload.sh  # build/payload = 安装后的 /opt/agentos（bin + lib/backends + share）
+bash scripts/05c-root-initrd.sh  # 必须在 06 之后：initrd 要装 TUI/dropbear/curl
 bash scripts/09-rootfs-squashfs.sh && bash scripts/08-install-assets.sh
-INITRD=build/install/initramfs-root.cpio.gz OUT=build/agentos-install2.iso DEFAULT=3 bash scripts/07-iso.sh
+OUT=build/agentos-install2.iso DEFAULT=3 bash scripts/07-iso.sh  # 07 自动取 05c 刚生成的 zst/gz
 bash scripts/ci-install-image.sh      # -> build/release/{agentos-raw.img, agentos.qcow2}
 ```
 
@@ -297,6 +298,20 @@ E307 修复“一条历史比历史区高时顶穿窗口”。旧代码在单条
 （提示 + 末尾 1 行）；8 行打开命令候选条时历史区让位，候选条优先，整屏仍严格 8 行；
 24 行/40 行分别严格 24/40 行。12 行短历史仍严格 12 行/6 条
 （`AI> 25..30`），24 行滚轮仍是 `13..30 → 4..21 → 13..30`，输入行保持 `你> `。
+
+E308 修复安装介质构建链。`05c-root-initrd.sh` 过去只接受 `1f8b0800` 作为 gzip 魔数，
+但它自己用 `gzip -c` 生成的头是 `1f8b0808`（FNAME 标志），合法的 `.gz` initrd 会被
+当场拒绝；同时 `05c` 有 zstd 时默认写 `.zst`，而 `release.yml` 与 README 又固定找
+`build/install/initramfs-root.cpio.gz`，于是 CI/本地文档路径直接“缺 initramfs”。现在
+gzip 魔数只校验前 3 字节 `1f8b08`，`07-iso.sh` 由调用方省略 `INITRD` 时自动选择
+`05c` 刚生成的 `.zst` 或 `.gz`；README 的本地构建顺序也改为先 `06-payload` 再
+`05c`（否则 initrd 里没有 TUI/dropbear/curl）。另外 gzip initrd 约 48MB，加上内核
+8MB 与 x86 GRUB 模块 15MB 超过 64MB p1，`08-install-assets.sh` 会按实际文件自动把
+p1 放大到 79MB，安装器的 p1/p2 几何仍从 p1.img 实测大小计算。QEMU 实测：gzip ISO
+`agentos-e308-gzip-live.iso` 约 428M，能启动到 `interactive ready`；用它安装到
+8G 盘，p1 LBA 2048/161792 扇区（79MB）、p2 LBA 163840/577536 扇区、p3 LBA
+741376，`install: 完成，用时 9.9 s，共写 362 MB`，冷启动首启 `datapart` 格式化 p3、
+SSH `NONINTERACTIVE_OK`；默认 zstd ISO 约 393M，同样启动到 `interactive ready`。
 
 ### CustomBrowser（内置浏览器）
 

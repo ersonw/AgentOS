@@ -208,6 +208,8 @@ ls -lh "$OUT" | awk '{print "  initrd", $5, $9}'
 magic=$(head -c 4 "$OUT" | od -An -tx1 | tr -d ' \n')
 case "$OUT" in
   *.zst) [ "$magic" = "28b52ffd" ] || { echo "!! initrd 魔数 $magic 不是 zstd（压缩管道失败？）" >&2; exit 2; } ;;
-  *.gz)  [ "$magic" = "1f8b0800" ] || { echo "!! initrd 魔数 $magic 不是 gzip" >&2; exit 2; } ;;
+  *.gz)  # gzip 头是 1f 8b 08 + FLG；gzip -c 带原文件名时 FLG=08，旧校验只认
+         # 1f8b0800 会把合法包误判。魔数只看前 3 字节（ID1/ID2/CM），FLG 任意。
+         [ "$(head -c 3 "$OUT" | od -An -tx1 | tr -d ' \n')" = "1f8b08" ] || { echo "!! initrd 魔数 $magic 不是 gzip" >&2; exit 2; } ;;
 esac
 echo "  initrd 魔数 ok（$magic）"
