@@ -220,6 +220,46 @@ static void tui_emit_wrapped(char *out, size_t cap, size_t *used, const char *s,
     } while (*s);
 }
 
+/* E307：一条历史比历史区还高时，不能整条原样吐出去。旧实现回退到
+ * “至少显示最新一条”，但一条 240 字节的 AI> 在 40 列、12 行终端会折 7 行；
+ * 3 行头 + 7 行历史 + 3 行脚 = 13 行，输入行和提示行被顶出窗口。
+ * 这里按剩余行预算显示“末尾 max_rows 行”，超出时第一行给折叠提示；
+ * 末尾优先，因为用户最关心刚产生的输出。返回实际占用行数。 */
+static int tui_emit_wrapped_tail(char *out, size_t cap, size_t *used,
+                                 const char *s, int cols, int max_rows)
+{
+    if (max_rows <= 0) return 0;
+    int total = tui_text_rows(s, cols);
+    if (total <= max_rows) {
+        tui_emit_wrapped(out, cap, used, s, cols);
+        return total;
+    }
+
+    int use_marker = max_rows >= 2;
+    int show = max_rows - (use_marker ? 1 : 0);
+    if (show < 1) show = 1;
+    int skip = total - show;
+    if (use_marker)
+        app(out, cap, used, "\033[2m… 前部已折叠，显示末尾\033[0m\r\n");
+
+    const char *p = s;
+    int line = 0;
+    do {
+        int w = 0;
+        const char *start = p;
+        while (*p) {
+            int n = 1, cw = tui_char_width(p, &n);
+            if (w + cw > cols && w > 0) break;
+            w += cw;
+            p += n;
+        }
+        if (line >= skip)
+            app(out, cap, used, "%.*s\r\n", (int)(p - start), start);
+        line++;
+    } while (*p);
+    return max_rows;
+}
+
 static void tui_rule(char *out, size_t cap, size_t *used, int cols)
 {
     app(out, cap, used, "\033[2m");
@@ -289,7 +329,10 @@ static void tui_screen(ui_state_t *s, char *out, size_t cap)
         pal_rows = 1 + (pal_first >= 0 ? (pal_matches < pal_limit ? pal_matches : pal_limit) : 1);
     }
     int body = rows - 6 - pal_rows;
-    if (body < 1) body = 1;
+    /* E307：8 行终端打开候选条时，头 3 + 脚 3 + 候选 2 已经占满 8 行；
+     * 旧代码把 body 强行抬到 1，整屏变成 9 行。这里允许历史区为 0，
+     * 候选条优先，屏幕仍严格等于 rows。 */
+    if (body < 0) body = 0;
 
     if (g_view < 0) g_view = 0;
     /* 上翻上限不是 n-1：那会在“整段历史本来就能一屏放下”时把最新页跳成只剩最老一条。
@@ -323,8 +366,19 @@ static void tui_screen(ui_state_t *s, char *out, size_t cap)
     }
     g_page = end - start;
     if (g_page < 1) g_page = 1;
-    for (int i = start; i < end; i++)
+    /* E307：按历史区剩余行预算逐条输出；任何一条超过剩余行数时只画末尾，
+     * 保证 3 行头 + 历史 + 3 行脚严格等于终端行数。 */
+    int budget = body;
+    for (int i = start; i < end && budget > 0; i++) {
+        int r = tui_text_rows(s->hist.text[i], wrap);
+        if (r > budget) {
+            tui_emit_wrapped_tail(out, cap, &u, s->hist.text[i], wrap, budget);
+            budget = 0;
+            break;
+        }
         tui_emit_wrapped(out, cap, &u, s->hist.text[i], wrap);
+        budget -= r;
+    }
     if (s->hist.n == 0)
         app(out, cap, &u, "\033[2m（还没有对话，输入 / 选择命令，或直接提问）\033[0m\r\n");
 
