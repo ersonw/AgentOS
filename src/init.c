@@ -1827,6 +1827,44 @@ static void main_tool_make_free_answer(const char *out)
     }
 }
 
+/* ip addr 的稳定事实是 inet 行里的非回环 IPv4。1.5B 在 r109a 里先正确
+ * `RUN: ip addr`，又凭自己想象写出 `ip addr show 1:1 inet 192.168.1.1/24…`
+ * 等三条伪命令；不把第一条有效结果收口，就会把伪命令也执行并拖到 700 s 仍无终答。 */
+static int main_tool_wants_ip(void)
+{
+    return strcasestr(g_mt.base, "ipv4") || strcasestr(g_mt.base, "ip address") ||
+           strcasestr(g_mt.base, "my ip") || strcasestr(g_mt.base, "ip addr");
+}
+
+static void main_tool_make_ip_answer(const char *out)
+{
+    char buf[MAIN_TOOL_OUT];
+    snprintf(buf, sizeof(buf), "%s", out ? out : "");
+    char *save = NULL;
+    char *line = strtok_r(buf, "\n", &save);
+    while (line) {
+        const char *p = strstr(line, "inet ");
+        if (p) {
+            p += 5;
+            char addr[80];
+            size_t n = 0;
+            while (p[n] && p[n] != ' ' && p[n] != '\r' && n + 1 < sizeof(addr)) {
+                addr[n] = p[n];
+                n++;
+            }
+            addr[n] = 0;
+            /* 跳过 127.0.0.1/8；只接受带点和斜杠的 IPv4 CIDR。 */
+            if (strncmp(addr, "127.", 4) && strchr(addr, '.') && strchr(addr, '/')) {
+                snprintf(g_mt.final_text, sizeof(g_mt.final_text),
+                         "非回环 IPv4 地址：%s。", addr);
+                logline("main tool ip -> deterministic answer addr=%s", addr);
+                return;
+            }
+        }
+        line = strtok_r(NULL, "\n", &save);
+    }
+}
+
 /* df -h / 的表格列语义固定：Filesystem Size Used Avail Use% Mounted on。
  * 1.5B 在终答轮会把 Size 和 Avail 混读（本轮 r106a 实测把 0 可用读成 1.1G），
  * 对这种一眼可解析的系统事实直接用工具结果收口，避免模型采样波动。 */
@@ -1972,6 +2010,9 @@ static int main_tool_run(ui_state_t *s, const char *ans)
             main_tool_make_df_answer(out);
         else if (nc == 1 && rc == 0 && !strcmp(cmds[i], "free -m"))
             main_tool_make_free_answer(out);
+        else if (rc == 0 && main_tool_wants_ip() &&
+                 (!strcmp(cmds[i], "ip addr") || !strcmp(cmds[i], "ip addr show")))
+            main_tool_make_ip_answer(out);
 
         snprintf(g_mt.ctx + strlen(g_mt.ctx), sizeof(g_mt.ctx) - strlen(g_mt.ctx),
                  "[工具 #%d] $ %s\n退出码=%d 耗时=%ldms%s\n%.*s\n",
@@ -1982,6 +2023,10 @@ static int main_tool_run(ui_state_t *s, const char *ans)
         logline("main agent RUN %s rc=%d %ldms internal=%d out=%.100s",
                 cmds[i], rc, ms, internal, first);
         ran++;
+        /* 第一条已产出确定性事实时，模型后面的 RUN 往往是根据自己猜测补出来的
+         * 伪命令（r109a 的 `ip addr show 1:1 inet 192.168.1.1/24` 三条都 rc=1）。
+         * 不再执行它们，也不把 1539 字节的终答 prompt 填进上下文。 */
+        if (g_mt.final_text[0]) break;
     }
     if (ran) {
         g_mt.round++;
