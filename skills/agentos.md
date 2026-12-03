@@ -91,3 +91,7 @@ RUN: /mcp call zg WebSearch {"search_query":"今天的 AI 新闻","search_engine
 3. 按编号下载到 `/var/agent/models`，再用 `/model` 选择并装载。
 
 下载走 `/pull` 的预检、续传、GGUF 魔数校验和 7 天暂存回收；不要把密钥或模型 URL 写死进镜像。
+
+arm64 整盘的数据分区 p3 默认 1.5GB（`/var/agent`，模型与审计共用），镜像自带静态 aarch64 curl
+和 Mozilla CA，因此 `/model add hf|ms` 的 https 下载不依赖目标机自带 curl/wget。装多个模型前先看
+`/var/agent` 剩余空间。

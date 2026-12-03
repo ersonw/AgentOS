@@ -1,3 +1,5 @@
 build/
 build-arm64/
 .logs/
+keys/agentos_ed25519
+keys/dropbear_ed25519_host_key

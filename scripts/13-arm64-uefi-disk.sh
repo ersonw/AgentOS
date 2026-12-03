@@ -86,8 +86,10 @@ ESP_END=$(( 2048 + ESP_MB * 2048 ))
 # p2 从 ESP 结束后 1MB 对齐处开始（与 x86 p2 LBA 133120 的规则一致：ESP 64MB 时正好 133120s）
 P2_START=$ESP_END
 P2_END=$(( P2_START + (P2SZ + 511) / 512 ))
-# p3：64MB ext4，给 /var/agent（审计/状态持久化）。没有它 init 会把 p1 FAT32 当 /var/agent 并警告非持久
-P3_MB=${P3_MB:-64}
+# p3：1.5GB ext4，给 /var/agent（审计/状态/模型持久化）。没有它 init 会把 p1 FAT32 当 /var/agent 并警告非持久。
+# E290 实测：此前 64MB 数据盘让 arm64 的 /model add hf 1 被空间预检直接拒绝（469MB 模型只剩 55MB），
+# 而 arm64 发布盘声称可直接 dd；模型目录和审计共用同一分区，必须按可下载模型留足空间。
+P3_MB=${P3_MB:-1536}
 P3_START=$(( P2_END + 2048 ))
 P3_END=$(( P3_START + P3_MB * 2048 ))
 DISK_SECTORS=$(( P3_END + 2048 ))

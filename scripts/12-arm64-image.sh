@@ -51,6 +51,20 @@ mkdir -p "$PAYLOAD/share/skills"
 cp -a "$SRC/skills/." "$PAYLOAD/share/skills/"
 echo "  skills: $(ls -1 "$PAYLOAD/share/skills" | wc -l) 个"
 
+# HTTPS 下载工具（aarch64）：/model add hf/ms 真机下载必须走 TLS。
+# 之前 arm64 payload 没有这一步，镜像里 /opt/agentos/bin/curl 不存在，cmd_pull 退到
+# 只支持 http:// 的内置客户端，HF 的 https 直链 0 秒失败（E290 实跑证据）。
+# 缺静态 curl 就直接失败，不能再静默产出“没有 https 下载能力”的 arm64 镜像。
+CURL_SRC=${CURL_SRC:-$SRC/vendor/bin/curl-aarch64}
+if [ ! -x "$CURL_SRC" ]; then
+  echo "!! 缺 $CURL_SRC，arm64 的 /model add https 下载不可用，拒绝出镜像" >&2
+  exit 1
+fi
+file "$CURL_SRC" | grep -q aarch64 || { echo "!! $CURL_SRC 不是 aarch64"; exit 1; }
+install -m 755 "$CURL_SRC" "$PAYLOAD/bin/curl"
+install -m 644 "$SRC/vendor/ca-certificates.crt" "$PAYLOAD/share/ca-certificates.crt"
+echo "  curl: $(file -b "$PAYLOAD/bin/curl" | cut -d, -f1-2)（$(stat -c%s "$PAYLOAD/bin/curl") B）"
+
 # SSH 登录 TUI（aarch64）：与 x86 同一个 agentos-tui 源，静态交叉编译。
 TUI_SRC="$SRC/build-arm64/agentos-tui-static"
 if [ -x "$TUI_SRC" ]; then

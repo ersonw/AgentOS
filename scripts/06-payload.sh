@@ -106,6 +106,7 @@ if [ -x "$CURL_SRC" ]; then
     echo "-- curl: $("$OUT/bin/curl" -V 2>/dev/null | sed -n '1p')"
 else
     echo "!! 缺 $CURL_SRC，https 下载不可用" >&2
+    exit 1
 fi
 
 # 2c) SSH 客户端：AgentOS 只有对话框，运维通道只能靠自己带（镜像里没有 openssh）。
