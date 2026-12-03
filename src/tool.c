@@ -186,6 +186,14 @@ int tool_collect_runs(const char *ans, char cmd[][300], int max)
             }
             while (cl && (cmd[nc][cl-1] == ' ' || cmd[nc][cl-1] == '\r')) cl--;
             cmd[nc][cl] = 0;
+            /* 模型偶尔会把占位符本身当命令：r112e 的 1.5B 输出了
+             * "RUN: <unknown command>"，执行器把它丢给 sh，得到
+             * "syntax error: unexpected end of file"。占位符不是命令，
+             * 直接丢弃，别让它污染上下文和工具历史。 */
+            if (cl && (cmd[nc][0] == '<' || strstr(cmd[nc], "<unknown"))) {
+                cmd[nc][0] = 0;
+                cl = 0;
+            }
             if (cl) {
                 char one[300];
                 snprintf(one, sizeof(one), "%s", cmd[nc]);

@@ -1674,7 +1674,8 @@ static void main_tool_begin(const char *q, const char *model, int threads, long 
      * 不确定时让模型自己先 RUN: /skill list，目录仍然可查，不再每轮重复。 */
     snprintf(g_mt.sys, sizeof(g_mt.sys),
              "需要系统信息时只输出一行 RUN: <命令>，一次一条，不要编号或解释；"
-             "结果回来再决定下一条。内置/应用命令都可 RUN；不知道命令名时先 RUN: /skill list。");
+             "结果回来再决定下一条。内置/应用/自身命令（如 /agent status）都可 RUN；"
+             "不知道命令名时先 RUN: /skill list。");
     logline("main tool begin q=%.80s sys_len=%zu ctx_cap=%d out_cap=%d",
             g_mt.base, strlen(g_mt.sys), (int)MAIN_TOOL_CTX, (int)MAIN_TOOL_OUT);
 #ifdef AGO_DEBUG_MAIN_TOOL
@@ -1702,6 +1703,70 @@ static void main_tool_digest_cat(const char *s, size_t n)
     memcpy(g_mt.digest + used, s, n);
     g_mt.digest[used + n] = 0;
 }
+
+/* UTF-8 边界工具：工具输出可能是中文，也可能来自任意二进制的 --help。
+ * 旧代码按字节截断会把一个汉字切成半截；这段半截字节再进 JSON 请求，
+ * llama-server 直接回 400 Bad Request。截断和发送前都必须按码点收口。 */
+static size_t utf8_char_len(const unsigned char *p, size_t avail)
+{
+    if (avail < 1) return 0;
+    unsigned char c = p[0];
+    if (c < 0x80) return 1;
+    if (c >= 0xC2 && c <= 0xDF) {
+        if (avail >= 2 && (p[1] & 0xC0) == 0x80) return 2;
+        return 0;
+    }
+    if (c >= 0xE0 && c <= 0xEF) {
+        if (avail < 3 || (p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) return 0;
+        if (c == 0xE0 && p[1] < 0xA0) return 0;          /* overlong */
+        if (c == 0xED && p[1] >= 0xA0) return 0;         /* surrogate */
+        return 3;
+    }
+    if (c >= 0xF0 && c <= 0xF4) {
+        if (avail < 4 || (p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 ||
+            (p[3] & 0xC0) != 0x80) return 0;
+        if (c == 0xF0 && p[1] < 0x90) return 0;          /* overlong */
+        if (c == 0xF4 && p[1] >= 0x90) return 0;         /* > U+10FFFF */
+        return 4;
+    }
+    return 0;
+}
+
+static size_t utf8_prefix_len(const char *s, size_t n)
+{
+    size_t i = 0, last = 0;
+    while (i < n && s[i]) {
+        size_t l = utf8_char_len((const unsigned char *)s + i, n - i);
+        if (!l || i + l > n) break;
+        i += l;
+        last = i;
+    }
+    return last;
+}
+
+/* 把非法字节替换成 '?'，而不是让整个请求 400。只用于工具输出/上下文。 */
+static void utf8_sanitize(char *s)
+{
+    if (!s) return;
+    unsigned char *p = (unsigned char *)s, *w = p;
+    size_t end = strlen(s);
+    size_t i = 0, bad = 0;
+    while (i < end) {
+        size_t l = utf8_char_len(p + i, end - i);
+        if (l) {
+            if (w != p + i) memmove(w, p + i, l);
+            w += l;
+            i += l;
+        } else {
+            *w++ = '?';
+            i++;
+            bad++;
+        }
+    }
+    *w = 0;
+    if (bad) logline("utf8: 修复 %zu 个非法字节", bad);
+}
+
 
 /* 把一个工具输出压成有上限的多行摘要。第一行保留在 "[cmd] " 同一行，
  * 方便 main_tool_make_sysinfo_answer 继续按原格式解析 /version、/model、
@@ -1734,6 +1799,8 @@ static void main_tool_digest_add(const char *cmd, const char *out)
             }
             size_t remain = MAIN_TOOL_DIGEST_BYTES - bytes;
             if (n > remain) { n = remain; more = 1; }
+            n = utf8_prefix_len(p, n);
+            if (!n) { more = 1; break; }
             if (lines > 0) main_tool_digest_cat("  ", 2);
             main_tool_digest_cat(p, n);
             main_tool_digest_cat("\n", 1);
@@ -1865,6 +1932,24 @@ static void main_tool_make_ip_answer(const char *out)
     }
 }
 
+/* /agent status 是 agent 自省的系统事实：模型已经在第一轮 RUN 里拿到了
+ * 完整状态，再让它跑第二轮终答只会重复 RUN（r112e 实测 round 3 仍输出
+ * 同一条 /agent status，白烧 426 s）。这里直接把工具输出的第一段状态
+ * 收口成终答；自身命令清单等细节仍留在历史里可查，不塞进 512 字节终答。 */
+static void main_tool_make_agent_answer(const char *out)
+{
+    if (!out || !*out) return;
+    const char *p = out;
+    while (*p == '\n' || *p == '\r' || *p == ' ' || *p == '\t') p++;
+    if (!strncmp(p, "AI> ", 4)) p += 4;
+    const char *e = strstr(p, "。自身命令");
+    size_t n = e ? (size_t)(e - p + 3) : strlen(p);
+    if (n >= sizeof(g_mt.final_text)) n = sizeof(g_mt.final_text) - 1;
+    n = utf8_prefix_len(p, n);
+    snprintf(g_mt.final_text, sizeof(g_mt.final_text), "%.*s", (int)n, p);
+    logline("main tool /agent status -> deterministic answer (%zu bytes)", strlen(g_mt.final_text));
+}
+
 /* df -h / 的表格列语义固定：Filesystem Size Used Avail Use% Mounted on。
  * 1.5B 在终答轮会把 Size 和 Avail 混读（本轮 r106a 实测把 0 可用读成 1.1G），
  * 对这种一眼可解析的系统事实直接用工具结果收口，避免模型采样波动。 */
@@ -1902,6 +1987,10 @@ static void main_tool_make_df_answer(const char *out)
 
 static void main_tool_prompt(char *out, size_t cap)
 {
+    /* 工具输出可能含中文，也可能被 600 字节缓冲截断；发送前统一收口，
+     * 避免半截 UTF-8 触发 llama-server 的 HTTP 400。 */
+    utf8_sanitize(g_mt.ctx);
+    utf8_sanitize(g_mt.digest);
     char done[420] = "";
     size_t dl = 0;
     for (int i = 0; i < g_mt.ndone && dl + 1 < sizeof(done); i++) {
@@ -1946,6 +2035,9 @@ static void main_tool_prompt(char *out, size_t cap)
                      g_mt.base, g_mt.digest, done[0] ? done : "（无）");
     }
     out[cap - 1] = 0;
+    /* 最后一道收口：不管前面的工具输出/摘要/拼接哪一步漏了半截字节，
+     * 发出去的 JSON 都必须是合法 UTF-8。 */
+    utf8_sanitize(out);
     logline("main tool prompt round=%d len=%zu ctx=%zu sys=%zu q=%zu done=%d",
             g_mt.round, strlen(out), strlen(g_mt.ctx), strlen(g_mt.sys),
             strlen(g_mt.base), g_mt.ndone);
@@ -1982,6 +2074,10 @@ static int main_tool_run(ui_state_t *s, const char *ans)
         char out[MAIN_TOOL_OUT]; out[0] = 0;
         long ms = 0; int trunc = 0, internal = 0;
         int rc = agent_exec_one(s, cmds[i], out, sizeof(out), 60000, &ms, &trunc, &internal);
+        /* 中文命令输出可能被工具/捕获缓冲按字节截断；先按码点修尾，再交给
+         * 摘要、上下文和下一次模型请求。r112b 的 /agent status 就是在这里
+         * 把“线程 4，历史…”切成了半截，第二轮 prompt 被 llama-server 400。 */
+        utf8_sanitize(out);
         if (trunc) {
             size_t l = strlen(out);
             if (l + 24 < sizeof(out)) snprintf(out + l, sizeof(out) - l, "\n…（输出截断）");
@@ -2013,11 +2109,16 @@ static int main_tool_run(ui_state_t *s, const char *ans)
         else if (rc == 0 && main_tool_wants_ip() &&
                  (!strcmp(cmds[i], "ip addr") || !strcmp(cmds[i], "ip addr show")))
             main_tool_make_ip_answer(out);
+        else if (rc == 0 && !strcmp(cmds[i], "/agent status"))
+            main_tool_make_agent_answer(out);
 
+        /* 按码点截断：旧代码用 %.*s 硬切 300 字节，中文会在中间断成半截；
+         * 这段半截字节进上下文后，下一轮 JSON 请求会被 llama-server 400。 */
+        size_t on = utf8_prefix_len(out, (size_t)MAIN_TOOL_OUT / 2);
         snprintf(g_mt.ctx + strlen(g_mt.ctx), sizeof(g_mt.ctx) - strlen(g_mt.ctx),
                  "[工具 #%d] $ %s\n退出码=%d 耗时=%ldms%s\n%.*s\n",
                  ++g_mt.tools, cmds[i], rc, ms, trunc ? "（输出已截断）" : "",
-                 (int)MAIN_TOOL_OUT / 2, out);
+                 (int)on, out);
         if (g_mt.ndone < (int)(sizeof(g_mt.done) / sizeof(g_mt.done[0])))
             snprintf(g_mt.done[g_mt.ndone++], sizeof(g_mt.done[0]), "%s", cmds[i]);
         logline("main agent RUN %s rc=%d %ldms internal=%d out=%.100s",
@@ -2646,6 +2747,33 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                     ui_hist_add(s, line, n ? C_TEXT : C_WARN);
                 }
             } else ui_hist_add(s, "AI> 用法：/provider [add|use|test] …", C_WARN);
+        } else if (!strncmp(q, "/agent", 6) && (q[6] == ' ' || q[6] == 0)) {
+            /* 2026-12-03：agent 的自身命令必须能被主/子 agent 直接 RUN。
+             * 这里不是再造一套命令分发，而是给 agent 一个可自省的自命令：
+             * 状态、可用自身命令、以及后续由同一 submit_turn 分发执行的能力。 */
+            const char *a = q + 6;
+            while (*a == ' ') a++;
+            char model[128] = "-";
+            first_model(model, sizeof(model));
+            if (strrchr(model, '/')) memmove(model, strrchr(model, '/') + 1, strlen(strrchr(model, '/')) + 1);
+            long ncpu = sysconf(_SC_NPROCESSORS_ONLN); if (ncpu < 1) ncpu = 1;
+            char line[900];
+            if (!*a || !strcmp(a, "status")) {
+                snprintf(line, sizeof(line),
+                         "AgentOS agent：PID1，模型 %s，后端 %s，线程 %ld，历史 %d 行，运行任务 %d，引擎 %s。"
+                         "自身命令：/help /version /model /agent /sh /skill /tasks /apps /provider "
+                         "/devices /kbd /clip /memory /recall /cdp /mcp /bench /git /gh /pull /update "
+                         "/timer /every /sched /clear",
+                         model, s->backend[0] ? s->backend : "-", ncpu, s->hist.n,
+                         task_running(), g_ep_ready ? "ready" : "未启动");
+                ui_hist_add(s, line, C_TEXT);
+            } else if (!strcmp(a, "commands")) {
+                ui_hist_add(s, "AI> 自身命令（都可被 agent RUN）：/help /version /model /agent /sh /skill "
+                               "/tasks /apps /provider /devices /kbd /clip /memory /recall /cdp /mcp /bench "
+                               "/git /gh /pull /update /timer /every /sched /clear", C_TEXT);
+            } else {
+                ui_hist_add(s, "AI> 用法：/agent status | /agent commands", C_WARN);
+            }
         } else if (!strncmp(q, "/apps", 5)) {
             static char buf[4096];
             int n = apps_list(buf, sizeof(buf));
@@ -2839,7 +2967,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 logline("bench dt=%ldms", dt);
             }
         } else {
-            ui_hist_add(s, "AI> 可用命令：/help  /model [/n]  /pull <url>  /git <repo>  /gh <repo> [资产]  /apps  /skill  /provider  /version  /update [/apply]  /timer  /every  /sched  /mcp  /cdp  /sh  /memory  /recall  /devices  /kbd  /clip  /bench  /clear", C_WARN);
+            ui_hist_add(s, "AI> 可用命令：/help  /model [/n]  /agent [status|commands]  /pull <url>  /git <repo>  /gh <repo> [资产]  /apps  /skill  /provider  /version  /update [/apply]  /timer  /every  /sched  /mcp  /cdp  /sh  /memory  /recall  /devices  /kbd  /clip  /bench  /clear", C_WARN);
         }
         s->busy = 0;
         ui_set_status(s, "就绪");
@@ -3064,6 +3192,13 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 break;
             }
             if (ran > 0) {
+                /* 第一百一十轮：同步路径在 submit_turn 里整段阻塞，main_tool_run
+                 * 已经把 RUN/工具结果写进历史，但循环里从不 ui_render，用户在整个
+                 * 第二轮推理期间只看得到“推理中…”。r110a 在 270,803 ms 已执行
+                 * `ls -l /` rc=0 32 ms 并进入 round 1，272 s 截图仍没有 RUN 行。
+                 * 工具收口后刷新一次历史与状态，下一轮模型请求再慢慢跑。 */
+                ui_set_status(s, "工具已执行，等待终答…（Ctrl+C 中断）");
+                if (have_font) ui_render(fb, tx, s);
                 logline("main tool sync round %d -> 继续（%d 条）", g_mt.round, ran);
                 continue;
             }
