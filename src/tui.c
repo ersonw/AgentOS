@@ -29,12 +29,16 @@ static unsigned long g_sig;
 static int g_dirty;
 static int g_sel;
 static int g_esc;
-static int g_view;      /* 历史从底部上翻的条数；↑/↓、PgUp/PgDn 调整 */
+static int g_view;      /* 历史从底部上翻的条数；↑/↓、PgUp/PgDn、滚轮调整 */
 static int g_page;      /* 当前一屏实际显示的条数：PgUp/PgDn 按整屏翻，不再写死 13 */
 static int g_rows = 24; /* SSH 客户端上报的真实终端行数 */
 static int g_cols = 80; /* SSH 客户端上报的真实终端列数 */
 static char g_osc[80];
 static size_t g_osc_len;
+static char g_csi[40];  /* SGR 鼠标：ESC [ < b ; x ; y M/m 的参数 */
+static size_t g_csi_len;
+static unsigned char g_x10[3]; /* X10 鼠标：ESC [ M b x y */
+static int g_x10_len;
 static int g_has_cmds;
 static struct { char name[48]; char desc[80]; } g_cmds[40];
 static int g_ncmds;
@@ -101,6 +105,31 @@ static void tui_move_sel(int dir)
         if (!prefix || !*prefix || !strncmp(g_cmds[g_sel].name, prefix, strlen(prefix))) return;
         if (g_sel == start) return;
     }
+}
+
+/* E306：终端把滚轮报成鼠标按键 64/65。没有这一步，鼠标滚动在 TUI 里
+ * 既不会翻历史，SGR 参数还会被当普通字符塞进输入行。命令候选打开时让滚轮
+ * 移动候选，和 ↑/↓ 一致；否则一次滚轮按 3 条历史翻，贴近终端天然 3 行步长。 */
+static int tui_wheel_dir(int btn)
+{
+    /* SGR/X10 的滚轮位是 0x40；低两位 0/1 区分上/下。带 Shift/Ctrl 时
+     * 终端会加 4/8/16，不能只认裸 64/65。 */
+    if (!(btn & 0x40)) return 0;
+    if ((btn & 0x03) == 0) return 1;
+    if ((btn & 0x03) == 1) return -1;
+    return 0;
+}
+
+static void tui_mouse_wheel(int up)
+{
+    if (tui_palette_open()) {
+        tui_move_sel(up ? -1 : 1);
+        g_dirty = 1;
+        return;
+    }
+    g_view += up ? 3 : -3;
+    if (g_view < 0) g_view = 0;
+    g_dirty = 1;
 }
 
 /* E305：终端行列数不再写死。客户端把真实窗口尺寸用 OSC 帧送进来，
@@ -305,8 +334,13 @@ static void tui_screen(ui_state_t *s, char *out, size_t cap)
         } else {
             if (g_sel < pal_first || g_sel > pal_last) g_sel = pal_first;
             app(out, cap, &u, "\033[2m 命令（↑/↓选择，回车补全；再回车执行）\033[0m\r\n");
+            /* 候选超过一屏时，窗口跟着 g_sel 走；否则 ↓ 到第 9 条以后
+             * 选中项会跑出可视区，屏幕上连 ">" 都看不到。滚轮走同一条路径。 */
+            int pal_show_first = pal_first;
+            if (g_sel - pal_first + 1 > pal_limit)
+                pal_show_first = g_sel - pal_limit + 1;
             int shown = 0;
-            for (int i = pal_first; i <= pal_last && shown < pal_limit; i++) {
+            for (int i = pal_show_first; i <= pal_last && shown < pal_limit; i++) {
                 if (*g_line && g_line[0] == '/' &&
                     strncmp(g_cmds[i].name, g_line + 1, strlen(g_line + 1))) continue;
                 snprintf(line, sizeof(line), "%s/%s  %s",
@@ -324,9 +358,9 @@ static void tui_screen(ui_state_t *s, char *out, size_t cap)
     tui_clip(line, wrap, vis, sizeof(vis));
     app(out, cap, &u, "\033[1;33m%s\033[0m\r\n", vis);
     if (s->busy)
-        snprintf(line, sizeof(line), "思考中…（↑/↓、PgUp/PgDn 翻历史）");
+        snprintf(line, sizeof(line), "思考中…（↑/↓、PgUp/PgDn、滚轮翻历史）");
     else
-        snprintf(line, sizeof(line), "回车发送；exit 断开；/ 命令；↑/↓/PgUp/PgDn 历史");
+        snprintf(line, sizeof(line), "回车发送；exit 断开；/ 命令；↑/↓/PgUp/PgDn/滚轮 历史");
     tui_clip(line, wrap, vis, sizeof(vis));
     app(out, cap, &u, "\033[2m%s\033[0m", vis);
     app(out, cap, &u, "\033[?25h");
@@ -409,6 +443,7 @@ void tui_server_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font, tui_sub
             fcntl(c, F_SETFL, cfl | O_NONBLOCK);
             g_conn = c; g_len = 0; g_line[0] = 0; g_sig = 0; g_dirty = 1; g_sel = 0; g_esc = 0; g_view = 0;
             g_page = 1; g_rows = 24; g_cols = 80; g_osc_len = 0;
+            g_csi_len = 0; g_x10_len = 0;
             tui_send_screen(s);
             logline("tui: SSH 客户端已连接（非阻塞）");
         }
@@ -442,6 +477,37 @@ void tui_server_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font, tui_sub
             }
             if (g_osc_len + 1 < sizeof(g_osc)) g_osc[g_osc_len++] = (char)c;
             continue;
+        } else if (g_esc == 7) {
+            /* SGR 鼠标：ESC [ < button ; x ; y M（按下）或 m（释放）。
+             * 这里只消费滚轮；点击/拖动等其它鼠标事件一律吞掉，不能落进输入行。 */
+            if (c == 'M' || c == 'm') {
+                int btn = -1, x = 0, y = 0;
+                g_csi[g_csi_len] = 0;
+                if (sscanf(g_csi, "%d;%d;%d", &btn, &x, &y) == 3 && btn >= 0) {
+                    (void)x; (void)y;
+                    int dir = tui_wheel_dir(btn);
+                    if (dir) tui_mouse_wheel(dir > 0);
+                }
+                g_esc = 0; g_csi_len = 0; g_dirty = 1;
+                continue;
+            }
+            if ((c >= '0' && c <= '9') || c == ';') {
+                if (g_csi_len + 1 < sizeof(g_csi)) g_csi[g_csi_len++] = (char)c;
+                else g_csi_len = 0;
+                continue;
+            }
+            g_esc = 0; g_csi_len = 0; g_dirty = 1;
+            continue;
+        } else if (g_esc == 8) {
+            /* X10 鼠标：ESC [ M b x y，b=0x60/0x61 为滚轮上/下。 */
+            g_x10[g_x10_len++] = c;
+            if (g_x10_len == 3) {
+                int btn = (int)g_x10[0] - 32;
+                int dir = tui_wheel_dir(btn);
+                if (dir) tui_mouse_wheel(dir > 0);
+                g_esc = 0; g_x10_len = 0; g_dirty = 1;
+            }
+            continue;
         } else if (g_esc == 2) {
             if (c == 'A') {
                 if (tui_palette_open()) tui_move_sel(-1);
@@ -449,7 +515,9 @@ void tui_server_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font, tui_sub
             } else if (c == 'B') {
                 if (tui_palette_open()) tui_move_sel(1);
                 else { g_view--; if (g_view < 0) g_view = 0; g_dirty = 1; }
-            } else if (c == '5') { g_esc = 4; continue; }   /* PgUp: ESC [ 5 ~ */
+            } else if (c == '<') { g_esc = 7; g_csi_len = 0; continue; }
+            else if (c == 'M') { g_esc = 8; g_x10_len = 0; continue; }
+            else if (c == '5') { g_esc = 4; continue; }   /* PgUp: ESC [ 5 ~ */
             else if (c == '6') { g_esc = 5; continue; }   /* PgDn: ESC [ 6 ~ */
             g_esc = 0; g_dirty = 1; continue;
         } else if (g_esc == 3) {

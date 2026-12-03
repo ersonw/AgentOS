@@ -15,11 +15,33 @@
 #include <errno.h>
 
 static volatile sig_atomic_t g_winch;
+static volatile sig_atomic_t g_stop;
 
 static void on_winch(int sig)
 {
     (void)sig;
     g_winch = 1;
+}
+
+static void on_stop(int sig)
+{
+    (void)sig;
+    g_stop = 1;
+}
+
+/* E306：打开/关闭终端鼠标上报。只报按键（1000）并用 SGR 扩展坐标（1006），
+ * 这样滚轮能以 ESC [ < 64/65 ; x ; y M 到 PID1；退出时恢复，不把本地终端
+ * 留在鼠标捕获模式。 */
+static void mouse_mode(int on)
+{
+    const char *s = on ? "\033[?1000h\033[?1006h" : "\033[?1000l\033[?1006l";
+    size_t n = strlen(s), off = 0;
+    while (off < n) {
+        ssize_t w = write(STDOUT_FILENO, s + off, n - off);
+        if (w > 0) { off += (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        break;
+    }
 }
 
 /* 把真实 PTY 行列数发给 PID1。服务端据此决定历史区高度与折行宽度；
@@ -80,12 +102,17 @@ int main(int argc, char **argv)
         raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0;
         tcsetattr(0, TCSANOW, &raw);
         signal(SIGWINCH, on_winch);
+        signal(SIGHUP, on_stop);
+        signal(SIGTERM, on_stop);
+        signal(SIGINT, on_stop);
+        mouse_mode(1);
         send_size(fd);
     }
     struct pollfd p[2];
     p[0].fd = 0; p[0].events = POLLIN;
     p[1].fd = fd; p[1].events = POLLIN;
     for (;;) {
+        if (g_stop) break;
         int r = poll(p, 2, -1);
         if (g_winch) { g_winch = 0; send_size(fd); }
         if (r < 0) { if (errno == EINTR) continue; break; }
@@ -114,7 +141,10 @@ int main(int argc, char **argv)
         if ((p[0].revents | p[1].revents) & (POLLHUP | POLLERR)) break;
     }
 done:
-    if (have_tty) tcsetattr(0, TCSANOW, &oldt);
+    if (have_tty) {
+        mouse_mode(0);
+        tcsetattr(0, TCSANOW, &oldt);
+    }
     close(fd);
     return 0;
 }
