@@ -9,4 +9,13 @@ int  mcp_list(char *out, size_t cap);
 int  mcp_tools(const char *name, char *out, size_t cap);
 /* 调一个工具；args_json 为 JSON 对象字符串 */
 int  mcp_call(const char *name, const char *tool, const char *args_json, char *out, size_t cap);
+
+/* 远程 MCP（Streamable HTTP）传输；keyfile 为空表示不带 Authorization */
+int  mcp_http_tools(const char *url, const char *keyfile, char *out, size_t cap);
+int  mcp_http_call(const char *url, const char *keyfile, const char *tool,
+                   const char *args_json, char *out, size_t cap);
+/* 添加 HTTP MCP 服务端；token 会落 0600 keyfile，mcp.tsv 只存路径 */
+int  mcp_add_http(const char *name, const char *url, const char *token);
+/* 按 Zenlayer MCPG 的 {tenant}/{provider}/mcp 规则拼 URL 并添加 */
+int  mcp_add_zenlayer(const char *name, const char *tenant, const char *provider, const char *token);
 #endif

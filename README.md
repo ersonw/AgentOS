@@ -162,3 +162,50 @@ AMDGPU_TARGETS=gfx1100 bash scripts/10-gpu-backends.sh
 
 要静态地址就用 cmdline/env：`AGO_NET_IP=192.168.1.50/24 AGO_NET_GW=192.168.1.1 AGO_NET_DNS=223.5.5.5`，
 不设就走 DHCP。想自证连通性可加 `AGO_NET_TEST=host:port`，会真的建一次 TCP 连接并把 rc 写进日志。
+
+## Zenlayer AI Gateway / MCP Gateway（远端模型与远程 MCP）
+
+AgentOS 的 `/provider` 与 `/mcp` 已支持接入 Zenlayer 两个产品。密钥只落本地 0600 文件，
+不写进源码、不写进 `mcp.tsv`，也不出现在进程命令行。
+
+### AI Gateway（AIG）
+
+AIG 是 OpenAI 兼容数据面，统一地址 `https://gateway.theturbo.ai/v1`，鉴权 `Authorization: Bearer <API_KEY>`：
+
+```text
+/provider zenlayer <模型ID> <API_KEY>
+/provider use zenlayer
+/provider test
+```
+
+`<模型ID>` 用控制台 AI 网关里已启用的模型（例如控制台展示的 `gpt-*`、`claude-*` 或 Qwen 等），
+AgentOS 不写死默认模型。等价通用写法：
+
+```text
+/provider add zenlayer openai https://gateway.theturbo.ai/v1 <模型ID> <API_KEY>
+```
+
+密钥保存在 `/var/agent/secrets/keys/zenlayer.key`；`/provider` 只显示 key 是否存在。
+
+### MCP Gateway（MCPG）
+
+MCPG 是 MCP Streamable HTTP 服务，端点规则为
+`https://mcp.ecn.ai/{租户ID}/{提供方}/mcp`，鉴权同样是 `Authorization: Bearer <API_KEY>`。
+租户 ID 是控制台 MCP 网关 URL / 配置里的 `{CID}`（也叫租户 ID），不是 API Key。
+
+```text
+/mcp add-zenlayer zg <租户ID> zhipu <API_KEY>
+/mcp tools zg
+/mcp call zg WebSearch {"search_query":"今天的 AI 新闻","search_engine":"search_std","count":5}
+```
+
+`add-zenlayer` 只是拼 URL；其他 MCPG 提供方同理，例如 `bochaai`、`jina`、`tavily`、`firecrawl`。
+也可直接加任意远程 MCP：
+
+```text
+/mcp add-http <名字> <完整URL> [token]
+```
+
+远程 MCP 客户端实现 `initialize → notifications/initialized → tools/list / tools/call`，
+处理 `Mcp-Session-Id`、`MCP-Protocol-Version`、SSE `data:` 响应；`/mcp tools` 只列出工具名，
+`/mcp call` 返回服务端原始 JSON（含 `content[]`），由上层展示。

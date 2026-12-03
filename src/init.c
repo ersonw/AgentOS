@@ -2732,14 +2732,34 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
             const char *a = q + 4;
             while (*a == ' ') a++;
             static char buf[4096];
-            if (!strncmp(a, "add", 3)) {
+            if (!strncmp(a, "add-http", 8)) {
+                char nm[64] = "", url[512] = "", token[512] = "";
+                int n = sscanf(a + 8, " %63s %511s %511s", nm, url, token);
+                if (n < 2) ui_hist_add(s, "AI> 用法：/mcp add-http 名字 URL [token]（Streamable HTTP）", C_WARN);
+                else {
+                    int rc = mcp_add_http(nm, url, n >= 3 ? token : NULL);
+                    char line[200];
+                    snprintf(line, sizeof(line), "AI> %s HTTP MCP：%s", rc == 0 ? "已添加" : "添加失败", nm);
+                    ui_hist_add(s, line, rc == 0 ? C_TEXT : C_WARN);
+                }
+            } else if (!strncmp(a, "add-zenlayer", 12)) {
+                char nm[64] = "", tenant[128] = "", provider[64] = "", token[512] = "";
+                int n = sscanf(a + 12, " %63s %127s %63s %511s", nm, tenant, provider, token);
+                if (n < 4) ui_hist_add(s, "AI> 用法：/mcp add-zenlayer 名字 租户ID 提供方 <key>（拼 https://mcp.ecn.ai/租户ID/提供方/mcp）", C_WARN);
+                else {
+                    int rc = mcp_add_zenlayer(nm, tenant, provider, token);
+                    char line[300];
+                    snprintf(line, sizeof(line), "AI> %s Zenlayer MCPG：%s（%s/%s）", rc == 0 ? "已添加" : "添加失败", nm, tenant, provider);
+                    ui_hist_add(s, line, rc == 0 ? C_TEXT : C_WARN);
+                }
+            } else if (!strncmp(a, "add", 3)) {
                 char nm[64], cmdline[400] = "";
                 sscanf(a + 3, " %63s %399[^\n]", nm, cmdline);
                 if (nm[0] && cmdline[0]) {
                     int rc = mcp_add(nm, cmdline);
                     ui_hist_add(s, rc == 0 ? "AI> 已添加 MCP 服务端" : "AI> 添加失败（配置写不了）",
                                 rc == 0 ? C_TEXT : C_WARN);
-                } else ui_hist_add(s, "AI> 用法：/mcp add 名字 <服务端命令>", C_WARN);
+                } else ui_hist_add(s, "AI> 用法：/mcp add 名字 <服务端命令>；远程用 /mcp add-http 名字 URL token", C_WARN);
             } else if (!strncmp(a, "tools", 5)) {
                 char nm[64] = "", tools[2048] = "";
                 sscanf(a + 5, " %63s", nm);
@@ -2892,10 +2912,19 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                     ui_hist_add(s, ln, C_TEXT);
                     ln = nl ? nl + 1 : NULL;
                 }
+            } else if (!strncmp(a, "zenlayer", 8)) {
+                char model[128] = "", key[512] = "";
+                int n = sscanf(a + 8, " %127s %511s", model, key);
+                if (n < 2) ui_hist_add(s, "AI> 用法：/provider zenlayer 模型 <key>（固定 base=https://gateway.theturbo.ai/v1）", C_WARN);
+                else if (remote_add("zenlayer", "openai", "https://gateway.theturbo.ai/v1", model, key) == 0) {
+                    char line[300];
+                    snprintf(line, sizeof(line), "AI> 已添加 Zenlayer AIG：%s（/provider use zenlayer 启用）", model);
+                    ui_hist_add(s, line, C_TEXT);
+                } else ui_hist_add(s, "AI> 添加失败（写配置出错）", C_WARN);
             } else if (!strncmp(a, "add", 3)) {
                 char nm[64], kind[16], base[256], model[128], key[512] = "";
                 int n = sscanf(a + 3, " %63s %15s %255s %127s %511s", nm, kind, base, model, key);
-                if (n < 4) ui_hist_add(s, "AI> 用法：/provider add 名字 openai|anthropic base_url 模型 [key]", C_WARN);
+                if (n < 4) ui_hist_add(s, "AI> 用法：/provider add 名字 openai|anthropic base_url 模型 [key]，或 /provider zenlayer 模型 <key>", C_WARN);
                 else if (remote_add(nm, kind, base, model, n >= 5 ? key : NULL) == 0) {
                     char line[300];
                     snprintf(line, sizeof(line), "AI> 已添加 %s（/provider use %s 启用）", nm, nm);

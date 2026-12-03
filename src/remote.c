@@ -18,6 +18,12 @@
 
 #define CURL "/opt/agentos/bin/curl"
 
+static const char *curl_path(void)
+{
+    if (access(CURL, X_OK) == 0) return CURL;
+    return "curl";
+}
+
 typedef struct {
     char name[64], kind[16], base[256], model[128], keyfile[256];
 } prov_t;
@@ -100,7 +106,7 @@ const char *remote_current(void) { return g_cur >= 0 ? g_p[g_cur].name : NULL; }
 int remote_use(const char *name)
 {
     if (!name || !*name || !strcmp(name, "local")) { g_cur = -1; logline("remote: 切回本地引擎"); return 0; }
-    for (int i = 0; i < g_np; i++) if (!strcmp(g_p[i].name, name)) {
+    for (int i = g_np - 1; i >= 0; i--) if (!strcmp(g_p[i].name, name)) {
         g_cur = i;
         logline("remote: 当前后端 = %s（%s %s）", g_p[i].name, g_p[i].kind, g_p[i].model);
         return 0;
@@ -239,7 +245,8 @@ int remote_ask(const char *prompt, int n_predict, char *out, size_t cap, long ti
     if (g_cur < 0) return 0;
     prov_t *p = &g_p[g_cur];
     out[0] = 0;
-    if (access(CURL, X_OK) != 0) { logline("remote: 没有 curl"); return 0; }
+    const char *cb = curl_path();
+    if (strchr(cb, '/') && access(cb, X_OK) != 0) { logline("remote: 没有 curl"); return 0; }
     /* key 可选：本地/自建 OpenAI 兼容端点（llama-server、ollama、vLLM 无鉴权）根本没有 key，
        以前这里直接 return 0，等于把"本机没有云 key 就只能用本地引擎"钉死。现在缺 key 就当匿名请求发。 */
     char key[512];
@@ -269,7 +276,7 @@ int remote_ask(const char *prompt, int n_predict, char *out, size_t cap, long ti
     long secs = timeout_ms / 1000;
     if (secs < 10) secs = 10;
     snprintf(cmd, sizeof(cmd), "%s -sS -N --connect-timeout 15 --max-time %ld %s --data-binary '%s' '%s' 2>/tmp/.rem.err",
-             CURL, secs, hdr, body, ep);
+             cb, secs, hdr, body, ep);
     FILE *pf = popen(cmd, "r");
     if (!pf) { logline("remote: popen 失败"); return 0; }
     size_t used = 0;

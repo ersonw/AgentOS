@@ -16,7 +16,7 @@
 #include <poll.h>
 #include <ctype.h>
 
-typedef struct { char name[64]; char cmd[512]; } srv_t;
+typedef struct { char name[64]; char kind[8]; char target[512]; char keyfile[300]; } srv_t;
 static srv_t g_s[16];
 static int g_n;
 
@@ -42,13 +42,74 @@ int mcp_init(void)
         char *t = strchr(line, '\t');
         if (!t) continue;
         *t++ = 0;
-        snprintf(g_s[g_n].name, 64, "%s", line);
-        snprintf(g_s[g_n].cmd, 512, "%s", t);
+        srv_t *s = &g_s[g_n];
+        memset(s, 0, sizeof(*s));
+        snprintf(s->name, sizeof(s->name), "%s", line);
+        if (!strncmp(t, "http\t", 5)) {
+            snprintf(s->kind, sizeof(s->kind), "http");
+            t += 5;
+            char *k = strchr(t, '\t');
+            if (k) { *k++ = 0; snprintf(s->keyfile, sizeof(s->keyfile), "%s", k); }
+            snprintf(s->target, sizeof(s->target), "%s", t);
+        } else {
+            snprintf(s->kind, sizeof(s->kind), "stdio");
+            snprintf(s->target, sizeof(s->target), "%s", t);
+        }
         g_n++;
     }
     fclose(f);
     logline("mcp: 载入 %d 个服务端", g_n);
     return g_n;
+}
+
+static const char *key_root(void)
+{
+    static char p[300];
+    const char *root = NULL;
+    if (access("/var/agent", W_OK) == 0) root = "/var/agent";
+    else root = "/tmp/agent";
+    mkdir(root, 0755);
+    snprintf(p, sizeof(p), "%s/mcp-keys", root);
+    mkdir(p, 0755);
+    return p;
+}
+
+static int safe_name(const char *s)
+{
+    if (!s || !*s || strlen(s) >= 64) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+        if (!isalnum(*p) && *p != '_' && *p != '-' && *p != '.') return 0;
+    return 1;
+}
+
+int mcp_add_http(const char *name, const char *url, const char *token)
+{
+    if (!safe_name(name) || !url || !*url) return -1;
+    if (strchr(url, '\t') || strchr(url, '\n') || strchr(url, '\r')) return -1;
+    char kf[320] = "";
+    if (token && *token) {
+        if (strlen(token) > 500) return -1;
+        snprintf(kf, sizeof(kf), "%s/%s.key", key_root(), name);
+        FILE *k = fopen(kf, "w");
+        if (!k) { logline("mcp: 写 key 失败 %s", kf); return -1; }
+        fputs(token, k); fclose(k);
+        chmod(kf, 0600);
+    }
+    FILE *f = fopen(conf(), "a");
+    if (!f) { logline("mcp: 配置写不了 %s", conf()); return -1; }
+    fprintf(f, "%s\thttp\t%s\t%s\n", name, url, kf);
+    fclose(f);
+    mcp_init();
+    logline("mcp: 已添加 HTTP 服务端 %s（%.120s）", name, url);
+    return 0;
+}
+
+int mcp_add_zenlayer(const char *name, const char *tenant, const char *provider, const char *token)
+{
+    if (!safe_name(tenant) || !safe_name(provider)) return -1;
+    char url[512];
+    snprintf(url, sizeof(url), "https://mcp.ecn.ai/%s/%s/mcp", tenant, provider);
+    return mcp_add_http(name, url, token);
 }
 
 int mcp_add(const char *name, const char *cmd)
@@ -66,16 +127,26 @@ int mcp_add(const char *name, const char *cmd)
 int mcp_list(char *out, size_t cap)
 {
     size_t used = 0;
-    if (!g_n) { snprintf(out, cap, "AI> 没有 MCP 服务端（/mcp add 名字 命令）"); return 0; }
+    if (!g_n) { snprintf(out, cap, "AI> 没有 MCP 服务端（/mcp add 名字 命令 或 /mcp add-http 名字 URL key）"); return 0; }
     used += snprintf(out + used, cap - used, "AI> MCP 服务端 %d 个：\n", g_n);
-    for (int i = 0; i < g_n && used + 200 < cap; i++)
-        used += snprintf(out + used, cap - used, "AI> %d) %s  命令：%.60s\n", i + 1, g_s[i].name, g_s[i].cmd);
+    for (int i = 0; i < g_n && used + 300 < cap; i++) {
+        if (!strcmp(g_s[i].kind, "http")) {
+            struct stat st;
+            int keyok = g_s[i].keyfile[0] && stat(g_s[i].keyfile, &st) == 0;
+            used += snprintf(out + used, cap - used, "AI> %d) %s  HTTP %.80s key=%s\n",
+                             i + 1, g_s[i].name, g_s[i].target, keyok ? "ok" : "缺");
+        } else {
+            used += snprintf(out + used, cap - used, "AI> %d) %s  命令：%.60s\n",
+                             i + 1, g_s[i].name, g_s[i].target);
+        }
+    }
     return g_n;
 }
 
 static srv_t *find(const char *name)
 {
-    for (int i = 0; i < g_n; i++) if (!strcmp(g_s[i].name, name)) return &g_s[i];
+    /* 同名后写入的覆盖先写入的：/mcp add-http 重复执行时至少不会再用旧 URL */
+    for (int i = g_n - 1; i >= 0; i--) if (!strcmp(g_s[i].name, name)) return &g_s[i];
     return NULL;
 }
 
@@ -91,7 +162,7 @@ static int conn_open(srv_t *s, conn_t *c)
     if (pid == 0) {
         dup2(pi[0], 0); dup2(po[1], 1); dup2(po[1], 2);
         close(pi[0]); close(pi[1]); close(po[0]); close(po[1]);
-        execl("/bin/sh", "sh", "-c", s->cmd, (char *)NULL);
+        execl("/bin/sh", "sh", "-c", s->target, (char *)NULL);
         _exit(127);
     }
     close(pi[0]); close(po[1]);
@@ -157,7 +228,7 @@ static int collect_names(const char *js, char *out, size_t cap)
 static int session(srv_t *s, const char *tool, const char *args, char *out, size_t cap, int want_list)
 {
     conn_t c;
-    if (conn_open(s, &c) != 0) { logline("mcp: 起不来 %s", s->cmd); return -1; }
+    if (conn_open(s, &c) != 0) { logline("mcp: 起不来 %s", s->target); return -1; }
     char line[8192];
     send_line(&c, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"AgentOS\",\"version\":\"" AGENTOS_VERSION "\"}}}");
     if (read_line(&c, line, sizeof(line), 15000) != 0) { logline("mcp: initialize 无响应"); conn_close(&c); return -1; }
@@ -191,6 +262,7 @@ int mcp_tools(const char *name, char *out, size_t cap)
 {
     srv_t *s = find(name);
     if (!s) return -1;
+    if (!strcmp(s->kind, "http")) return mcp_http_tools(s->target, s->keyfile, out, cap);
     return session(s, NULL, NULL, out, cap, 1);
 }
 
@@ -198,5 +270,6 @@ int mcp_call(const char *name, const char *tool, const char *args_json, char *ou
 {
     srv_t *s = find(name);
     if (!s) return -1;
+    if (!strcmp(s->kind, "http")) return mcp_http_call(s->target, s->keyfile, tool, args_json, out, cap);
     return session(s, tool, args_json, out, cap, 0);
 }
