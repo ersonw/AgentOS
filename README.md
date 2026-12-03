@@ -131,16 +131,20 @@ GGUF + squashfs-gzip，已接近熵极限，再上更强的算法只是烧 CPU �
 （`Adding CPU backend variant ggml-cpu: ...-mavx2`），运行期按 CPUID 自动选 AVX2，老 CPU 落 SSE，
 所以同一份产物在 2008 年的机器和最新桌面机上都不会 SIGILL。
 
-v1.0.0 首发实测（CI run 46374657943，12/12 步绿，约 35 分钟）：
+v1.0.0 重发实测（2026-12-03，x86_64 本地真实安装 + arm64 UEFI QEMU）：
 
 | 资产 | 字节 |
 |---|---|
-| `install.iso` | 587,948,032 |
-| `raw.img.zst` | 511,530,798（488 MiB，解压 8.0 GiB） |
-| `qcow2` | 516,639,232（493 MiB） |
+| `AgentOS-v1.0.0-x86_64-install.iso` | 181,268,480 |
+| `AgentOS-v1.0.0-x86_64.img.gz` | 117,209,362（解压 8.0 GiB） |
+| `AgentOS-v1.0.0-x86_64.qcow2` | 110,466,048 |
+| `AgentOS-v1.0.0-arm64-install.iso` | 200,611,840 |
+| `AgentOS-v1.0.0-arm64.img.gz` | 45,769,628（解压 1.6 GiB） |
+| `AgentOS-v1.0.0-arm64.qcow2` | 46,006,272 |
 
-从 Release 拉回 `raw.img.zst` → 校验哈希 → `zstd -dc \| cp --sparse=always`（4.4 s）→
+从 Release 拉回 `*.img.gz` → `gzip -t` 校验 → `gzip -dc \| cp --sparse=always`（或直接 dd）→
 QEMU 直接启动到 `interactive ready`，`/var/agent` 落盘、审计链写入正常。
+x86 安装 ISO 默认进 GRUB 安装菜单；arm64 介质带 `startup.nsh` 兜底空 NVRAM 的 EFI Shell。
 
 本地等价操作：
 ```bash
