@@ -22,10 +22,12 @@ truncate -s "$SIZE" "$RAW"
 
 echo "== 无人值守装机（$SIZE 目标盘）"
 rm -f /tmp/ci-inst.log
+# RAW 可能放在 /home/user/...（FUSE/网络文件系统不保证 POSIX 写锁）；显式关闭 QEMU 镜像锁，
+# 避免 CI 在安装阶段直接报 Failed to get "write" lock。RAW 是本脚本独占的临时盘，不存在并发写。
 qemu-system-x86_64 -machine q35 -cpu max -m 2048 -smp 2 \
   -kernel "$KERNEL" -initrd "$INITRD" \
   -append "console=ttyS0,115200 quiet AGO_INSTALL=auto AGO_INSTALL_REBOOT=0 AGO_SKIP_PROBE=1" \
-  -cdrom "$ISO" -drive file="$RAW",format=raw,if=virtio \
+  -cdrom "$ISO" -drive file="$RAW",format=raw,if=virtio,file.locking=off \
   -serial file:/tmp/ci-inst.log -display none -monitor none -nographic \
   >/tmp/ci-inst.out 2>&1 &
 QPID=$!
