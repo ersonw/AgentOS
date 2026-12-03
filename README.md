@@ -93,14 +93,19 @@ AGO_FRAME=1 ./build/agent-init-static                 # 导出 /tmp/agentos-fram
 
 ## 发布流程（GitHub Actions）
 
-推一个 tag / 建一个 Release 就会自动构建三种产物：
+推一个 tag / 建一个 Release 会同时构建 x86_64 与 aarch64 两套 **ISO / img.gz / qcow2**：
 
 | 产物 | 说明 |
 |---|---|
-| `AgentOS-<ver>-x86_64-install.iso` | 装机介质，BIOS + UEFI 双启动（直接 dd 到 U 盘） |
-| `AgentOS-<ver>-x86_64-install.iso.zst` | 同一 ISO 的 zstd 包（587MB→512MB），慢线路用，`zstd -d` 后字节一致 |
-| `AgentOS-<ver>-x86_64-raw.img.zst` | 用 ISO 在 QEMU 里无人值守装好的 8G 整盘，`zstd -d` 解开后 dd 到盘直接可开 |
-| `AgentOS-<ver>-x86_64.qcow2` | 同上，qcow2（zstd 压缩簇），云主机直接挂 |
+| `AgentOS-<ver>-x86_64-install.iso` | x86 装机介质，BIOS + UEFI 双启动（直接 dd 到 U 盘） |
+| `AgentOS-<ver>-arm64-install.iso` | arm64 UEFI 装机介质（El Torito EFI 启动，ISO 内带 p1/p2 资产） |
+| `AgentOS-<ver>-x86_64.img.gz` | **直接可启动的 4G 整盘**（不是安装器）；`gzip -d` 后 dd 到磁盘即可开机 |
+| `AgentOS-<ver>-arm64.img.gz` | **直接可启动的 arm64 GPT 整盘**（ESP + squashfs root）；`gzip -d` 后 dd 到磁盘 |
+| `AgentOS-<ver>-x86_64.qcow2` | 同 x86 整盘的 qcow2（zstd 压缩簇），云主机直接挂 |
+| `AgentOS-<ver>-arm64.qcow2` | 同 arm64 整盘的 qcow2（zstd 压缩簇） |
+
+`img.gz` 是安装完成的磁盘镜像，不是安装器：直接 `gzip -dc ... | dd of=/dev/sdX bs=4M`。
+安装器只走 ISO；不要再把 ISO 命名为 `img.gz`。默认不打包 GGUF，装完后用 `/model add` 下载。
 
 压缩选择是实测出来的：同一份 600MB 实体数据，`xz -9e` 用 4m26s 压到 523.5MB，
 `zstd -19 --long=27` 用 1m35s 压到 524MB —— 差 1MB 却差 30 倍时间。数据本身是量化
@@ -109,7 +114,14 @@ GGUF + squashfs-gzip，已接近熵极限，再上更强的算法只是烧 CPU �
 仓库自带 `vendor/kernel/`（vmlinuz + 51 个 .ko + modules.dep + 静态 busybox，约 19MB），
 所以 CI 不需要 Debian rootfs 也能复现同一套 initrd；`scripts/ci-inputs.sh` 负责把它摆成
 脚本期望的 `/home/user/agentos` 布局。引擎按 `LLAMA_TAG` 从 llama.cpp 源码构建
-（`GGML_NATIVE=OFF`，可移植基线），模型从 HuggingFace 下载。
+（`GGML_NATIVE=OFF`，可移植基线）。
+
+镜像默认**不携带 GGUF**：`scripts/09-rootfs-squashfs.sh` 的 `BUNDLE_MODEL` 默认为 0，
+`/models` 保持为空，ISO/p2 不再为默认模型多背 1.1 GB。安装完成后的首次启动会提示
+`未安装模型`；在 SSH/TUI 输入 `/model add`，先列出 Hugging Face / ModelScope 两个公开
+开源模型源，选定源后再列出可下载的 Qwen2.5 / TinyLlama GGUF，按编号下载到
+`/var/agent/models`，然后 `/model` 选择并装载。需要把模型重新打进镜像时显式
+`BUNDLE_MODEL=1 MODEL=/path/to.gguf` 重建 p2。
 
 `GGML_NATIVE=OFF` 不等于"只有 SSE 基线"：b12845 起 cmake 会打多变体 dispatch
 （`Adding CPU backend variant ggml-cpu: ...-mavx2`），运行期按 CPUID 自动选 AVX2，老 CPU 落 SSE，

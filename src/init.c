@@ -453,6 +453,48 @@ static int collect_models(char (*out)[420], int cap)
     return n;
 }
 
+/* 开源模型源目录：/model add 先列 provider，再列 provider 下的 GGUF。
+ * 只放已验证能直链下载的公开 URL；不把模型文件打进镜像，避免 ISO 默认 1.1 GB。 */
+typedef struct {
+    const char *file;
+    const char *url;
+    long bytes;
+} model_offer_t;
+
+typedef struct {
+    const char *id;
+    const char *name;
+    const char *note;
+    const model_offer_t *items;
+    int n;
+} model_provider_t;
+
+static const model_offer_t g_hf_models[] = {
+    { "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      491400032L },
+    { "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+      "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+      1117320736L },
+    { "tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf",
+      "https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf",
+      668788096L },
+};
+
+static const model_offer_t g_ms_models[] = {
+    { "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "https://modelscope.cn/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/master/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      491400032L },
+    { "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+      "https://modelscope.cn/models/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/master/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+      1117320736L },
+};
+
+static const model_provider_t g_model_providers[] = {
+    { "hf", "Hugging Face", "公开直链，免登录", g_hf_models, (int)(sizeof(g_hf_models)/sizeof(g_hf_models[0])) },
+    { "ms", "ModelScope", "国内公开直链", g_ms_models, (int)(sizeof(g_ms_models)/sizeof(g_ms_models[0])) },
+};
+
 static const char *first_model(char *buf, size_t cap)
 {
     /* 真实机器上模型可能在：initramfs 内 /models、安装后的 /opt/agentos/models、
@@ -1262,15 +1304,17 @@ static void cmd_pull(ui_state_t *s, const char *url, const char *dir)
      * 剩余空间不够（预留 64 MB）就直接拒绝并报数字，别等到写满才失败。 */
     long want = 0;
     if (access(curl, X_OK) == 0) {
-        snprintf(cmd, sizeof(cmd), "%s -fsSI --max-time 10 -o /tmp/.pullhead '%s' 2>/dev/null", curl, url);
+        snprintf(cmd, sizeof(cmd), "%s -fsSIL --max-time 10 -o /tmp/.pullhead '%s' 2>/dev/null", curl, url);
         if (system(cmd) == 0) {
             FILE *hf = fopen("/tmp/.pullhead", "r");
             if (hf) {
                 char hl[400];
+                /* -L 会把 302 和最终 CDN 两段头都打出来；必须取**最后**一个
+                 * content-length。HF 的 302 响应是 1114 字节，先命中它就会把
+                 * 469 MB 模型误判成 1 KB，下载完整文件反而报“不完整”。 */
                 while (fgets(hl, sizeof(hl), hf)) {
                     if (!strncasecmp(hl, "content-length:", 15)) {
                         want = atol(hl + 15);
-                        break;
                     }
                 }
                 fclose(hf);
@@ -1385,6 +1429,90 @@ static void cmd_pull(ui_state_t *s, const char *url, const char *dir)
              base, (double)st.st_size / 1048576.0, dt / 1000.0, dst);
     ui_hist_add(s, line, C_TEXT);
     logline("pull OK url=%s → %s %ld bytes %.1fs", url, dst, (long)st.st_size, dt / 1000.0);
+}
+
+/* /model add：开源模型源与可下载清单。
+ * 不把模型打进 ISO：先列 provider，再列该 provider 的 GGUF，编号下载走同一 /pull。
+ * 这样安装时/安装完成后都能按同一入口选择，镜像默认体积不背上 1.1 GB。 */
+static const model_provider_t *model_provider_find(const char *s)
+{
+    if (!s || !s[0]) return NULL;
+    for (size_t i = 0; i < sizeof(g_model_providers) / sizeof(g_model_providers[0]); i++) {
+        if (!strcasecmp(s, g_model_providers[i].id) || !strcasecmp(s, g_model_providers[i].name))
+            return &g_model_providers[i];
+        if (!strcmp(s, i == 0 ? "1" : "2")) return &g_model_providers[i];
+    }
+    return NULL;
+}
+
+static void cmd_model_add(ui_state_t *s, const char *arg)
+{
+    while (arg && *arg == ' ') arg++;
+    if (!arg || !*arg) {
+        ui_hist_add(s, "AI> 可选开源模型源（不预装模型，下载后 /model 切换）：", C_TEXT);
+        for (size_t i = 0; i < sizeof(g_model_providers) / sizeof(g_model_providers[0]); i++) {
+            char line[300];
+            snprintf(line, sizeof(line), "AI> %zu) %s [%s] — %s（%d 个模型）",
+                     i + 1, g_model_providers[i].name, g_model_providers[i].id,
+                     g_model_providers[i].note, g_model_providers[i].n);
+            ui_hist_add(s, line, C_TEXT);
+        }
+        ui_hist_add(s, "AI> 选择：/model add hf 或 /model add ms", C_TEXT);
+        return;
+    }
+
+    char tok[80]; const char *rest;
+    size_t tl = 0;
+    while (arg[tl] && arg[tl] != ' ' && tl < sizeof(tok) - 1) { tok[tl] = arg[tl]; tl++; }
+    tok[tl] = 0;
+    rest = arg + tl;
+    while (*rest == ' ') rest++;
+    const model_provider_t *p = model_provider_find(tok);
+    if (!p) {
+        char line[220];
+        snprintf(line, sizeof(line), "AI> 没有模型源 %s；/model add 查看可选源", tok);
+        ui_hist_add(s, line, C_WARN);
+        return;
+    }
+    if (!*rest) {
+        char line[300];
+        snprintf(line, sizeof(line), "AI> %s 可下载模型（共 %d 个，开源 GGUF）：", p->name, p->n);
+        ui_hist_add(s, line, C_TEXT);
+        for (int i = 0; i < p->n; i++) {
+            snprintf(line, sizeof(line), "AI> %d) %s — %.0f MB", i + 1,
+                     p->items[i].file, (double)p->items[i].bytes / 1048576.0);
+            ui_hist_add(s, line, C_TEXT);
+        }
+        snprintf(line, sizeof(line), "AI> 下载：/model add %s <编号>", p->id);
+        ui_hist_add(s, line, C_TEXT);
+        return;
+    }
+
+    int idx = atoi(rest);
+    if (idx < 1 || idx > p->n) {
+        char line[160];
+        snprintf(line, sizeof(line), "AI> 编号应在 1~%d（/model add %s 看清单）", p->n, p->id);
+        ui_hist_add(s, line, C_WARN);
+        return;
+    }
+    const model_offer_t *m = &p->items[idx - 1];
+    char line[700], path[640];
+    snprintf(line, sizeof(line), "AI> 开始从 %s 下载 %s（约 %.0f MB）…", p->name, m->file,
+             (double)m->bytes / 1048576.0);
+    ui_hist_add(s, line, C_TEXT);
+    snprintf(path, sizeof(path), "/var/agent/models/%s", m->file);
+    cmd_pull(s, m->url, "/var/agent/models");
+    struct stat st;
+    if (stat(path, &st) == 0 && st.st_size > 1048576) {
+        snprintf(line, sizeof(line), "AI> 下载完成：%s（%.0f MB）。输入 /model 选择，或 /model add %s 重新下载。",
+                 m->file, (double)st.st_size / 1048576.0, p->id);
+        ui_hist_add(s, line, C_TEXT);
+        logline("model add OK source=%s file=%s bytes=%lld", p->id, path, (long long)st.st_size);
+    } else {
+        snprintf(line, sizeof(line), "AI> 下载未完成：%s 不存在或小于 1 MB；看上方 /pull 结果。", m->file);
+        ui_hist_add(s, line, C_WARN);
+        logline("model add FAILED source=%s url=%s", p->id, m->url);
+    }
 }
 
 /* /model <n>：真停旧引擎、真装新模型，成功与否只看端口是否起来 + 日志时间。
@@ -2623,7 +2751,9 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
         } else if (!strncmp(q, "/model", 6)) {
             const char *arg = q + 6;
             while (*arg == ' ') arg++;
-            if (*arg) cmd_model_select(s, fb, tx, have_font, arg);
+            if (!strncmp(arg, "add", 3) && (arg[3] == 0 || arg[3] == ' '))
+                cmd_model_add(s, arg + 3);
+            else if (*arg) cmd_model_select(s, fb, tx, have_font, arg);
             else {
                 static char (*paths)[420] = NULL;
                 if (!paths) paths = malloc(64 * 420);
@@ -3198,7 +3328,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 logline("bench dt=%ldms", dt);
             }
         } else {
-            ui_hist_add(s, "AI> 可用命令：/help  /model [/n]  /agent [status|commands]  /pull <url>  /git <repo>  /gh <repo> [资产]  /apps  /skill  /provider  /version  /update [/apply]  /timer  /every  /sched  /mcp  /cdp  /sh  /memory  /recall  /devices  /kbd  /clip  /bench  /clear", C_WARN);
+            ui_hist_add(s, "AI> 可用命令：/help  /model [/n|add [来源] [编号]]  /agent [status|commands]  /pull <url>  /git <repo>  /gh <repo> [资产]  /apps  /skill  /provider  /version  /update [/apply]  /timer  /every  /sched  /mcp  /cdp  /sh  /memory  /recall  /devices  /kbd  /clip  /bench  /clear", C_WARN);
         }
         s->busy = 0;
         ui_set_status(s, "就绪");
@@ -4008,7 +4138,10 @@ int main(int argc, char **argv)
     { const char *cp = getenv("AGO_CDP_PORT"); if (cp) cdp_set_port(atoi(cp)); }
     { const char *ch = getenv("AGO_CDP_HOST"); if (ch) cdp_set_host(ch); }
     ui_set_status(&ui, "%s", is_pid1 ? "PID1 - agent loop 就绪" : "测试模式");
-    ui_hist_add(&ui, "AI> AgentOS 已启动。输入 /model 选择模型，或 /pull 下载。", C_TEXT);
+    if (strcmp(ui.model, "未加载模型") != 0)
+        ui_hist_add(&ui, "AI> AgentOS 已启动。输入 /model 选择模型，或 /model add 下载新模型。", C_TEXT);
+    else
+        ui_hist_add(&ui, "AI> 未安装模型。输入 /model add 选择开源模型源，下载后 /model 切换。", C_WARN);
 
     /* 真对话：把一轮问答跑出来并放进对话框，然后导出一帧 PNG 留证 */
     if (nb && getenv("AGO_FRAME") && strcmp(getenv("AGO_FRAME"), "0")) {

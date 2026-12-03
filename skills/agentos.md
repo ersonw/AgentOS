@@ -16,7 +16,7 @@
 | 命令 | 用途 |
 |---|---|
 | `/version` | 查看 AgentOS、内核、模型、后端版本 |
-| `/model` / `/model <n>` | 列出或切换本地模型 |
+| `/model` / `/model <n>` | 列出或切换本地模型；`/model add` 先列开源模型源，再列可下载模型，按编号下载 |
 | `/provider` | 列出远端 provider；`/provider use <name>` 切换并持久化，切远端会卸载本地模型 |
 | `/provider zenlayer <模型> <API_KEY>` | 添加 Zenlayer AI Gateway（固定 base `https://gateway.theturbo.ai/v1`） |
 | `/provider add <名字> openai\|anthropic <base_url> <模型> <key>` | 添加任意兼容 provider |
@@ -34,7 +34,7 @@
 | `/tasks` | 查看子 agent 任务 |
 | `/task <一句话>` / `/task !<命令> -- <问题>` | 起一个子 agent 执行任务 |
 | `/sh <命令>` | 执行 shell 命令（cwd 在 `/var/agent` 或 `/tmp`） |
-| `/pull <URL>` | 下载 GGUF 模型到数据分区 |
+| `/pull <URL>` | 直接下载 GGUF 模型到数据分区（`/model add` 内部也走这条） |
 | `/git <repo>` | 从 GitHub 拉源码并构建/解包 |
 | `/gh <repo> [资产]` | 从 GitHub Release 安装资产 |
 | `/apps` | 列出已安装应用/入口 |
@@ -81,3 +81,13 @@ RUN: /mcp call zg WebSearch {"search_query":"今天的 AI 新闻","search_engine
 - 不要假设 `/mcp` 工具已自动可用；先 `tools` 再 `call`。
 - 不要把 `/provider zenlayer` 的 key 写进对话正文、日志或 `mcp.tsv` 之外的可读文件。
 - 不要在一条 `RUN:` 里写 `&&`、`;`、管道或重定向；需要组合逻辑时，用 `/sh` 一次执行，且只在你确有必要时使用。
+
+## 模型获取
+
+镜像默认**不携带 GGUF**。安装完成后在 SSH/TUI 输入 `/model add`：
+
+1. 列出 Hugging Face / ModelScope 两个公开开源模型源；
+2. 选择源后再列出可下载的 Qwen2.5 / TinyLlama 等 GGUF；
+3. 按编号下载到 `/var/agent/models`，再用 `/model` 选择并装载。
+
+下载走 `/pull` 的预检、续传、GGUF 魔数校验和 7 天暂存回收；不要把密钥或模型 URL 写死进镜像。

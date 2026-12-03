@@ -41,7 +41,7 @@ BB=${BB:-/home/user/agentos/busybox-static}
 
 echo "[2/4] 骨架 + PID1"
 sudo rm -rf "$TINY"
-sudo mkdir -p "$TINY"/{bin,dev,proc,sys,tmp,etc,newroot}
+sudo mkdir -p "$TINY"/{bin,dev,proc,sys,tmp,etc,newroot,root/.ssh,var/agent,opt/agentos/bin,opt/agentos/share/ssh}
 sudo cp "$BB" "$TINY/bin/busybox"; sudo chmod 755 "$TINY/bin/busybox"
 for a in sh ls cat mount umount mkdir ps dmesg sleep echo insmod lsmod reboot poweroff switch_root; do
   sudo ln -sf /bin/busybox "$TINY/bin/$a"
@@ -49,6 +49,37 @@ done
 # /init 就是 agent-init 本尊：它负责挂 squashfs 根并 chroot exec 磁盘上的自己
 sudo install -m 755 "$AGENT_INIT" "$TINY/init"
 cmp -s "$AGENT_INIT" "$TINY/init" || { echo "init 与 build 产物不一致"; exit 1; }
+
+echo "[2b/4] SSH/TUI（安装器与 live 也要能开机自启 SSH）"
+# 安装器/live 不 switch_root 到 p2，直接跑 initramfs；早期只把 dropbear 放进 p2，
+# 于是安装阶段日志只有 "sshd: 缺 /opt/agentos/bin/dropbear"，远端进不来。
+# 这里把同一套 dropbear、TUI、主机密钥和授权公钥带进 initramfs，并补齐 dropbear
+# 取用户/家目录/校验 shell 所需的 /etc/passwd、/etc/group、/etc/shells。
+PAYLOAD=${PAYLOAD:-$SRC/build/payload}
+for f in dropbear agentos-tui; do
+  if [ -x "$PAYLOAD/bin/$f" ]; then
+    sudo install -m 755 "$PAYLOAD/bin/$f" "$TINY/opt/agentos/bin/$f"
+  else
+    echo "  ! payload 缺 bin/$f（对应登录能力不可用）"
+  fi
+done
+if [ -f "$PAYLOAD/share/ssh/dropbear_ed25519_host_key" ]; then
+  sudo install -m 600 "$PAYLOAD/share/ssh/dropbear_ed25519_host_key" "$TINY/opt/agentos/share/ssh/dropbear_ed25519_host_key"
+else
+  echo "!! payload 缺 dropbear 主机密钥，initramfs 的 SSH 无法启动" >&2
+fi
+if [ -f "$PAYLOAD/share/ssh/authorized_keys" ]; then
+  sudo install -m 600 "$PAYLOAD/share/ssh/authorized_keys" "$TINY/root/.ssh/authorized_keys"
+else
+  echo "  ! payload 缺 authorized_keys（initramfs 的 SSH 只能连接、无人能登录）"
+fi
+printf 'root:x:0:0:root:/root:/opt/agentos/bin/agentos-tui\nagent:x:1000:1000:Agent:/var/agent:/bin/sh\n' | sudo tee "$TINY/etc/passwd" >/dev/null
+printf 'root:x:0:\nagent:x:1000:\n' | sudo tee "$TINY/etc/group" >/dev/null
+printf '/bin/sh\n/opt/agentos/bin/agentos-tui\n' | sudo tee "$TINY/etc/shells" >/dev/null
+sudo chmod 700 "$TINY/root" "$TINY/root/.ssh"
+echo "  ssh: dropbear $(stat -c%s "$TINY/opt/agentos/bin/dropbear" 2>/dev/null || echo 0) B, " \
+     "tui $(stat -c%s "$TINY/opt/agentos/bin/agentos-tui" 2>/dev/null || echo 0) B, " \
+     "key $(stat -c%s "$TINY/opt/agentos/share/ssh/dropbear_ed25519_host_key" 2>/dev/null || echo 0) B"
 
 echo "[3/4] 内核模块（依赖按 modules.dep 闭合）"
 MODLIST=$(SRC_DIR="$SRC" python3 - "$KMOD/$KREL/modules.dep" <<'PYEOF'
@@ -88,7 +119,9 @@ done
 sudo cp -L "$KMOD/$KREL/modules.dep" "$TINY/lib/modules/$KREL/" 2>/dev/null || true
 # init 与 05c 曾各有一份模块清单，加模块只改一边就会漏加载（本轮 virtio-gpu 就是这么漏的）。
 # 把清单本身装进 initrd，init 优先读它，脚本与内核侧从此只有一份事实来源。
-sudo cp -L "$SRC/scripts/kmod-want.txt" "$TINY/kmod-want.txt" 2>/dev/null || true
+# 必须复制**本次构建实际用的**清单：arm64 与 x86 的清单不同（virtio_scsi/ahci 等），
+# 以前无论架构都抄 x86 的 kmod-want.txt，arm64 启动时就会漏 insmod，CD/SCSI 盘看不到。
+sudo cp -L "$KMOD_WANT" "$TINY/kmod-want.txt" 2>/dev/null || sudo cp -L "$SRC/scripts/kmod-want.txt" "$TINY/kmod-want.txt" 2>/dev/null || true
 
 # 字体与拼音表必须跟着 initramfs 走：从 ISO/U 盘直接开机时，机器上根本没有 p2，
 # switch_root 找不到 squashfs 就留在 initramfs，若字体只在 p2 里，UI 全黑（本轮实测）。

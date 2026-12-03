@@ -47,3 +47,6 @@ drivers/gpu/drm/scheduler/gpu-sched
 drivers/gpu/drm/virtio/virtio-gpu
 drivers/media/rc/rc-core
 drivers/media/cec/core/cec
+drivers/ata/libahci
+drivers/ata/ahci
+drivers/scsi/virtio_scsi

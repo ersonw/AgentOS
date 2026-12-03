@@ -3,7 +3,7 @@
 #
 # p1（FAT32）只放引导资产（内核 + 精简 initrd + GRUB），系统本体在 p2：
 #   /opt/agentos  引擎 llama-server、全部 CPU 后端变体、字体词表、agent-init
-#   /models       GGUF 模型（开箱即用那一个）
+#   /models       可选 GGUF（BUNDLE_MODEL=1 才打包；默认空，装后 /model add 下载）
 #   /init         -> /opt/agentos/bin/agent-init（switch_root 之后磁盘上的 PID1）
 #   /bin/busybox  AGO_SHELL 子 shell 用
 # 内核 cmdline：root=/dev/vda2 rootfstype=squashfs rootwait
@@ -13,12 +13,15 @@ SRC=$(cd "$(dirname "$0")/.." && pwd)
 AGO=/home/user/agentos
 PAYLOAD=${PAYLOAD:-$SRC/build/payload}
 MODEL=${MODEL:-$AGO/models/qwen2.5-1.5b-instruct-q4_k_m.gguf}
+BUNDLE_MODEL=${BUNDLE_MODEL:-0}   # 0=不把默认 GGUF 打进 p2；安装后由 /model add 下载
 ROOT=${ROOT:-/tmp/ago-root}
 OUT=${OUT:-$SRC/build/install/p2.img}
 
 command -v mksquashfs >/dev/null || { echo "缺 mksquashfs（apt install squashfs-tools）"; exit 1; }
 [ -x "$PAYLOAD/bin/llama-server" ] || { echo "缺 payload：先跑 scripts/06-payload.sh"; exit 1; }
-[ -f "$MODEL" ] || { echo "缺模型 $MODEL"; exit 1; }
+if [ "$BUNDLE_MODEL" = "1" ]; then
+  [ -f "$MODEL" ] || { echo "BUNDLE_MODEL=1 但缺模型 $MODEL"; exit 1; }
+fi
 
 echo "[1/4] 搭根树"
 sudo rm -rf "$ROOT"
@@ -162,8 +165,13 @@ sudo mkdir -p "$ROOT/lib64"
 sudo cp -L /lib64/ld-linux-x86-64.so.2 "$ROOT/lib64/" 2>/dev/null || \
 sudo cp -L /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$ROOT/lib/" 2>/dev/null || true
 
-echo "[4/4] 模型 + mksquashfs（$(du -h "$MODEL" | cut -f1)）"
-sudo cp "$MODEL" "$ROOT/models/"
+echo "[4/4] mksquashfs（BUNDLE_MODEL=$BUNDLE_MODEL）"
+if [ "$BUNDLE_MODEL" = "1" ]; then
+  echo "  默认模型 $(du -h "$MODEL" | cut -f1) 随镜像打包"
+  sudo cp "$MODEL" "$ROOT/models/"
+else
+  echo "  不打包默认模型；/models 为空，安装后 /model add 下载"
+fi
 mkdir -p "$(dirname "$OUT")"
 rm -f "$OUT"
 # 必须 sudo：/root 是 0700 root-owned，非 root 跑 mksquashfs 读不进去 —— 实测它**静默跳过**
