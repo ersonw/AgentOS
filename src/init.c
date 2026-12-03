@@ -3180,17 +3180,38 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 }
                 if (!got) ui_hist_add(s, "AI> （无输出）", C_DIM);
                 else {
+                    /* E303：旧版 /sh 把输出硬截成前 10 行，`ps`、`ls -l`、日志一类的
+                     * 真实命令超过 10 行就永远看不到后半段。历史本身已经支持
+                     * PgUp/PgDn 翻页，这里改为保留最后 120 行；超过 120 行时在
+                     * 末尾提示总行数，并建议用 head/tail/grep 进一步缩小。 */
+                    int total = 0;
+                    for (size_t i = 0; i < got; i++) if (out[i] == '\n') total++;
+                    if (got && out[got - 1] != '\n') total++;
+                    int max_show = 120;
+                    int skip = total > max_show ? total - max_show : 0;
                     int shown = 0;
                     char *ln = out;
-                    while (ln && *ln && shown < 10) {
+                    while (ln && *ln) {
                         char *nl = strchr(ln, '\n');
                         if (nl) *nl = 0;
-                        char line[300]; snprintf(line, sizeof(line), "AI> %.240s", ln);
-                        ui_hist_add(s, line, C_TEXT);
-                        shown++;
+                        if (skip > 0) skip--;
+                        else if (shown < max_show) {
+                            char line[300];
+                            snprintf(line, sizeof(line), "AI> %.240s", ln);
+                            ui_hist_add(s, line, C_TEXT);
+                            shown++;
+                        }
                         ln = nl ? nl + 1 : NULL;
                     }
-                    if (shown == 10) ui_hist_add(s, "AI> …（输出过长，只显示前 10 行）", C_DIM);
+                    if (total > shown) {
+                        char note[180];
+                        snprintf(note, sizeof(note),
+                                 "AI> …（共 %d 行，只显示最后 %d 行；完整内容请用 head/tail/grep 缩小）",
+                                 total, shown);
+                        ui_hist_add(s, note, C_DIM);
+                    }
+                    if (rr->truncated)
+                        ui_hist_add(s, "AI> …（输出超过 6000 字节，已截断；完整内容请重定向到文件再读）", C_DIM);
                 }
             }
         } else if (!strncmp(q, "/memory", 7)) {
