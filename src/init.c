@@ -3196,9 +3196,27 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                         if (nl) *nl = 0;
                         if (skip > 0) skip--;
                         else if (shown < max_show) {
-                            char line[300];
-                            snprintf(line, sizeof(line), "AI> %.240s", ln);
-                            ui_hist_add(s, line, C_TEXT);
+                            /* E304：E303 只按输出行数保留，单行仍用 %.240s 硬截断。
+                             * `curl` 返回一行 JSON、`ls -l` 长路径、日志单行超过 240 字节
+                             * 时会丢行尾；历史每条 text 有 1024 字节，按 UTF-8 边界把
+                             * 长行分成多条 AI>（每段最多 240 字节），PgUp/PgDn 可看全。 */
+                            const char *p = ln;
+                            size_t remain = strlen(p);
+                            while (remain > 0) {
+                                size_t take = remain > 240 ? 240 : remain;
+                                if (take < remain) {
+                                    while (take > 0 && ((unsigned char)p[take] & 0xC0) == 0x80) take--;
+                                    if (take == 0) take = 1;   /* 非法 UTF-8 也不死循环 */
+                                }
+                                char chunk[256];
+                                memcpy(chunk, p, take);
+                                chunk[take] = 0;
+                                char line[300];
+                                snprintf(line, sizeof(line), "AI> %s", chunk);
+                                ui_hist_add(s, line, C_TEXT);
+                                p += take;
+                                remain -= take;
+                            }
                             shown++;
                         }
                         ln = nl ? nl + 1 : NULL;
