@@ -2029,19 +2029,61 @@ static void utf8_sanitize(char *s)
 /* 完整对话记忆（跨轮、跨重启由调用方持久化）：
  * 只记用户原话和最终回答，不把工具中间结果/推理链当成用户对话灌回去。 */
 static void chat_ctx_save(void);
+
+/* 8 MiB 是 provider 上下文的安全上限，不是“超过就静默丢掉”的理由。
+ * 溢出时先把最早一段的用户问题压成一条长期记忆（下一次 chat_ctx_build 会注入），
+ * 再从内存历史里移除这段；这样丢的是可回忆的摘要，而不是一整段用户事实。
+ * 返回实际移除的字节数。 */
+static size_t chat_ctx_compact(size_t need)
+{
+    size_t used = strlen(g_chat_ctx);
+    size_t dropped = 0;
+    while (used + need >= sizeof(g_chat_ctx) && used > 0) {
+        size_t drop = used / 2;
+        if (drop < 1) break;
+        char *nl = strchr(g_chat_ctx + drop, '\n');
+        if (nl) drop = (size_t)(nl - g_chat_ctx) + 1;
+        else drop = used;                 /* 没有换行边界时最多整段摘要，别切坏 UTF-8 */
+
+        char sum[560];
+        size_t su = 0;
+        int users = 0;
+        const char *end = g_chat_ctx + drop;
+        const char *p = g_chat_ctx;
+        su += snprintf(sum, sizeof(sum), "[上下文压缩] 移除最早 %zu 字节", drop);
+        while (p < end && su + 80 < sizeof(sum)) {
+            const char *q = memchr(p, '\n', (size_t)(end - p));
+            size_t len = q ? (size_t)(q - p) : (size_t)(end - p);
+            if (len > 9 && !memcmp(p, "用户：", 9)) {
+                size_t take = len - 9;
+                if (take > 48) take = 48;
+                users++;
+                su += snprintf(sum + su, sizeof(sum) - su, "；用户：%.*s", (int)take, p + 9);
+            }
+            if (!q) break;
+            p = q + 1;
+        }
+        if (!users) snprintf(sum, sizeof(sum), "[上下文压缩] 移除最早 %zu 字节（无用户提问）", drop);
+        utf8_sanitize(sum);
+        mem_add(sum);                      /* 摘要进长期记忆，下一轮请求会带上 */
+        memmove(g_chat_ctx, g_chat_ctx + drop, used - drop + 1);
+        used -= drop;
+        dropped += drop;
+        logline("ctx: 历史超限，压缩最早 %zu 字节 → 记忆，剩余 %zu 字节", drop, used);
+    }
+    return dropped;
+}
+
 static void chat_ctx_add(const char *q, const char *a)
 {
     if (!q || !*q || !a || !*a) return;
     size_t used = strlen(g_chat_ctx);
     size_t add = strlen(q) + strlen(a) + 16;
+    chat_ctx_compact(add);
+    used = strlen(g_chat_ctx);
     if (used + add >= sizeof(g_chat_ctx)) {
-        /* 超出 4MB 时丢最早的一半，按换行边界切，避免切坏 UTF-8。 */
-        size_t drop = used / 2;
-        char *nl = strchr(g_chat_ctx + drop, '\n');
-        if (nl) drop = (size_t)(nl - g_chat_ctx) + 1;
-        memmove(g_chat_ctx, g_chat_ctx + drop, used - drop + 1);
-        used -= drop;
-        logline("ctx: 历史超过 %u 字节，丢弃最早 %zu 字节", (unsigned)sizeof(g_chat_ctx), drop);
+        logline("ctx: 单轮内容超过 %u 字节，尾部截断", (unsigned)sizeof(g_chat_ctx));
+        add = sizeof(g_chat_ctx) - used - 1;   /* snprintf 保证不越界，日志留证 */
     }
     snprintf(g_chat_ctx + used, sizeof(g_chat_ctx) - used,
              "用户：%s\n助手：%s\n", q, a);
@@ -2072,8 +2114,12 @@ static void chat_ctx_save(void)
 {
     FILE *f = fopen(chat_ctx_path(), "w");
     if (!f) return;
-    fwrite(g_chat_ctx, 1, strlen(g_chat_ctx), f);
+    size_t n = strlen(g_chat_ctx);
+    fwrite(g_chat_ctx, 1, n, f);
+    fflush(f);
+    fsync(fileno(f));                 /* 断电/崩溃后仍要能载入，不靠下一次关机刷盘 */
     fclose(f);
+    logline("ctx: 历史落盘 %zu 字节", n);
 }
 
 static void chat_ctx_load(void)

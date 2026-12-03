@@ -76,6 +76,8 @@ int mem_add(const char *summary)
     FILE *f = fopen(memfile(), "a");
     if (!f) { logline("mem: 写入失败 %s", memfile()); return -1; }
     fprintf(f, "%ld\t%s\n", (long)time(NULL), summary);
+    fflush(f);
+    fsync(fileno(f));                 /* 记忆必须在电源丢失后还在，不能只留在页缓存 */
     fclose(f);
     logline("mem: 记录 %.120s", summary);
     return 0;
@@ -126,7 +128,73 @@ int mem_search(const char *kw, char *out, size_t cap)
     return hit;
 }
 
-/* 给 provider 的长期记忆片段：优先按当前问题做关键词命中；
+/* 中文没有空格，整句 strcasestr 很难命中“用户喜欢蓝色”这类记忆：
+ * 这里在整句精确命中之外，再加中文二字片段和英文单词的相关度评分。
+ * 不引入向量库/外部模型，纯本地、可解释，也不会把记忆变成不可控的“猜”。 */
+static const unsigned char *mem_next_char(const unsigned char *p)
+{
+    if (!p || !*p) return p;
+    if (*p < 0x80) return p + 1;
+    if ((*p & 0xE0) == 0xC0) return p + 2;
+    if ((*p & 0xF0) == 0xE0) return p + 3;
+    if ((*p & 0xF8) == 0xF0) return p + 4;
+    return p + 1;
+}
+
+static int mem_bytes_has(const char *body, const char *needle, size_t n)
+{
+    if (!body || !needle || !n) return 0;
+    size_t bl = strlen(body);
+    if (n > bl) return 0;
+    for (size_t i = 0; i + n <= bl; i++)
+        if (!memcmp(body + i, needle, n)) return 1;
+    return 0;
+}
+
+static int mem_score(const char *body, const char *query)
+{
+    if (!body || !query || !*query) return 0;
+    if (strcasestr(body, query)) return 100;
+
+    int score = 0;
+    /* 英文/数字词：长度 >=2 才参与，避免 "a" 这种噪声。 */
+    const unsigned char *p = (const unsigned char *)query;
+    while (*p) {
+        if (isalnum(*p)) {
+            const unsigned char *b = p;
+            while (*p && (isalnum(*p) || *p == '_')) p++;
+            if (p - b >= 2) {
+                char w[64];
+                size_t n = (size_t)(p - b);
+                if (n >= sizeof(w)) n = sizeof(w) - 1;
+                memcpy(w, b, n); w[n] = 0;
+                if (strcasestr(body, w)) score += 2;
+            }
+            continue;
+        }
+        p++;
+    }
+
+    /* 中文二字片段：只在两个字符都是多字节时生成，ASCII 不重复算。 */
+    p = (const unsigned char *)query;
+    while (*p) {
+        const unsigned char *a = p;
+        const unsigned char *b = mem_next_char(p);
+        if (*b && *a >= 0x80 && *b >= 0x80) {
+            const unsigned char *c = mem_next_char(b);
+            size_t n = (size_t)(c - a);
+            char pair[16];
+            if (n < sizeof(pair)) {
+                memcpy(pair, a, n); pair[n] = 0;
+                if (mem_bytes_has(body, pair, n)) score++;
+            }
+        }
+        p = b;
+    }
+    return score;
+}
+
+/* 给 provider 的长期记忆片段：优先按当前问题做相关性命中；
  * 没有命中时退最近 4 条（模型仍能看到用户长期偏好，而不是完全丢掉记忆）。 */
 int mem_context(const char *query, char *out, size_t cap)
 {
@@ -135,6 +203,7 @@ int mem_context(const char *query, char *out, size_t cap)
     FILE *f = fopen(memfile(), "r");
     if (!f) return 0;
     char hit[16][600], last[4][600];
+    int hs[16] = {0};
     int nh = 0, nl = 0;
     char l[600];
     while (fgets(l, sizeof(l), f)) {
@@ -146,8 +215,34 @@ int mem_context(const char *query, char *out, size_t cap)
             snprintf(last[3], sizeof(last[0]), "%s", l);
         }
         nl++;
-        if (query && *query && strcasestr(l, query) && nh < 16)
-            snprintf(hit[nh++], sizeof(hit[0]), "%s", l);
+
+        char body[600] = "";
+        long ts = 0;
+        if (sscanf(l, "%ld\t%599[^\n]", &ts, body) != 2)
+            snprintf(body, sizeof(body), "%s", l);
+        int score = (query && *query) ? mem_score(body, query) : 0;
+        if (score <= 0) continue;
+        /* 只保留得分最高的 16 条；同分按文件顺序稳定。 */
+        int pos = nh;
+        if (nh == 16) {
+            int min = 0;
+            for (int i = 1; i < 16; i++) if (hs[i] < hs[min]) min = i;
+            if (score <= hs[min]) continue;
+            pos = min;
+            for (int i = min; i < 15; i++) {
+                snprintf(hit[i], sizeof(hit[i]), "%s", hit[i + 1]);
+                hs[i] = hs[i + 1];
+            }
+            nh = 15;
+        }
+        while (pos > 0 && hs[pos - 1] < score) {
+            snprintf(hit[pos], sizeof(hit[pos]), "%s", hit[pos - 1]);
+            hs[pos] = hs[pos - 1];
+            pos--;
+        }
+        snprintf(hit[pos], sizeof(hit[pos]), "%s", l);
+        hs[pos] = score;
+        if (nh < 16) nh++;
     }
     fclose(f);
     if (!nh) {
@@ -164,7 +259,8 @@ int mem_context(const char *query, char *out, size_t cap)
             snprintf(body, sizeof(body), "%s", hit[i]);
         used += snprintf(out + used, cap - used, "- %s\n", body);
     }
-    logline("mem: 注入长期记忆 %d 条（query=%.40s）", nh, query ? query : "");
+    logline("mem: 注入长期记忆 %d 条（query=%.40s，最高分=%d）", nh,
+            query ? query : "", nh ? hs[0] : 0);
     return nh;
 }
 
