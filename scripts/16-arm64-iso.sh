@@ -3,7 +3,7 @@
 #
 # arm64 之前只有 GPT 磁盘安装盘（14），没有 ISO。这里用与 x86 同构的
 # “介质里放 p1.img/p2.img”布局，做一个 UEFI 固件能直接启动的 ISO：
-#   EFI 引导镜像：EFI/BOOT/BOOTAA64.EFI + grub.cfg + vmlinuz + initrd.img
+#   EFI 引导镜像：EFI/BOOT/BOOTAA64.EFI + grub.cfg + vmlinuz + initrd.img + startup.nsh
 #   ISO 根：boot/install/{p1.img,p2.img}
 # 目标盘的 GPT/ESP 写入仍由 guest 内 src/install.c 完成，宿主只预造 p1（ESP）与 p2。
 set -euo pipefail
@@ -39,7 +39,13 @@ configfile $prefix/grub.cfg
 EOF
 # arm64-efi 没有 efi_uga；iso9660 必须显式带进 EFI，否则 search 看不到 ISO 根
 grub-mkimage -O arm64-efi -d "$MODDIR" -p /EFI/BOOT -c "$WORK/embed.cfg"   -o "$WORK/efi/EFI/BOOT/BOOTAA64.EFI"   iso9660 search search_fs_file part_gpt part_msdos fat ext2 normal linux configfile serial all_video
-(cd "$WORK/efi" && MTOOLS_SKIP_CHECK=1 mcopy -s -i "$WORK/efi.img" EFI ::/)
+# 同 13：空 NVRAM 的 AAVMF 可能先掉进 EFI Internal Shell，不自动试
+# \EFI\BOOT\BOOTAA64.EFI；EFI FAT 根加 startup.nsh 作为兜底。
+cat > "$WORK/efi/startup.nsh" <<'EOF'
+@echo -off
+\EFI\BOOT\BOOTAA64.EFI
+EOF
+(cd "$WORK/efi" && MTOOLS_SKIP_CHECK=1 mcopy -s -i "$WORK/efi.img" EFI startup.nsh ::/)
 
 echo "[2/5] 放 ISO 根：kernel/initrd/grub.cfg + 安装资产 p1/p2"
 cp "$K" "$WORK/iso/boot/agentos/vmlinuz"

@@ -106,6 +106,8 @@ AGO_FRAME=1 ./build/agent-init-static                 # 导出 /tmp/agentos-fram
 
 `img.gz` 是安装完成的磁盘镜像，不是安装器：直接 `gzip -dc ... | dd of=/dev/sdX bs=4M`。
 安装器只走 ISO；不要再把 ISO 命名为 `img.gz`。默认不打包 GGUF，装完后用 `/model add` 下载。
+arm64 的 ESP 额外带 `startup.nsh`：部分 UEFI 在空 NVRAM 下会先掉进 EFI Internal Shell，
+脚本会自动执行 `\EFI\BOOT\BOOTAA64.EFI`，不需要人工敲 `fs0:`；正常固件仍直接走 BOOTAA64.EFI。
 
 压缩选择是实测出来的：同一份 600MB 实体数据，`xz -9e` 用 4m26s 压到 523.5MB，
 `zstd -19 --long=27` 用 1m35s 压到 524MB —— 差 1MB 却差 30 倍时间。数据本身是量化

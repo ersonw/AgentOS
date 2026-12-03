@@ -2,7 +2,7 @@
 # 13-arm64-uefi-disk.sh — 把 arm64 的 squashfs(p2) + 内核 + initrd 装成一个 UEFI 可启动的 GPT 盘
 #
 # 布局（与 x86 安装器同构，便于以后复用写盘逻辑）：
-#   p1  ESP   2048s–133119s  FAT32  64MB   /EFI/BOOT/BOOTAA64.EFI + grub.cfg + vmlinuz + initrd.img
+#   p1  ESP   2048s–133119s  FAT32  64MB   /EFI/BOOT/BOOTAA64.EFI + grub.cfg + vmlinuz + initrd.img + startup.nsh
 #   p2  root  133120s 起       squashfs（09-rootfs-squashfs.sh 产出）
 #   盘尾不再留 p3：arm64 首版装机只做"能启动、能进对话框"，审计落 p1（init 已能退化处理）
 #
@@ -68,7 +68,16 @@ menuentry "AgentOS arm64 (squashfs root)" {
   initrd /initrd.img
 }
 EOF
-(cd "$OUT/espdir" && MTOOLS_SKIP_CHECK=1 mcopy -s -i "$OUT/esp.img" EFI "vmlinuz-$KREL" initrd.img ::/)
+# 有些 arm64 UEFI（实测 QEMU AAVMF）在空 NVRAM 下会先报
+# Boot0002 "UEFI Misc Device" Not Found，然后掉进 EFI Internal Shell；
+# 它不会自动尝试 \EFI\BOOT\BOOTAA64.EFI，但会自动执行 ESP 根目录的 startup.nsh。
+# 这里加一个相对路径启动脚本作为兜底：正常固件直接走 BOOTAA64.EFI，不受影响；
+# 掉 Shell 的固件也能在 5 秒倒计时后自动进 GRUB，不需要人工敲 fs0:。
+cat > "$OUT/espdir/startup.nsh" <<'EOF'
+@echo -off
+\EFI\BOOT\BOOTAA64.EFI
+EOF
+(cd "$OUT/espdir" && MTOOLS_SKIP_CHECK=1 mcopy -s -i "$OUT/esp.img" EFI "vmlinuz-$KREL" initrd.img startup.nsh ::/)
 MTOOLS_SKIP_CHECK=1 mdir -i "$OUT/esp.img" ::/ | tail -3
 
 echo "[3/4] 组 GPT 盘（p1 ESP + p2 squashfs + p3 审计数据盘）"
