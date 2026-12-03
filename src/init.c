@@ -1795,6 +1795,38 @@ static void main_tool_make_sysinfo_answer(void)
 }
 
 
+/* free -m 的两行输出同样是固定列语义：header 的 total…available，Mem: 行
+ * 的 6 个值。1.5B 实测在第二轮会把已执行的 free -m 原样再要一遍（r108b：
+ * 843 s 才结束，且答案还额外塞了 CPU），对这种系统事实直接解析收口。 */
+static void main_tool_make_free_answer(const char *out)
+{
+    char buf[MAIN_TOOL_OUT];
+    snprintf(buf, sizeof(buf), "%s", out ? out : "");
+    char *save = NULL;
+    char *line = strtok_r(buf, "\n", &save);
+    while (line) {
+        char *sp = NULL;
+        char *tok[12];
+        int nt = 0;
+        char *t = strtok_r(line, " \t\r", &sp);
+        while (t && nt < (int)(sizeof(tok) / sizeof(tok[0]))) {
+            tok[nt++] = t;
+            t = strtok_r(NULL, " \t\r", &sp);
+        }
+        /* free -m: "Mem:" + total used free shared buff/cache available */
+        if (nt >= 7 && !strcmp(tok[0], "Mem:")) {
+            const char *total = tok[1];
+            const char *avail = tok[nt - 1];
+            snprintf(g_mt.final_text, sizeof(g_mt.final_text),
+                     "总内存 %s MB，可用 %s MB。", total, avail);
+            logline("main tool free -> deterministic answer total=%s avail=%s",
+                    total, avail);
+            return;
+        }
+        line = strtok_r(NULL, "\n", &save);
+    }
+}
+
 /* df -h / 的表格列语义固定：Filesystem Size Used Avail Use% Mounted on。
  * 1.5B 在终答轮会把 Size 和 Avail 混读（本轮 r106a 实测把 0 可用读成 1.1G），
  * 对这种一眼可解析的系统事实直接用工具结果收口，避免模型采样波动。 */
@@ -1938,6 +1970,8 @@ static int main_tool_run(ui_state_t *s, const char *ans)
         main_tool_digest_add(cmds[i], out);
         if (nc == 1 && rc == 0 && !strcmp(cmds[i], "df -h /"))
             main_tool_make_df_answer(out);
+        else if (nc == 1 && rc == 0 && !strcmp(cmds[i], "free -m"))
+            main_tool_make_free_answer(out);
 
         snprintf(g_mt.ctx + strlen(g_mt.ctx), sizeof(g_mt.ctx) - strlen(g_mt.ctx),
                  "[工具 #%d] $ %s\n退出码=%d 耗时=%ldms%s\n%.*s\n",
