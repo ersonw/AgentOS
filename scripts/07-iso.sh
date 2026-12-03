@@ -19,6 +19,24 @@ KERNEL=${KERNEL:-/home/user/agentos/rootfs/boot/vmlinuz-$KREL_DEF}
 # 拿它做安装介质会"装完 65MB 就报成功"，磁盘根本开不了机（本轮实测踩到）。
 INITRD=${INITRD:-$(ls $SRC/build/install/initramfs-root.cpio.zst 2>/dev/null || echo $SRC/build/install/initramfs-root.cpio.gz)}
 OUT=${OUT:-$SRC/build/agentos-live.iso}
+# arm64 不能走 GRUB 的 grub-mkrescue 双启动路径：它没有 legacy BIOS，也不需要
+# x86 的 boot.img/core.img。交给已经验证过 UEFI El Torito 布局的 16-arm64-iso.sh，
+# 否则 07 会先在 08 的 efi_uga.mod 上断，再在 boot.img 检查上断。
+if [ "$ARCH" = aarch64 ]; then
+  ASSETS=${ASSETS:-$SRC/build/install}
+  [ -f "$KERNEL" ] || { echo "缺内核 $KERNEL"; exit 1; }
+  [ -f "$INITRD" ] || { echo "缺 initramfs $INITRD"; exit 1; }
+  echo "[arm64] 重打 p1 ESP + UEFI ISO（08 -> 16）"
+  ARCH=aarch64 KERNEL="$KERNEL" INITRD="$INITRD" OUTDIR="$ASSETS" \
+    bash "$SRC/scripts/08-install-assets.sh"
+  [ -f "$ASSETS/p2.img" ] || { echo "缺 $ASSETS/p2.img（先跑 09-rootfs-squashfs.sh）"; exit 1; }
+  # 注意不能写成 `exec bash 16.sh K=...`：脚本名后面的 K=... 是位置参数，
+  # 不是环境变量，16 会退回 build/install-arm64/esp.img（旧 64MB ESP），把刚造的
+  # 69MB p1 丢掉。必须用 env 明确传进去，否则又会打出一张“用旧引导件”的 ISO。
+  exec env K="$KERNEL" P2="$ASSETS/p2.img" ESP="$ASSETS/p1.img" \
+    BOOTEFI="$ASSETS/BOOTAA64.EFI" INITRD="$INITRD" OUT="$OUT" OUTDIR="$ASSETS" \
+    DEFAULT="${DEFAULT:-0}" bash "$SRC/scripts/16-arm64-iso.sh"
+fi
 WORK=/tmp/ago-iso
 GFXPAYLOAD=${GFXPAYLOAD:-1024x768x24}
 # GRUB 的 gfxpayload 决定内核拿到的 bpp：24=32bpp 常见，16=x16（老 VGA 机器）。

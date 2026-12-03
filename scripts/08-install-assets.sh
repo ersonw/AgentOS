@@ -29,10 +29,12 @@ P1_MB=${P1_MB:-64}           # 只放引导件：内核 8MB + initrd 十几 MB +
 KERNEL_MB=$(( ($(stat -c%s "$KERNEL") + 1048575) / 1048576 ))
 INITRD_MB=$(( ($(stat -c%s "$INITRD") + 1048575) / 1048576 ))
 GRUB_MB=0
+# 本机把 arm64 模块目录做成指向 /home/user/agentos/grub-arm64/... 的软链时，
+# du -sm 会把软链本身算成 0MB，p1 就被估小、mcopy 又报 Disk full。这里跟随软链。
 for d in "/usr/lib/grub/$EFI_FMT"; do
-  [ -d "$d" ] && GRUB_MB=$((GRUB_MB + $(du -sm "$d" | cut -f1)))
+  [ -d "$d" ] && GRUB_MB=$((GRUB_MB + $(du -smL "$d" | cut -f1)))
 done
-[ "$ARCH" = x86_64 ] && GRUB_MB=$((GRUB_MB + $(du -sm /usr/lib/grub/i386-pc | cut -f1)))
+[ "$ARCH" = x86_64 ] && GRUB_MB=$((GRUB_MB + $(du -smL /usr/lib/grub/i386-pc | cut -f1)))
 P1_NEED=$((KERNEL_MB + INITRD_MB + GRUB_MB + 8))
 if [ "$P1_MB" -lt "$P1_NEED" ]; then
   echo "  p1 自动放大：${P1_MB}MB -> ${P1_NEED}MB（kernel ${KERNEL_MB} + initrd ${INITRD_MB} + GRUB ${GRUB_MB} + 8 余量）"
@@ -54,7 +56,13 @@ cp "$KERNEL" "$WORK/p1/boot/agentos/vmlinuz"
 cp "$INITRD" "$WORK/p1/boot/agentos/initramfs.cpio.gz"
 
 # 磁盘上的菜单：与 ISO 同一套（ASCII、gfxpayload、串口），但路径指向分区内文件
-cat > "$WORK/p1/grub/grub.cfg" <<'EOF'
+# 串口名是架构事实：x86 的 8250 是 ttyS0，arm64 QEMU virt/多数服务器是 ttyAMA0。
+# 旧模板两架构都写 ttyS0，arm64 装出来的盘会完全没有串口日志。
+case "$ARCH" in
+  x86_64)  SERIAL_CONSOLE=ttyS0 ;;
+  aarch64) SERIAL_CONSOLE=ttyAMA0 ;;
+esac
+cat > "$WORK/p1/grub/grub.cfg" <<EOF
 set timeout=5
 set default=0
 serial --unit=0 --speed=115200
@@ -63,32 +71,41 @@ terminal_output console serial
 
 menuentry "AgentOS (standard boot)" {
     set gfxpayload=1024x768x24
-    linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet
+    linux /boot/agentos/vmlinuz console=${SERIAL_CONSOLE},115200 quiet
     initrd /boot/agentos/initramfs.cpio.gz
 }
 menuentry "AgentOS (safe: force CPU baseline backend)" {
     set gfxpayload=1024x768x24
-    linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet GGML_BACKEND_PATH=/opt/agentos/lib/backends/base
+    linux /boot/agentos/vmlinuz console=${SERIAL_CONSOLE},115200 quiet GGML_BACKEND_PATH=/opt/agentos/lib/backends/base
     initrd /boot/agentos/initramfs.cpio.gz
 }
 menuentry "AgentOS (debug: serial shell + verbose engine)" {
     set gfxpayload=1024x768x24
-    linux /boot/agentos/vmlinuz console=ttyS0,115200 AGO_SHELL=1 AGO_ENGINE_LOG=console AGO_ENGINE_WAIT=1800000
+    linux /boot/agentos/vmlinuz console=${SERIAL_CONSOLE},115200 AGO_SHELL=1 AGO_ENGINE_LOG=console AGO_ENGINE_WAIT=1800000
     initrd /boot/agentos/initramfs.cpio.gz
 }
 menuentry "AgentOS (keyboard: German)" {
     set gfxpayload=1024x768x24
-    linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_KBD_LAYOUT=de
+    linux /boot/agentos/vmlinuz console=${SERIAL_CONSOLE},115200 quiet AGO_KBD_LAYOUT=de
     initrd /boot/agentos/initramfs.cpio.gz
 }
 menuentry "AgentOS (keyboard: French)" {
     set gfxpayload=1024x768x24
-    linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_KBD_LAYOUT=fr
+    linux /boot/agentos/vmlinuz console=${SERIAL_CONSOLE},115200 quiet AGO_KBD_LAYOUT=fr
     initrd /boot/agentos/initramfs.cpio.gz
 }
 EOF
+# arm64 的 AAVMF 在空 NVRAM 下可能先掉进 EFI Internal Shell，自动执行 ESP 根的
+# startup.nsh；x86 没这个兜底需求，保持原样。
+if [ "$ARCH" = aarch64 ]; then
+  printf '@echo -off\n\\EFI\\BOOT\\BOOTAA64.EFI\n' > "$WORK/p1/startup.nsh"
+fi
 
-echo "[2/4] GRUB 两段（BIOS core.img + EFI BOOTX64.EFI），都用同一个内嵌 config"
+if [ "$ARCH" = x86_64 ]; then
+  echo "[2/4] GRUB 两段（BIOS core.img + EFI BOOTX64.EFI），都用同一个内嵌 config"
+else
+  echo "[2/4] GRUB EFI（$EFI_NAME），用同一个内嵌 config"
+fi
 # 内嵌 config 不写死 (hd0,msdos1)：按文件搜索分区，换机器/换插口都能找到自己
 cat > "$WORK/embed.cfg" <<'EOF'
 search --file --no-floppy --set=root /grub/grub.cfg
@@ -96,7 +113,11 @@ set prefix=($root)/grub
 normal
 EOF
 MODS_B="biosdisk part_msdos fat search search_fs_file normal configfile linux all_video serial echo test"
-MODS_E="part_gpt part_msdos fat search search_fs_file normal configfile linux all_video serial echo test efi_gop efi_uga"
+# arm64-efi 没有 efi_uga（13/16 脚本早有同样注释）；把它塞进 arm64 的 grub-mkimage
+# 会直接 cannot open ...efi_uga.mod，08 在 07 之前就断掉。双架构共用这一份清单时
+# 必须按架构裁剪，而不是让 x86 的模块名把 arm64 构建卡死。
+MODS_E="part_gpt part_msdos fat search search_fs_file normal configfile linux all_video serial echo test efi_gop"
+[ "$ARCH" = x86_64 ] && MODS_E="$MODS_E efi_uga"
 # arm64 没有 legacy BIOS 这一段：只出 BOOTAA64.EFI（GPT/ESP 启动），
 # 这也意味着 arm64 目前只能"从 ISO 启动"，装机写盘（需要 GPT+ESP 逻辑）另行实现。
 if [ "$ARCH" = x86_64 ]; then
@@ -107,6 +128,11 @@ if [ "$ARCH" = x86_64 ]; then
   [ "$(stat -c%s "$OUTDIR/core.img")" -le $((2047*512)) ] || { echo "core.img 超过 MBR 空档"; exit 1; }
 fi
 grub-mkimage -O "$EFI_FMT" -p /grub -c "$WORK/embed.cfg" -o "$WORK/p1/EFI/BOOT/$EFI_NAME" $MODS_E
+# 07 的 arm64 分支要交给 16-arm64-iso.sh，16 需要独立的 BOOTAA64.EFI 文件；
+# 以前 08 只把它写进 p1.img，07 在 x86 的 boot.img/core.img 检查处就断了。
+if [ "$ARCH" = aarch64 ]; then
+  cp "$WORK/p1/EFI/BOOT/$EFI_NAME" "$OUTDIR/BOOTAA64.EFI"
+fi
 
 echo "[3/4] 把文件塞进 FAT"
 export MTOOLS_SKIP_CHECK=1
@@ -115,6 +141,9 @@ mcopy -i "$OUTDIR/p1.img" "$WORK/p1/boot/agentos/vmlinuz" ::/boot/agentos/vmlinu
 mcopy -i "$OUTDIR/p1.img" "$WORK/p1/boot/agentos/initramfs.cpio.gz" ::/boot/agentos/initramfs.cpio.gz
 mcopy -i "$OUTDIR/p1.img" "$WORK/p1/grub/grub.cfg" ::/grub/grub.cfg
 mcopy -i "$OUTDIR/p1.img" "$WORK/p1/EFI/BOOT/$EFI_NAME" "::/EFI/BOOT/$EFI_NAME"
+if [ "$ARCH" = aarch64 ]; then
+  mcopy -i "$OUTDIR/p1.img" "$WORK/p1/startup.nsh" ::/startup.nsh
+fi
 
 # GRUB 模块目录一并铺进分区：EFI 下 `linux` 会自动去 $prefix/x86_64-efi/linuxefi.mod
 # 拉模块（UEFI 实测就报过 "file /grub/x86_64-efi/linuxefi.mod not found"），

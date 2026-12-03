@@ -14,7 +14,12 @@ K=${K:-/home/user/agentos/arm64/k/boot/vmlinuz-$KREL}
 P2=${P2:-$OUTDIR/p2.img}
 ESP=${ESP:-$OUTDIR/esp.img}
 BOOTEFI=${BOOTEFI:-$OUTDIR/BOOTAA64.EFI}
-MODDIR=${MODDIR:-/home/user/agentos/grub-arm64/usr/lib/grub/arm64-efi}
+# CI runner 的 grub-efi-arm64-bin 把模块装在 /usr/lib/grub/arm64-efi；
+# 本机曾用 Debian 包解包到 /home/user/agentos/grub-arm64。两者都认，缺哪个报哪个。
+MODDIR=${MODDIR:-/usr/lib/grub/arm64-efi}
+if [ ! -d "$MODDIR" ] && [ -d /home/user/agentos/grub-arm64/usr/lib/grub/arm64-efi ]; then
+  MODDIR=/home/user/agentos/grub-arm64/usr/lib/grub/arm64-efi
+fi
 INITRD=${INITRD:-$OUTDIR/initramfs-root.cpio.zst}
 OUT=${OUT:-$OUTDIR/AgentOS-arm64-install.iso}
 EFI_MB=${EFI_MB:-64}
@@ -66,6 +71,12 @@ menuentry "AgentOS arm64 (live, no install)" {
   initrd /boot/agentos/initrd.img
 }
 EOF
+# release.yml 沿用 x86 的 DEFAULT=3（x86 菜单第 4 项才是安装），arm64 只有 3 项；
+# 越界值会让 GRUB 停在菜单/未定义项。夹到 0..2，默认 0=安装。
+DEFAULT=${DEFAULT:-0}
+case "$DEFAULT" in 0|1|2) ;; *) DEFAULT=0 ;; esac
+sed -i "s/^set default=0/set default=$DEFAULT/" "$WORK/iso/EFI/BOOT/grub.cfg"
+echo "  DEFAULT=$DEFAULT"
 # p1 = arm64 ESP（13 生成，含 BOOTAA64.EFI + kernel/initrd）；p2 = squashfs 根
 cp "$ESP" "$WORK/iso/boot/install/p1.img"
 cp "$P2"  "$WORK/iso/boot/install/p2.img"

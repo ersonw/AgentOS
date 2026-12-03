@@ -163,6 +163,10 @@ bash scripts/06-payload.sh  # build/payload = 安装后的 /opt/agentos（bin + 
 bash scripts/05c-root-initrd.sh  # 必须在 06 之后：initrd 要装 TUI/dropbear/curl
 bash scripts/09-rootfs-squashfs.sh && bash scripts/08-install-assets.sh
 OUT=build/agentos-install2.iso DEFAULT=3 bash scripts/07-iso.sh  # 07 自动取 05c 刚生成的 zst/gz
+# arm64 本地：12 先产 build/install-arm64/{p2.img,initramfs-root.cpio.zst}；07 会自动转 16
+ARCH=aarch64 KERNEL=/home/user/agentos/arm64/k/boot/vmlinuz-6.1.0-50-arm64 \
+  INITRD=build/install-arm64/initramfs-root.cpio.zst ASSETS=build/install-arm64 \
+  OUT=build/agentos-arm64-install.iso DEFAULT=0 bash scripts/07-iso.sh
 bash scripts/ci-install-image.sh      # -> build/release/{agentos-raw.img, agentos.qcow2}
 ```
 
@@ -312,6 +316,24 @@ p1 放大到 79MB，安装器的 p1/p2 几何仍从 p1.img 实测大小计算。
 8G 盘，p1 LBA 2048/161792 扇区（79MB）、p2 LBA 163840/577536 扇区、p3 LBA
 741376，`install: 完成，用时 9.9 s，共写 362 MB`，冷启动首启 `datapart` 格式化 p3、
 SSH `NONINTERACTIVE_OK`；默认 zstd ISO 约 393M，同样启动到 `interactive ready`。
+
+E309 修复 arm64 安装介质构建链。此前 `release.yml` 的 arm64 job 调 `08` 时，`08` 的
+EFI 模块清单无条件带 `efi_uga`，而 arm64-efi 没有这个模块，`grub-mkimage` 直接
+`cannot open .../efi_uga.mod`；即使绕过，`07-iso.sh` 仍按 x86 要求 `boot.img/core.img`，
+arm64 又没有这两个资产。现在 `08` 按架构裁模块，并用 `du -smL` 跟随 GRUB 模块软链，
+arm64 p1 从 64MB 自动放大到 69MB（kernel 32 + initrd 10 + GRUB 19 + 8 余量）；
+arm64 的 p1 带 `startup.nsh`、串口改成 `ttyAMA0`；`07` 检测到 arm64 后先把新 p1 交给
+`16-arm64-iso.sh`，用 `env` 传 `K/P2/ESP/OUT`，避免把赋值当成位置参数而回退到旧的
+64MB ESP。`16` 的模块目录同时认 CI 的 `/usr/lib/grub/arm64-efi` 和本地解包目录，并把
+release 传下来的越界 `DEFAULT=3` 夹到菜单范围。QEMU 实测：最终 arm64 安装 ISO
+`agentos-e309-arm64-install.iso` 510,136,320 B，装到 8G 空盘 p1 LBA 2048/141312
+（69MB）、p2 LBA 143360/638976（312MB）、p3 LBA 782336/15992833（8.2GB），
+`install: 完成，用时 3.8 s，共写 8191 MB`；冷启动首启把 p3 格式化为 ext4
+（8188.3MB，resize 8187.3→新分区末尾），SSH `NONINTERACTIVE_OK`，版本
+`v1.0.0-7-gf1e79f6`。arm64 live ISO 510,136,320 B，`LIVE_OK` 与同版本。x86 用同一份
+`08` 重打 ISO 仍能到 `interactive ready`。arm64 的 p1 GRUB 仍会先打印 `com0` 串口
+告警（内核 `ttyAMA0` 正常），属于下一轮串口终端清理边界；release.yml 的 arm64 job
+仍只产 ISO + p2，img.gz/qcow2 尚未补齐。
 
 ### CustomBrowser（内置浏览器）
 
