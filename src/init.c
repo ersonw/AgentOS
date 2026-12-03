@@ -2995,7 +2995,7 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
              * 用 --help 探到结果写成 /var/agent/skills/<name>.md，agent 下次直接读。 */
             const char *a = q + 6;
             while (*a == ' ') a++;
-            static char buf[4096];
+            static char buf[8192];
             if (!*a || !strncmp(a, "list", 4)) {
                 skills_list(buf, sizeof(buf));
                 char *ln = buf;
@@ -3009,15 +3009,24 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
                 char nm[128] = "";
                 sscanf(a + 4, " %127s", nm);
                 if (!nm[0]) ui_hist_add(s, "AI> 用法：/skill show <命令名>", C_WARN);
-                else if (skills_show(nm, buf, sizeof(buf)) == 0) {
-                    char *ln = buf;
-                    while (ln && *ln) {
-                        char *nl = strchr(ln, '\n');
-                        if (nl) *nl = 0;
-                        ui_hist_add(s, ln, C_TEXT);
-                        ln = nl ? nl + 1 : NULL;
-                    }
-                } else ui_hist_add(s, buf, C_WARN);
+                else {
+                    char probe[600] = "";
+                    /* 内置 agentos 的正文是随 payload 的 .md；第一次 show 时先 seed，
+                     * 否则用户看到的是“还没有 skill”，而不是命令总览。 */
+                    int erc = skills_ensure(nm, probe, sizeof(probe));
+                    int src = erc == 0 ? skills_show(nm, buf, sizeof(buf)) : -1;
+                    logline("skill: show %s ensure=%d(%s) show=%d bytes=%zu",
+                            nm, erc, probe, src, src == 0 ? strlen(buf) : 0);
+                    if (src == 0) {
+                        char *ln = buf;
+                        while (ln && *ln) {
+                            char *nl = strchr(ln, '\n');
+                            if (nl) *nl = 0;
+                            ui_hist_add(s, ln, C_TEXT);
+                            ln = nl ? nl + 1 : NULL;
+                        }
+                    } else ui_hist_add(s, probe[0] ? probe : buf, C_WARN);
+                }
             } else if (!strncmp(a, "probe", 5)) {
                 char nm[128] = "";
                 sscanf(a + 5, " %127s", nm);

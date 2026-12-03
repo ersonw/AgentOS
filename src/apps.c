@@ -762,8 +762,15 @@ int skills_show(const char *name, char *out, size_t cap)
 {
     char p[512];
     if (skill_path(name, p, sizeof(p)) != 0 || access(p, R_OK) != 0) {
-        snprintf(out, cap, "还没有 %s 的 skill：先 /skill probe %s", name, name);
-        return -1;
+        /* 内置命令（尤其 agentos）第一次 show 时先落盘，再读；否则用户看到的
+         * 是“还没有 skill”，而 /skill show 本来就应当能读到命令总览。 */
+        char msg[600] = "";
+        if (skills_ensure(name, msg, sizeof(msg)) != 0 ||
+            skill_path(name, p, sizeof(p)) != 0 || access(p, R_OK) != 0) {
+            snprintf(out, cap, "还没有 %s 的 skill：先 /skill probe %s", name, name);
+            return -1;
+        }
+        logline("skill: show 自动落盘 %s（%s）", name, msg);
     }
     FILE *f = fopen(p, "r");
     if (!f) { snprintf(out, cap, "读不了 %s", p); return -1; }
