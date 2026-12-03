@@ -4306,7 +4306,23 @@ static void ime_sync(ui_state_t *s, ime_t *im)
         snprintf(s->cand[i], sizeof(s->cand[i]), "%s", im->cand[i]);
 }
 
-static void on_term(int sig) { (void)sig; logline("SIGTERM: 落盘并退出"); _exit(0); }
+/* PID1 不能像普通进程那样 _exit(0)：内核会认为 init 被杀，直接
+ * Kernel panic - Attempted to kill init!。BusyBox 的 reboot/poweroff 是向
+ * PID1 发信号，由 init 负责 sync + reboot 系统调用；E299b 实测 reboot
+ * 只发 SIGTERM，旧 on_term 直接 _exit(0)，串口立即 panic。
+ * 这里按信号分派：TERM=重启，USR1=停机，USR2=关机；任何 reboot 失败都
+ * 保持 PID1 存活，宁可不重启也不能让内核 panic。 */
+static void power_action(int cmd, const char *why)
+{
+    if (getpid() != 1) _exit(0);          /* 测试模式允许正常退出 */
+    logline("%s: sync + reboot(cmd=%d)", why, cmd);
+    sync();
+    if (reboot(cmd) != 0) logline("%s: reboot 失败 errno=%d，PID1 保持存活", why, errno);
+    while (1) pause();                    /* 系统调用失败时绝不退出 PID1 */
+}
+static void on_term(int sig) { (void)sig; power_action(RB_AUTOBOOT, "SIGTERM"); }
+static void on_halt(int sig) { (void)sig; power_action(RB_HALT_SYSTEM, "SIGUSR1"); }
+static void on_poweroff(int sig) { (void)sig; power_action(RB_POWER_OFF, "SIGUSR2"); }
 
 /* 装机后自检：从 sysfs 枚举目标盘的分区，不靠设备名猜。
  * 之前这里按 "/dev/%s1" 拼，NVMe 上拼成 /dev/nvme0n11（真实是 nvme0n1p1），
@@ -4514,6 +4530,8 @@ int main(int argc, char **argv)
         signal(SIGINT, SIG_IGN);
         signal(SIGCHLD, SIG_DFL);   /* 不能忽略：pclose/waitpid 靠它回收子进程 */
         signal(SIGTERM, on_term);
+        signal(SIGUSR1, on_halt);
+        signal(SIGUSR2, on_poweroff);
         /* initramfs 启动时这些还没挂，PID1 负责挂 */
         mkdir("/dev", 0755); mkdir("/proc", 0755); mkdir("/sys", 0755);
         {   /* 挂载结果必须落日志：三个里少一个，"找不到磁盘/找不到分区"的根因就藏在静默失败后面 */
