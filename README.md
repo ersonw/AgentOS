@@ -583,17 +583,18 @@ E302 起 `/sh cb` 不再依赖 python3：`scripts/11b-custombrowser-full.sh` 会
 ### MCP Gateway（MCPG）
 
 MCPG 是 MCP Streamable HTTP 服务，端点规则为
-`https://mcp.ecn.ai/{租户ID}/{提供方}/mcp`，鉴权同样是 `Authorization: Bearer <API_KEY>`。
-租户 ID 是控制台 MCP 网关 URL / 配置里的 `{CID}`（也叫租户 ID），不是 API Key。
+`https://mcp.ecn.ai/{租户ID}/{提供方}/mcp`，默认鉴权是 `Authorization: Bearer <API_KEY>`；
+key 在 AgentOS 侧是**可选**的，不填时按匿名请求发送，不创建 keyfile、不发送 Authorization，
+是否放行由服务端决定。租户 ID 是控制台 MCP 网关 URL / 配置里的 `{CID}`（也叫租户 ID），不是 API Key。
 
 ```text
-/mcp add-zenlayer zg <租户ID> zhipu <API_KEY>
+/mcp add-zenlayer zg <租户ID> zhipu [API_KEY]
 /mcp tools zg
 /mcp call zg WebSearch {"search_query":"今天的 AI 新闻","search_engine":"search_std","count":5}
 ```
 
-`add-zenlayer` 只是拼 URL；其他 MCPG 提供方同理，例如 `bochaai`、`jina`、`tavily`、`firecrawl`。
-也可直接加任意远程 MCP：
+`add-zenlayer` 只是拼 URL，key 可省略；其他 MCPG 提供方同理，例如 `bochaai`、`jina`、
+`tavily`、`firecrawl`。也可直接加任意远程 MCP：
 
 ```text
 /mcp add-http <名字> <完整URL> [token]

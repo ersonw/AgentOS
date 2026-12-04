@@ -38,7 +38,9 @@ static int safe_url(const char *u)
 static int read_key(const char *keyfile, char *out, size_t cap)
 {
     out[0] = 0;
-    if (!keyfile || !*keyfile) return 0;
+    /* 没有 keyfile 不是“读到空 key”，而是匿名请求：必须返回 -1，
+     * 否则调用方会写出空的 `Authorization: Bearer `，把无鉴权端点打成 401。 */
+    if (!keyfile || !*keyfile) return -1;
     FILE *f = fopen(keyfile, "r");
     if (!f) return -1;
     if (!fgets(out, cap, f)) out[0] = 0;

@@ -24,7 +24,7 @@
 | `/mcp` | 列出已配置的 MCP 服务端 |
 | `/mcp add <名字> <stdio命令>` | 添加本地 stdio MCP 服务端 |
 | `/mcp add-http <名字> <URL> [token]` | 添加远程 Streamable HTTP MCP |
-| `/mcp add-zenlayer <名字> <租户ID> <provider> <key>` | 按 `https://mcp.ecn.ai/{租户ID}/{provider}/mcp` 添加 |
+| `/mcp add-zenlayer <名字> <租户ID> <provider> [key]` | 按 `https://mcp.ecn.ai/{租户ID}/{provider}/mcp` 添加；不填 key 走匿名 |
 | `/mcp tools <名字>` | 列出该服务端的工具名 |
 | `/mcp call <名字> <工具> <JSON参数>` | 调用远程/本地 MCP 工具 |
 | `/skill list` | 列出内置命令与应用 |
@@ -48,6 +48,11 @@
 | `/clear` | 清空当前对话 |
 
 ## 远程 MCP 的调用顺序
+
+远程 HTTP MCP 的 key 是**可选**的：`/mcp add-http <名字> <URL>` 与
+`/mcp add-zenlayer <名字> <租户ID> <provider>` 不填 key 时按匿名请求发送，
+不创建 keyfile，也不发送 `Authorization` 头。服务端如果仍返回 401，那是服务端
+要求鉴权，不是 AgentOS 本地强制 key；不要把 401 改写成“未配置 key”。
 
 MCP 工具不是自动挂进模型工具表；需要显式两步：
 

@@ -5,11 +5,11 @@
 
 int main(int argc, char **argv)
 {
-    if (argc < 3) {
-        fprintf(stderr, "usage: %s <url> <token>\n", argv[0]);
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s <url> [token]\n", argv[0]);
         return 2;
     }
-    if (mcp_add_http("httpmock", argv[1], argv[2]) != 0) {
+    if (mcp_add_http("httpmock", argv[1], argc >= 3 ? argv[2] : NULL) != 0) {
         fprintf(stderr, "mcp_add_http failed\n");
         return 2;
     }

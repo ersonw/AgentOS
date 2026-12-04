@@ -14,7 +14,7 @@ int  mcp_call(const char *name, const char *tool, const char *args_json, char *o
 int  mcp_http_tools(const char *url, const char *keyfile, char *out, size_t cap);
 int  mcp_http_call(const char *url, const char *keyfile, const char *tool,
                    const char *args_json, char *out, size_t cap);
-/* 添加 HTTP MCP 服务端；token 会落 0600 keyfile，mcp.tsv 只存路径 */
+/* 添加 HTTP MCP 服务端；token 可选：为空时匿名访问，非空才落 0600 keyfile，mcp.tsv 只存路径 */
 int  mcp_add_http(const char *name, const char *url, const char *token);
 /* 按 Zenlayer MCPG 的 {tenant}/{provider}/mcp 规则拼 URL 并添加 */
 int  mcp_add_zenlayer(const char *name, const char *tenant, const char *provider, const char *token);

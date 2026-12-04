@@ -14,6 +14,7 @@ PROTOCOL = "2025-06-18"
 
 class Handler(BaseHTTPRequestHandler):
     token = "test-key"
+    require_auth = True
     calls = 0
     accept_version = None
 
@@ -21,6 +22,8 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _auth(self):
+        if not self.require_auth:
+            return self.headers.get("Authorization", "") == ""
         return self.headers.get("Authorization", "") == "Bearer " + self.token
 
     def _send_json(self, code, obj):
@@ -99,8 +102,11 @@ def main():
     ap.add_argument("--token", default="test-key")
     ap.add_argument("--accept-version", default=None,
                     help="只接受这个 MCP 协议版本，用于测 2024-11-05 降级")
+    ap.add_argument("--no-auth", action="store_true",
+                    help="匿名模式：只接受不带 Authorization 的请求")
     a = ap.parse_args()
     Handler.token = a.token
+    Handler.require_auth = not a.no_auth
     Handler.accept_version = a.accept_version
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
     print(f"mcp-http-mock on 127.0.0.1:{a.port}", flush=True)

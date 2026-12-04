@@ -151,14 +151,15 @@ int mcp_add(const char *name, const char *cmd)
 int mcp_list(char *out, size_t cap)
 {
     size_t used = 0;
-    if (!g_n) { snprintf(out, cap, "AI> 没有 MCP 服务端（/mcp add 名字 命令 或 /mcp add-http 名字 URL key）"); return 0; }
+    if (!g_n) { snprintf(out, cap, "AI> 没有 MCP 服务端（/mcp add 名字 命令 或 /mcp add-http 名字 URL [key]）"); return 0; }
     used += snprintf(out + used, cap - used, "AI> MCP 服务端 %d 个：\n", g_n);
     for (int i = 0; i < g_n && used + 300 < cap; i++) {
         if (!strcmp(g_s[i].kind, "http")) {
             struct stat st;
             int keyok = g_s[i].keyfile[0] && stat(g_s[i].keyfile, &st) == 0;
+            const char *keystate = !g_s[i].keyfile[0] ? "未配置（匿名）" : keyok ? "ok" : "缺（文件不存在）";
             used += snprintf(out + used, cap - used, "AI> %d) %s  HTTP %.80s key=%s\n",
-                             i + 1, g_s[i].name, g_s[i].target, keyok ? "ok" : "缺");
+                             i + 1, g_s[i].name, g_s[i].target, keystate);
         } else {
             used += snprintf(out + used, cap - used, "AI> %d) %s  命令：%.60s\n",
                              i + 1, g_s[i].name, g_s[i].target);

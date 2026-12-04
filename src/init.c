@@ -3364,11 +3364,11 @@ static void submit_turn(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
             } else if (!strncmp(a, "add-zenlayer", 12)) {
                 char nm[64] = "", tenant[128] = "", provider[64] = "", token[512] = "";
                 int n = sscanf(a + 12, " %63s %127s %63s %511s", nm, tenant, provider, token);
-                if (n < 4) ui_hist_add(s, "AI> 用法：/mcp add-zenlayer 名字 租户ID 提供方 <key>（拼 https://mcp.ecn.ai/租户ID/提供方/mcp）", C_WARN);
+                if (n < 3) ui_hist_add(s, "AI> 用法：/mcp add-zenlayer 名字 租户ID 提供方 [key]（拼 https://mcp.ecn.ai/租户ID/提供方/mcp；不填 key 走匿名）", C_WARN);
                 else {
-                    int rc = mcp_add_zenlayer(nm, tenant, provider, token);
+                    int rc = mcp_add_zenlayer(nm, tenant, provider, n >= 4 ? token : NULL);
                     char line[300];
-                    snprintf(line, sizeof(line), "AI> %s Zenlayer MCPG：%s（%s/%s）", rc == 0 ? "已添加" : "添加失败", nm, tenant, provider);
+                    snprintf(line, sizeof(line), "AI> %s Zenlayer MCPG：%s（%s/%s，%s）", rc == 0 ? "已添加" : "添加失败", nm, tenant, provider, n >= 4 ? "带 key" : "匿名");
                     ui_hist_add(s, line, rc == 0 ? C_TEXT : C_WARN);
                 }
             } else if (!strncmp(a, "add", 3)) {
