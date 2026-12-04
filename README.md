@@ -407,6 +407,26 @@ E312 修 arm64 安装盘 p1 的 GRUB serial 终端。`08-install-assets.sh` 的 
 `datapart` 把 p3 格式化为 ext4 并 resize，dropbear 监听 22，5,448 ms
 `interactive ready`。x86 回归的 p1 仍 64MB 并保留三行串口配置。未 push、未发版。
 
+E313 把 `cbmcpd` 固化进 AgentOS 的开机自启和 `/mcp` 默认列表。此前 `06`/`12`
+的 payload 只放浏览器本体，`09` 没有 cbmcpd 装配分支，PID1 启动链也只起 sshd；
+`mcp.c` 的 `mcp_init()` 在 `/var/agent/mcp.tsv` 不存在时直接返回空列表，所以镜像首启
+既没有进程也没有默认服务端。现在：
+- `tools/cbmcpd/main.go` 实现 HTTP `127.0.0.1:9333/mcp` 到
+  `custombrowser -mcp`（一行一个 JSON）的桥，保持 `Mcp-Session-Id: cb-local` 和
+  `Mcp-Protocol-Version: 2024-11-05`；`vendor/cbmcpd/` 带 x86_64 5,370,008 B、
+  aarch64 5,177,496 B 两份静态二进制，`11b-custombrowser-full.sh` 在 `06` 与 `12`
+  两条 payload 链都安装到 `bin/cbmcpd`，`09` 装配校验缺它直接失败。
+- `init.c` 在 PID1 的 sshd 之后调用 `cbmcpd_spawn()`，日志落
+  `/var/agent/cbmcpd.log`；`mcp.c` 首启只在 `mcp.tsv` 没有 `cb` 时追加
+  `cb<TAB>http<TAB>http://127.0.0.1:9333/mcp<TAB>`，用户已有同名项（含旧 stdio 项）
+  不覆盖。
+- QEMU 实测：x86 装好盘冷启动 `cbmcpd pid=233`、1,892 ms；arm64 直装盘
+  `pid=188`、1,349 ms；两架构 `POST /mcp initialize` 都是 200、335 B，
+  `Mcp-Session-Id: cb-local`；x86/arm64 的 `/mcp tools cb` 均返回 cb 工具名。
+  最终 `AgentOS-v1.0.0-x86_64.img.gz` 346,311,205 B、
+  `AgentOS-v1.0.0-aarch64.img.gz` 350,821,282 B；ISO 分别为 415,457,280 B /
+  513,837,056 B。
+
 ### CustomBrowser（内置浏览器）
 
 x86_64 与 arm64 的 CustomBrowser 安装包（用户上传的 `CustomBrowser-linux-*.run`）由
