@@ -5051,10 +5051,26 @@ int main(int argc, char **argv)
         int rc = tgt ? install_to_disk(tgt, assets, ssh_key) : -1;
         free(ssh_key);
         logline("装机: %s (rc=%d)", rc == 0 ? "成功" : (rc == 2 ? "跳过（目标盘已装过）" : "失败"), rc);
+        /* 先固定本轮的重启策略：下面切根前会清掉 AGO_INSTALL_REBOOT，若事后再看
+         * 环境变量，显式 AGO_INSTALL_REBOOT=0 会被误判成“未设置”，切根失败时
+         * 反而走默认重启。 */
+        int reboot_wanted = !getenv("AGO_INSTALL_REBOOT") ||
+                            strcmp(getenv("AGO_INSTALL_REBOOT"), "0") != 0;
         if (rc == 2) {
             /* 不擦盘、也不自动重启回介质：真机上那样会"装一次 → 重启 → 再擦一次"死循环。
              * 停在这里，把怎么继续写在串口/屏幕上。 */
             logline("装机: 目标盘已有 AgentOS，本轮不写盘；把启动顺序改成硬盘即可进系统（重装加 AGO_INSTALL_FORCE=1）");
+            if (!reboot_wanted) {
+                /* 无重启取证/无人值守路径：目标盘已有可启动系统，应该切进去继续跑，
+                 * 而不是关机。这里不写盘，只卸载介质、清安装环境后切目标 p2。 */
+                logline("装机: AGO_INSTALL_REBOOT=0，目标盘已装过但不重启，切到已有目标根继续启动");
+                if (mounted) umount("/install");
+                sync();
+                install_env_clear();
+                switch_to_real_root(argv);
+                logline("装机: 切已有目标根失败，留在安装器 initramfs（cbmcpd 不在此环境）");
+                goto install_path_done;
+            }
             sync(); sync();
             reboot(RB_POWER_OFF);
             sleep(3);
@@ -5073,7 +5089,7 @@ int main(int argc, char **argv)
             logline("装机: 失败但继续进 live（不重启），可从 /install 重试或先用起来");
             if (mounted) umount("/install");
         }
-        if (!getenv("AGO_INSTALL_REBOOT") || strcmp(getenv("AGO_INSTALL_REBOOT"), "0") != 0) {
+        if (reboot_wanted) {
             if (rc == 0 || rc == 2) {
                 logline("装机: 重启进磁盘");
                 if (mounted) umount("/install");
@@ -5093,6 +5109,7 @@ int main(int argc, char **argv)
             install_env_clear();
             switch_to_real_root(argv);
             logline("装机: 切目标根失败，留在安装器 initramfs（cbmcpd 不在此环境）");
+            goto install_path_done;
         }
         if (rc != 0 && rc != 2) {
             /* 装不上就先让系统能跑（介质自带系统）；同样不能让 AGO_INSTALL 带进新根，
@@ -5100,6 +5117,8 @@ int main(int argc, char **argv)
             install_env_clear();
             switch_to_real_root(argv);
         }
+install_path_done:
+        ;
     }
 
     /* 验证用：先造虚拟键盘并按键，事件由内核投递给 evdev */
