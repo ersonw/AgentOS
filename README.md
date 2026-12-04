@@ -131,7 +131,7 @@ GGUF + squashfs-gzip，已接近熵极限，再上更强的算法只是烧 CPU �
 （`Adding CPU backend variant ggml-cpu: ...-mavx2`），运行期按 CPUID 自动选 AVX2，老 CPU 落 SSE，
 所以同一份产物在 2008 年的机器和最新桌面机上都不会 SIGILL。
 
-v1.0.0 E302 重发实测（2026-12-04，x86_64 最终 ISO 真实安装 + arm64 UEFI QEMU）：
+v1.0.0 发布资产实测（E302 起持续更新，下表为 E317 最新尺寸）：
 
 本版在 E301 基础上修复 `/sh cb` 在 AgentOS 上报 `python3 is required`：原厂 `cb` 用
 `python3 -c` 处理 JSON，且默认数据目录落到只读 `/root`、`serve` 依赖 BusyBox 没有的
@@ -144,12 +144,12 @@ v1.0.0 E302 重发实测（2026-12-04，x86_64 最终 ISO 真实安装 + arm64 U
 
 | 资产 | 字节 |
 |---|---|
-| `AgentOS-v1.0.0-x86_64-install.iso` | 411,877,376 |
-| `AgentOS-v1.0.0-x86_64.img.gz` | 346,492,033（解压 8.0 GiB） |
-| `AgentOS-v1.0.0-x86_64.qcow2` | 340,784,640 |
-| `AgentOS-v1.0.0-arm64-install.iso` | 505,016,320 |
-| `AgentOS-v1.0.0-arm64.img.gz` | 348,274,327（解压 1.87 GiB） |
-| `AgentOS-v1.0.0-arm64.qcow2` | 350,355,456 |
+| `AgentOS-v1.0.0-x86_64-install.iso` | 415,436,800 |
+| `AgentOS-v1.0.0-x86_64.img.gz` | 346,319,460（解压 8.0 GiB） |
+| `AgentOS-v1.0.0-x86_64.qcow2` | 342,884,352 |
+| `AgentOS-v1.0.0-arm64-install.iso` | 513,839,104 |
+| `AgentOS-v1.0.0-arm64.img.gz` | 350,823,418（解压 1.87 GiB） |
+| `AgentOS-v1.0.0-arm64.qcow2` | 353,566,720 |
 
 从 Release 拉回 `*.img.gz` → `gzip -t` 校验 → `gzip -dc \| cp --sparse=always`（或直接 dd）→
 QEMU 直接启动到 `interactive ready`，`/var/agent` 落盘、审计链写入正常。
@@ -504,6 +504,34 @@ x86 QEMU 实测（同一套新 ISO/新盘）：
   `browser profile key invalid (0B)` 后备份并重初始化，health、MCP 均恢复。
 - 产物 sha256 在 `build/e316-evidence/SHA256SUMS.txt`（p2
   `1166110e...`、initrd `48cfb070...`、ISO `7ff20191...`）。未 push、未发版。
+
+E317 补 arm64 的 E316 验收，并按同一份代码重发 v1.0.0 双架构资产。E316 只在 x86
+上重跑，README/账本当时明确写着“arm64 仍是 E315 产物”；本轮先交叉编译含
+`cb_serve_spawn()` 的 arm64 PID1，再用 `12-arm64-image.sh` 重建 p2 314 MB、initrd
+11 MB、直接启动 UEFI 盘 1.9 GB，并用 `07→08→16` 重打 arm64 安装 ISO
+513,839,104 B（sha256 `5f2b81c2...`）。arm64 全新 8G 空盘经 ISO 内
+`/boot/install` 资产安装：`AGO_INSTALL=auto AGO_INSTALL_FORCE=1
+AGO_INSTALL_REBOOT=0 AGO_INSTALL_SRC=/dev/sr0`，7.5 s 写 8191 MB，`装机: 成功`
+后切到 `/dev/vda2`；SSH 读到 key 43 B、`cb health` 200，`cbmcpd pid=190`、
+`cbserve: pid=194`，`cb` 仍解析到 `/opt/agentos/custombrowser/bin/cb` 且 guest
+没有 python3。
+
+随后**硬杀 QEMU** 冷启动同一张盘：`custombrowser.db.key` 仍为 43 B；
+`/var/agent/cbserve.log` 新增 `removing stale backend socket`，后端自动重启，
+冷启动后约 40 s `cb health` 200，没有执行手工 `cb serve`。MCP
+`initialize` 200/335 B、`tools/list` 200/11,988 B、`workspace_list` 200/75 B
+（`[]`）；同一轮还直接启动发布 qcow2，x86_64/arm64 首启均 key 43 B、health
+200、`cbserve.log` 为 `backend started`。冷启动前 10 s 是 `cb serve` 对上一轮
+stale socket 的 health 等待，之后才是 arm64 CEF 启动；这是就绪时延，不是启动
+失败，进程最终由 PID1 拉起到可用状态。
+
+v1.0.0 重发资产（`build/e317-release/`，双架构各 5 件 + 分架构 SHA256）：
+x86_64 ISO 415,436,800 B、img.gz 346,319,460 B、qcow2 342,884,352 B；
+aarch64 ISO 513,839,104 B、img.gz 350,823,418 B、qcow2 353,566,720 B。
+双架构 `root.squashfs` 分别为 298,844,160 B / 329,252,864 B；完整哈希见
+`build/e317-release/x86/SHA256SUMS.txt` 与
+`build/e317-release/arm64/SHA256SUMS-aarch64.txt`。本轮未改源码，只同步文档、
+重建、验证、推送并重发 Release；远端分支/tag/Release 状态见账本 E317。
 
 ### CustomBrowser（内置浏览器）
 
