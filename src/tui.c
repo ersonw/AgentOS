@@ -4,7 +4,7 @@
  * 它把终端字节转发给 PID1，PID1 用同一份 ui_state_t 渲染状态栏、历史和输入行。
  * 这样 SSH 连上来看到的是同一个 AgentOS 对话框，而不是裸 /bin/sh。
  *
- * 终端按键：输入 / 打开命令候选，↑/↓ 选择，回车补全；再回车执行。
+ * 终端按键：输入 / 打开命令候选，↑/↓ 选择，Tab 或回车补全；再回车执行。
  * 只输入 "/ "（斜杠后一个空格）时按普通聊天文本处理，不进入命令模式。
  */
 #include "agentos.h"
@@ -28,6 +28,8 @@ static size_t g_len;
 static unsigned long g_sig;
 static int g_dirty;
 static int g_sel;
+static int g_sel_user;  /* E322：↑/↓/滚轮真的动过选择，才把 g_sel 当成用户意图；
+                         * 渲染时把 g_sel 夹到第一个匹配只是默认高亮，不能算选中。 */
 static int g_esc;
 static int g_view;      /* 历史从底部上翻的条数；↑/↓、PgUp/PgDn、滚轮调整 */
 static int g_page;      /* 当前一屏实际显示的条数：PgUp/PgDn 按整屏翻，不再写死 13 */
@@ -88,10 +90,16 @@ static int tui_palette_open(void)
     return g_line[0] == '/' && g_len > 0 && !memchr(g_line, ' ', g_len);
 }
 
+static int tui_cmd_match(int i, const char *prefix)
+{
+    if (i < 0 || i >= g_ncmds) return 0;
+    return !prefix || !*prefix || !strncmp(g_cmds[i].name, prefix, strlen(prefix));
+}
+
 static int tui_first_match(const char *prefix)
 {
     for (int i = 0; i < g_ncmds; i++)
-        if (!prefix || !*prefix || !strncmp(g_cmds[i].name, prefix, strlen(prefix))) return i;
+        if (tui_cmd_match(i, prefix)) return i;
     return -1;
 }
 
@@ -102,9 +110,71 @@ static void tui_move_sel(int dir)
     int start = g_sel, n = g_ncmds;
     for (int k = 0; k < n; k++) {
         g_sel = (g_sel + dir + n) % n;
-        if (!prefix || !*prefix || !strncmp(g_cmds[g_sel].name, prefix, strlen(prefix))) return;
+        if (tui_cmd_match(g_sel, prefix)) { g_sel_user = 1; return; }
         if (g_sel == start) return;
     }
+}
+
+/* E322：↑/↓ 选中的候选是否仍然匹配当前前缀。后续回车、Tab 都要先看它，
+ * 不能一律退回“第一个匹配”——否则用户选到第 5 条，回车补出来的还是第 1 条。 */
+static int tui_sel_valid(void)
+{
+    if (!g_sel_user) return 0;   /* 只有用户按过 ↑/↓/滚轮才算选中 */
+    if (!g_has_cmds || g_sel < 0 || g_sel >= g_ncmds) return 0;
+    return tui_cmd_match(g_sel, g_line[0] == '/' ? g_line + 1 : "");
+}
+
+/* 把输入行补成 "/名字 "（带尾空格，补完即关闭候选、可以再回车执行）。 */
+static void tui_fill_cmd(int idx)
+{
+    if (idx < 0 || idx >= g_ncmds) return;
+    snprintf(g_line, sizeof(g_line), "/%s ", g_cmds[idx].name);
+    g_len = strlen(g_line);
+    g_sel = idx;
+    g_sel_user = 0;
+    g_dirty = 1;
+}
+
+/* E322：Tab 补全。选中项优先；只有一个匹配直接补全；多个匹配先补到公共
+ * 前缀，公共前缀已经到底就往下挪一格给可见反馈。普通文本状态下 Tab 不入行，
+ * 空行按一次 Tab 相当于敲 "/" 打开候选。 */
+static void tui_tab_complete(void)
+{
+    if (!g_has_cmds) return;
+    if (g_line[0] != '/' || memchr(g_line, ' ', g_len)) {
+        if (g_len == 0) {
+            g_line[0] = '/'; g_line[1] = 0; g_len = 1; g_sel = 0; g_dirty = 1;
+        }
+        return;
+    }
+    const char *prefix = g_line + 1;
+    int first = -1, last = -1, n = 0;
+    for (int i = 0; i < g_ncmds; i++) {
+        if (!tui_cmd_match(i, prefix)) continue;
+        if (first < 0) first = i;
+        last = i;
+        n++;
+    }
+    if (n <= 0) return;
+    if (tui_sel_valid() && strcmp(prefix, g_cmds[g_sel].name)) { tui_fill_cmd(g_sel); return; }
+    if (n == 1) { tui_fill_cmd(first); return; }
+    char common[48];
+    snprintf(common, sizeof(common), "%s", g_cmds[first].name);
+    for (int i = first + 1; i <= last; i++) {
+        if (!tui_cmd_match(i, prefix)) continue;
+        size_t k = 0;
+        while (common[k] && g_cmds[i].name[k] && common[k] == g_cmds[i].name[k]) k++;
+        common[k] = 0;
+    }
+    if (strlen(common) > strlen(prefix)) {
+        snprintf(g_line, sizeof(g_line), "/%s", common);
+        g_len = strlen(g_line);
+        g_sel = first;
+        g_dirty = 1;
+        return;
+    }
+    tui_move_sel(1);
+    g_dirty = 1;
 }
 
 /* E306：终端把滚轮报成鼠标按键 64/65。没有这一步，鼠标滚动在 TUI 里
@@ -387,7 +457,7 @@ static void tui_screen(ui_state_t *s, char *out, size_t cap)
             app(out, cap, &u, "\033[2m 无匹配命令；输入空格按普通文本发送\033[0m\r\n");
         } else {
             if (g_sel < pal_first || g_sel > pal_last) g_sel = pal_first;
-            app(out, cap, &u, "\033[2m 命令（↑/↓选择，回车补全；再回车执行）\033[0m\r\n");
+            app(out, cap, &u, "\033[2m 命令（↑/↓选择，Tab/回车补全；再回车执行）\033[0m\r\n");
             /* 候选超过一屏时，窗口跟着 g_sel 走；否则 ↓ 到第 9 条以后
              * 选中项会跑出可视区，屏幕上连 ">" 都看不到。滚轮走同一条路径。 */
             int pal_show_first = pal_first;
@@ -414,7 +484,7 @@ static void tui_screen(ui_state_t *s, char *out, size_t cap)
     if (s->busy)
         snprintf(line, sizeof(line), "思考中…（↑/↓、PgUp/PgDn、滚轮翻历史）");
     else
-        snprintf(line, sizeof(line), "回车发送；exit 断开；/ 命令；↑/↓/PgUp/PgDn/滚轮 历史");
+        snprintf(line, sizeof(line), "回车发送；Tab 补全；exit 断开；/ 命令；↑/↓/PgUp/PgDn/滚轮 历史");
     tui_clip(line, wrap, vis, sizeof(vis));
     app(out, cap, &u, "\033[2m%s\033[0m", vis);
     app(out, cap, &u, "\033[?25h");
@@ -472,6 +542,7 @@ static void tui_del_char(void)
     g_len--;
     while (g_len > 0 && (g_line[g_len] & 0xC0) == 0x80) g_len--;
     g_line[g_len] = 0;
+    g_sel_user = 0;
     g_dirty = 1;
 }
 
@@ -495,7 +566,7 @@ void tui_server_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font, tui_sub
              * 异步推理结束了也不会 poll/重绘，用户要再按一个键才看到答案。 */
             int cfl = fcntl(c, F_GETFL, 0);
             fcntl(c, F_SETFL, cfl | O_NONBLOCK);
-            g_conn = c; g_len = 0; g_line[0] = 0; g_sig = 0; g_dirty = 1; g_sel = 0; g_esc = 0; g_view = 0;
+            g_conn = c; g_len = 0; g_line[0] = 0; g_sig = 0; g_dirty = 1; g_sel = 0; g_sel_user = 0; g_esc = 0; g_view = 0;
             g_page = 1; g_rows = 24; g_cols = 80; g_osc_len = 0;
             g_csi_len = 0; g_x10_len = 0;
             tui_send_screen(s);
@@ -608,21 +679,21 @@ void tui_server_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font, tui_sub
                     submit(s, fb, tx, have_font);
                 }
             } else if (tui_palette_open() && g_has_cmds) {
-                /* 先补全；已是完整命令名则执行。 */
-                if (g_sel >= 0 && g_sel < g_ncmds &&
-                    !strcmp(g_line + 1, g_cmds[g_sel].name)) {
-                    snprintf(s->input, sizeof(s->input), "%s", g_line);
-                    submit(s, fb, tx, have_font);
-                } else {
-                    int idx = tui_first_match(g_line + 1);
-                    if (idx < 0) idx = g_sel;
-                    if (idx >= 0 && idx < g_ncmds) {
-                        snprintf(g_line, sizeof(g_line), "/%s ", g_cmds[idx].name);
-                        g_len = strlen(g_line);
-                        g_sel = idx;
-                        g_dirty = 1;
+                /* E322：先用 ↑/↓ 选中的候选；只有选中项不匹配前缀时才退回
+                 * 第一个匹配。已经补全成完整命令名时，再回车才是执行。 */
+                int idx = tui_sel_valid() ? g_sel : tui_first_match(g_line + 1);
+                if (idx >= 0) {
+                    if (!strcmp(g_line + 1, g_cmds[idx].name)) {
+                        snprintf(s->input, sizeof(s->input), "%s", g_line);
+                        logline("tui: 命令 \"%s\"", s->input);
+                        submit(s, fb, tx, have_font);
+                    } else {
+                        tui_fill_cmd(idx);
                         completed = 1;
                     }
+                } else {
+                    /* 没有匹配命令：原样保留输入，等用户改前缀或补空格走普通文本。 */
+                    completed = 1;
                 }
             } else if (g_len) {
                 snprintf(s->input, sizeof(s->input), "%s", g_line);
@@ -632,10 +703,15 @@ void tui_server_poll(ui_state_t *s, fb_t *fb, text_t *tx, int have_font, tui_sub
             if (!completed) { g_len = 0; g_line[0] = 0; g_sel = 0; g_view = 0; g_dirty = 1; }
         } else if (c == 0x7f || c == 8) {
             tui_del_char();
-        } else if (c >= 0x20 || c == '\t') {
+        } else if (c == '\t') {
+            /* E322：Tab 不再作为字符塞进输入行（旧实现会把 0x09 写进 g_line，
+             * 终端显示成跳格，回车还会把控制字符一起送去模型）。 */
+            tui_tab_complete();
+        } else if (c >= 0x20) {
             if (g_len + 1 < sizeof(g_line)) {
                 g_line[g_len++] = (char)c;
                 g_line[g_len] = 0;
+                g_sel_user = 0;
                 g_dirty = 1;
             }
         }

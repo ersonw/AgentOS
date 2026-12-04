@@ -5,6 +5,9 @@
 # 本脚本从真实 arm64 Ubuntu rootfs（debootstrap/ubuntu-base）按 ELF NEEDED 闭包
 # 收 GTK/X11/NSS 库，并带 Xvfb/xauth/xkbcomp/xkb。缺 rootfs 时硬失败，不产出
 # “浏览器装了但起不来”的镜像。
+#
+# E322：payload 没有 CB 本体时（用户卸载 CustomBrowser、等新 .run），本来就没有
+# cefclient 需要这套依赖，直接跳过；有包时仍按原路径硬校验，缺库缺 rootfs 都失败。
 set -euo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 AGO_ROOT=${AGO_ROOT:-/home/user/agentos}
@@ -13,6 +16,10 @@ ROOT=${ARM64_SYSROOT:-$AGO_ROOT/arm64-base}
 CEF=${CEF_BIN:-$OUT/custombrowser/cef/cefclient}
 LIBDIR="$OUT/lib/custombrowser"
 
+if [ ! -d "$OUT/custombrowser" ]; then
+    echo "11c-arm64-browser-deps: payload 无 custombrowser（本次不含 CB 本体），跳过"
+    exit 0
+fi
 [ -x "$CEF" ] || { echo "11c-arm64-browser-deps: 缺 $CEF" >&2; exit 1; }
 [ -d "$ROOT/usr/lib/aarch64-linux-gnu" ] || { echo "11c-arm64-browser-deps: 缺 arm64 rootfs $ROOT" >&2; exit 1; }
 for b in Xvfb xauth xkbcomp; do
