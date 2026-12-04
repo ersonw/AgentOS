@@ -2,9 +2,10 @@
 # 13-arm64-uefi-disk.sh — 把 arm64 的 squashfs(p2) + 内核 + initrd 装成一个 UEFI 可启动的 GPT 盘
 #
 # 布局（与 x86 安装器同构，便于以后复用写盘逻辑）：
-#   p1  ESP   2048s–133119s  FAT32  64MB   /EFI/BOOT/BOOTAA64.EFI + grub.cfg + vmlinuz + initrd.img + startup.nsh
-#   p2  root  133120s 起       squashfs（09-rootfs-squashfs.sh 产出）
-#   盘尾不再留 p3：arm64 首版装机只做"能启动、能进对话框"，审计落 p1（init 已能退化处理）
+#   p1  ESP   2048s 起    FAT32（默认 64MB，按实际 kernel/initrd/EFI 自动放大）
+#   /EFI/BOOT/BOOTAA64.EFI + grub.cfg + vmlinuz + initrd.img + startup.nsh
+#   p2  root  p1 结束后 1MB 对齐   squashfs（09-rootfs-squashfs.sh 产出）
+#   p3  data  盘尾 1.5GB ext4     /var/agent（审计/模型持久化）
 #
 # 输入（真实文件，缺哪个报哪个）：
 #   build/install-arm64/p2.img                squashfs 根
@@ -32,6 +33,11 @@ dd_sect() {  # $1=源 $2=目标 $3=目标内偏移(扇区)
 }
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${OUT:-$SRC/build/install-arm64}
+# 13 会在 espdir 子目录里执行 mcopy -i "$OUT/esp.img"；OUT 若是相对路径，
+# 子 shell 切换 cwd 后绝对路径就变成两层嵌套，mcopy 报 “Can't open ... No such file”。
+# CI/release 常用 OUT=build/install 这种相对写法，所以入口统一转绝对路径。
+OUT=$(realpath -m "$OUT")
+mkdir -p "$OUT"
 KREL=${KREL:-6.1.0-50-arm64}
 K=${K:-/home/user/agentos/arm64/k/boot/vmlinuz-$KREL}
 P2=${P2:-$OUT/p2.img}
@@ -50,6 +56,18 @@ echo "[1/4] 生成 BOOTAA64.EFI"
 grub-mkimage -O arm64-efi -d "$MODDIR" -p /EFI/BOOT -o "$OUT/BOOTAA64.EFI" \
   efi_gop all_video part_gpt part_msdos fat ext2 normal linux configfile serial terminfo
 file "$OUT/BOOTAA64.EFI"
+
+# ESP 不能写死 64MB：当前 arm64 zstd initrd 10MB、gzip 实测 13MB，加 kernel 32MB
+# 与 BOOTAA64.EFI 后仍在 64MB 内；但 kernel/initrd 会随版本增长，写死就会在某个版本
+# mcopy 报 "Disk full"。按本次真实资产算下限，显式更大的 ESP_MB 仍优先。
+K_MB=$(( ($(stat -c%s "$K") + 1048575) / 1048576 ))
+INITRD_MB=$(( ($(stat -c%s "$INITRD") + 1048575) / 1048576 ))
+BOOT_MB=$(( ($(stat -c%s "$OUT/BOOTAA64.EFI") + 1048575) / 1048576 ))
+ESP_NEED=$(( K_MB + INITRD_MB + BOOT_MB + 2 + 8 ))
+if [ "$ESP_MB" -lt "$ESP_NEED" ]; then
+  echo "  ESP 自动放大：${ESP_MB}MB -> ${ESP_NEED}MB（kernel ${K_MB} + initrd ${INITRD_MB} + EFI ${BOOT_MB} + 10 余量）"
+  ESP_MB=$ESP_NEED
+fi
 
 echo "[2/4] 造 ESP（${ESP_MB}MB FAT32）+ grub.cfg"
 rm -rf "$OUT/espdir" "$OUT/esp.img"
@@ -83,7 +101,8 @@ MTOOLS_SKIP_CHECK=1 mdir -i "$OUT/esp.img" ::/ | tail -3
 echo "[3/4] 组 GPT 盘（p1 ESP + p2 squashfs + p3 审计数据盘）"
 P2SZ=$(stat -c %s "$P2")
 ESP_END=$(( 2048 + ESP_MB * 2048 ))
-# p2 从 ESP 结束后 1MB 对齐处开始（与 x86 p2 LBA 133120 的规则一致：ESP 64MB 时正好 133120s）
+# p2 从 ESP 结束后 1MB 对齐处开始（与 x86 的规则一致；ESP 64MB 时正好 133120s，
+# ESP 自动放大后由 GPT 实际分区结束位置决定，不写死 p2 LBA）
 P2_START=$ESP_END
 P2_END=$(( P2_START + (P2SZ + 511) / 512 ))
 # p3：1.5GB ext4，给 /var/agent（审计/状态/模型持久化）。没有它 init 会把 p1 FAT32 当 /var/agent 并警告非持久。

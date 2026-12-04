@@ -99,7 +99,7 @@ AGO_FRAME=1 ./build/agent-init-static                 # 导出 /tmp/agentos-fram
 |---|---|
 | `AgentOS-<ver>-x86_64-install.iso` | x86 装机介质，BIOS + UEFI 双启动（直接 dd 到 U 盘） |
 | `AgentOS-<ver>-arm64-install.iso` | arm64 UEFI 装机介质（El Torito EFI 启动，ISO 内带 p1/p2 资产） |
-| `AgentOS-<ver>-x86_64.img.gz` | **直接可启动的 4G 整盘**（不是安装器）；`gzip -d` 后 dd 到磁盘即可开机 |
+| `AgentOS-<ver>-x86_64.img.gz` | **直接可启动的 8G 整盘**（不是安装器）；`gzip -d` 后 dd 到磁盘即可开机 |
 | `AgentOS-<ver>-arm64.img.gz` | **直接可启动的 arm64 GPT 整盘**（ESP + squashfs root）；`gzip -d` 后 dd 到磁盘 |
 | `AgentOS-<ver>-x86_64.qcow2` | 同 x86 整盘的 qcow2（zstd 压缩簇），云主机直接挂 |
 | `AgentOS-<ver>-arm64.qcow2` | 同 arm64 整盘的 qcow2（zstd 压缩簇） |
@@ -167,7 +167,15 @@ OUT=build/agentos-install2.iso DEFAULT=3 bash scripts/07-iso.sh  # 07 自动取 
 ARCH=aarch64 KERNEL=/home/user/agentos/arm64/k/boot/vmlinuz-6.1.0-50-arm64 \
   INITRD=build/install-arm64/initramfs-root.cpio.zst ASSETS=build/install-arm64 \
   OUT=build/agentos-arm64-install.iso DEFAULT=0 bash scripts/07-iso.sh
-bash scripts/ci-install-image.sh      # -> build/release/{agentos-raw.img, agentos.qcow2}
+bash scripts/ci-install-image.sh      # -> build/release/{agentos-raw.img.gz, agentos.qcow2}
+# arm64 直装盘：13 产出 build/install/agentos-arm64.img；发布打包见 release.yml 注释
+OUT=build/install MODDIR=/usr/lib/grub/arm64-efi \
+  K=/home/user/agentos/rootfs/boot/vmlinuz-6.1.0-50-arm64 \
+  P2=build/install/p2.img INITRD=build/install/initramfs-root.cpio.zst \
+  bash scripts/13-arm64-uefi-disk.sh
+gzip -9 -c build/install/agentos-arm64.img > build/install/agentos-arm64.img.gz
+qemu-img convert -U -O qcow2 -c -o compression_type=zstd \
+  build/install/agentos-arm64.img /tmp/agentos-arm64.qcow2
 ```
 
 ## GPU 后端（CI 编不了，用脚本）
@@ -332,8 +340,31 @@ release 传下来的越界 `DEFAULT=3` 夹到菜单范围。QEMU 实测：最终
 （8188.3MB，resize 8187.3→新分区末尾），SSH `NONINTERACTIVE_OK`，版本
 `v1.0.0-7-g2420518`。arm64 live ISO 510,136,320 B，`LIVE_OK` 与同版本。x86 用同一份
 `08` 重打 ISO 仍能到 `interactive ready`。arm64 的 p1 GRUB 仍会先打印 `com0` 串口
-告警（内核 `ttyAMA0` 正常），属于下一轮串口终端清理边界；release.yml 的 arm64 job
-仍只产 ISO + p2，img.gz/qcow2 尚未补齐。
+告警（内核 `ttyAMA0` 正常），属于后续串口终端清理边界。
+
+E310 修发布介质链。README 承诺 x86_64/arm64 各有 `install.iso`、`img.gz`、`qcow2`
+六件资产，但 `release.yml` 的 x86 job 只把 raw 压成 `raw.img.zst`，arm64 job 只上传
+ISO 与 `root.squashfs`；用户拿到 Release 后发现没有文档里的 `img.gz`，而且 x86 的
+`gzip -dc ... | dd` 命令对 `.zst` 不成立。进一步复现 arm64 直装盘路径时，
+`13-arm64-uefi-disk.sh` 在 `cd espdir` 子 shell 里仍用相对 `$OUT/esp.img`，CI 的
+`OUT=build/install` 直接让 `mcopy` 报 `Can't open ... No such file or directory`。
+现在 `ci-install-image.sh` 直接产出 `agentos-raw.img.gz` 并做 `gzip -t`，release.yml
+x86 改名为 `AgentOS-<ver>-x86_64.img.gz`；arm64 先由 `13` 生成真实 GPT 直装盘，再
+gzip/qemu-img 成 `AgentOS-<ver>-aarch64.img.gz` 与 `.qcow2`。`13` 入口把 `OUT`
+统一成绝对路径，ESP 大小按实际 kernel/initrd/EFI 自动放大（默认仍 64MB），p2
+起始 LBA 随 ESP 实际大小计算。release.yml 的 arm64 qcow2 也先写 `/tmp` 再移入
+发布目录，规避 FUSE 的 `Failed to get "resize" lock`。
+
+E310 本地实测：x86 用 E309 回归 ISO 装 8G 盘（`install: 完成，用时 9.0 s，共写 347 MB`，
+p1 2048/131072、p2 133120/577536、p3 710656/16064513），发布 qcow2 启动返回
+`X86_QCOW_OK`，版本 `v1.0.0-6-gdff36b7`；`AgentOS-e310-x86_64.img.gz` 346,134,343 B，
+raw 哈希 `3a33cdf9...4659` 与 `gzip -dc` 流哈希一致，sha256 `5797444b...c471`；
+`.qcow2` 340,459,520 B / `238eb27a...f4c8`。arm64 用 `OUT=build/install` 的发布路径重建
+直装盘（`2,008,023,040 B` / `cff844ca...354c`），打包 `.img.gz` 348,151,335 B /
+`7f934a33...f7d4`、`.qcow2` 350,224,384 B / `3c394095...bb33`；qcow2 冷启动返回
+`ARM_FINAL2_OK`、`v1.0.0-7-g2420518 2026-12-03T23:43:14Z aarch64`，`uname -m`
+为 `aarch64`。`13` 修复前的相对 OUT 失败日志为 `build/e310-evidence/13-pre.log`。
+这些数字是本地 QEMU/打包实测，不是 GitHub Actions 实跑。
 
 ### CustomBrowser（内置浏览器）
 

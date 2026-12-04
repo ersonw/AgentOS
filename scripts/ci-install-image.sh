@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# ci-install-image.sh — 用 ISO 在 QEMU 里无人值守装出一块真盘，产出 raw.img 与 qcow2
+# ci-install-image.sh — 用 ISO 在 QEMU 里无人值守装出一块真盘，产出 img.gz 与 qcow2
 #
 # 为什么不直接发 ISO：物理机/云主机用户拿到的是"可开机磁盘"，ISO 只是安装介质。
 # 这条路走的是和真机完全相同的代码路径：SeaBIOS 起 ISO → 安装器写 MBR/GRUB/p1/p2/p3 →
-# 回读校验通过 → 再用 qemu-img 转成 qcow2（-c 压缩）。
+# 回读校验通过 → 再用 gzip 压成 README/发布清单承诺的 .img.gz，并用 qemu-img 转 qcow2。
 set -euo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 ISO=${ISO:-$SRC/build/agentos-install2.iso}
@@ -14,10 +14,14 @@ SIZE=${SIZE:-8G}
 RAW=${RAW:-/tmp/agentos-raw.img}          # 中间盘放 /tmp：项目目录在某些文件系统上 qemu 拿不到写锁
 QCOW_TMP=${QCOW_TMP:-/tmp/agentos.qcow2}
 QCOW=${QCOW:-$OUTDIR/agentos.qcow2}
-RAW_ZST=${RAW_ZST:-$OUTDIR/agentos-raw.img.zst}
+RAW_GZ=${RAW_GZ:-$OUTDIR/agentos-raw.img.gz}
+
+for b in qemu-system-x86_64 qemu-img gzip; do
+  command -v "$b" >/dev/null || { echo "缺 $b"; exit 1; }
+done
 
 mkdir -p "$OUTDIR"
-rm -f "$RAW" "$QCOW" "$QCOW_TMP" "$RAW_ZST"
+rm -f "$RAW" "$QCOW" "$QCOW_TMP" "$RAW_GZ"
 truncate -s "$SIZE" "$RAW"
 
 echo "== 无人值守装机（$SIZE 目标盘）"
@@ -49,9 +53,11 @@ echo "== 转 qcow2（压缩）"
 qemu-img convert -U -O qcow2 -c -o compression_type=zstd "$RAW" "$QCOW_TMP"
 mv -f "$QCOW_TMP" "$QCOW"
 qemu-img info "$QCOW" | head -4
-# raw 资产压成 .zst 上传。为什么不是 xz：实测 600MB 实体数据用 xz -9e 要 4m26s、
-# 产出 523.5MB；zstd -19/--long=27 只要 1m35s、产出 524MB —— 差 1MB 却差 30 倍时间，
-# 而且这份数据本身（量化 GGUF + squashfs-gzip）已接近熵极限，任何算法都压不动多少
-echo "== zstd -19 压缩 raw（$(nproc) 线程）"
-zstd -19 --long=27 -T0 -q -f -o "$RAW_ZST" "$RAW"
-ls -lh "$RAW_ZST" "$QCOW" | awk '{print "  ", $9, $5}'
+# README 与历史 Release 的发布资产是 .img.gz（用户执行 `gzip -dc ... | dd`），
+# 不能在 CI 里改成 .raw.img.zst：命名和压缩格式一变，文档里的安装命令全部失效。
+# 这里直接产出 gzip 包并做完整性校验；qcow2 已由 qemu-img 单独压缩。
+echo "== gzip -9 压缩 raw（$(nproc) 线程）"
+gzip -9 -c "$RAW" > "$RAW_GZ"
+gzip -t "$RAW_GZ" || { echo "!! $RAW_GZ 不是完整 gzip"; exit 1; }
+ls -lh "$RAW_GZ" "$QCOW" | awk '{print "  ", $9, $5}'
+sha256sum "$RAW_GZ" "$QCOW"
