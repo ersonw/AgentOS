@@ -4595,6 +4595,17 @@ static char *installer_ssh_key(void)
     return NULL;
 }
 
+/* 装机分支切到目标根/live 根前，清掉安装控制变量。目标根里的 /init 是同一个
+ * agent-init，只要还能看到 AGO_INSTALL 就会再次进入安装器，把刚装好的盘或介质
+ * 当成安装目标；这是 E314 实测 no-reboot 路径暴露的二次进入风险。 */
+static void install_env_clear(void)
+{
+    unsetenv("AGO_INSTALL");
+    unsetenv("AGO_INSTALL_REBOOT");
+    unsetenv("AGO_INSTALL_SRC");
+    unsetenv("AGO_INSTALL_FORCE");
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -4628,6 +4639,14 @@ int main(int argc, char **argv)
         }
         /* /proc 就绪后重新解析一次：main 开头那次通常还没有 /proc（详见 env_from_cmdline） */
         env_from_cmdline();
+        /* 已经从安装器切到目标根：内核 cmdline 里仍有 AGO_INSTALL=auto，第二次
+         * env_from_cmdline() 会把它重新塞回环境。这里必须再清一次，否则目标根的
+         * /init 会再次进入安装器；E314 no-reboot 实测目标盘被当成安装目标重跑，
+         * 只是因为没有 /install 资产才失败，随后才落到服务启动。 */
+        if (getenv("AGO_SWITCHED_ROOT")) {
+            logline("装机: 已在目标根，忽略 cmdline 的 AGO_INSTALL（避免二次安装）");
+            install_env_clear();
+        }
         logline("装机参数 AGO_INSTALL=%s", getenv("AGO_INSTALL") ? getenv("AGO_INSTALL") : "(无)");
         /* pty：引擎的 CLI 前端只往 /dev/tty 写，没有 devpts 连 forkpty 都失败 */
         mkdir("/dev/pts", 0755);
@@ -5048,7 +5067,9 @@ int main(int argc, char **argv)
         if (rc != 0 && rc != 2) {
             /* 装机失败（尤其是 auto 没找到硬盘：NVMe/USB 桥/RAID 都可能认不出来）时
              * 绝不能重启 —— 真机上会"失败 → 重启 → 又从介质起来 → 再失败"死循环，
-             * 用户什么也用不了。改成直接进 live（介质里就有完整系统 + 内置模型）。 */
+             * 用户什么也用不了。改成直接进 live（介质里就有完整系统 + 内置模型）。
+             * 先 umount /install：media_live_root() 要重新 mount 介质，已挂载会 EBUSY；
+             * 提前卸载才能让回退 live 真正挂上 p2.img。 */
             logline("装机: 失败但继续进 live（不重启），可从 /install 重试或先用起来");
             if (mounted) umount("/install");
         }
@@ -5060,8 +5081,25 @@ int main(int argc, char **argv)
                 reboot(RB_AUTOBOOT);
                 sleep(3);
             }
+        } else if (rc == 0) {
+            /* AGO_INSTALL_REBOOT=0 是测试/无人值守路径：装完不重启，但必须切到刚写好的
+             * 目标根，不能留在 initramfs。此前这里直接落到后面的启动链，PID1 看到的是
+             * initramfs 的 /opt/agentos，cbmcpd 必然缺失（E314 实测日志），而目标 p2 里
+             * 其实有 cbmcpd。切根前还要清掉 AGO_INSTALL*，否则目标根的 /init 会再次
+             * 进入安装器，形成二次安装。 */
+            logline("装机: AGO_INSTALL_REBOOT=0，安装成功但不重启，切到目标根继续启动");
+            if (mounted) umount("/install");
+            sync();
+            install_env_clear();
+            switch_to_real_root(argv);
+            logline("装机: 切目标根失败，留在安装器 initramfs（cbmcpd 不在此环境）");
         }
-        if (rc != 0 && rc != 2) switch_to_real_root(argv);   /* 装不上就先让系统能跑（介质自带系统） */
+        if (rc != 0 && rc != 2) {
+            /* 装不上就先让系统能跑（介质自带系统）；同样不能让 AGO_INSTALL 带进新根，
+             * 否则新根的 /init 会再次进入安装器。 */
+            install_env_clear();
+            switch_to_real_root(argv);
+        }
     }
 
     /* 验证用：先造虚拟键盘并按键，事件由内核投递给 evdev */
