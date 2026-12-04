@@ -9,6 +9,8 @@
 #
 # 本脚本按 ldd 的真实闭包收集 x86_64 宿主上 CEF 与 Xvfb 的依赖：
 #   payload/lib/custombrowser/<SONAME>   动态库（不含 custombrowser 自带的 libcef/EGL/GLES）
+#   payload/lib/custombrowser/dri/       Mesa swrast（CEF 窗口化 + GLX 截图）
+#   payload/share/fonts, fontconfig/      CEF 字体枚举的最小运行时
 #   payload/bin/{Xvfb,xauth,xvfb-run}    无桌面环境下 CEF 仍需的虚拟显示
 #   payload/browser/xkb                   Xvfb 的键位数据
 # 09-rootfs-squashfs.sh 会把它们分别装到 /opt/agentos、/usr/share/X11。
@@ -75,6 +77,57 @@ copy_deps "$(command -v Xvfb)"
 copy_deps "$(command -v xauth)"
 copy_deps "$(command -v xkbcomp)"
 
+# E320：CEF 窗口化截图不能只靠 Xvfb 的默认 GLX。guest 缺少 glvnd 的
+# Mesa vendor（libGLX_mesa.so.0）和 dri/swrast_dri.so 时，ANGLE GLX
+# 初始化失败；退回 X11SoftwareBitmapPresenter 后 XGetWindowAttributes
+# 在 guest 里失败，Page.captureScreenshot 纯白或挂住。这里按真实 ldconfig
+# 路径显式收 Mesa 软件栈，并用 swrast 的 ldd 闭包补齐 libLLVM/libdrm 等。
+copy_soname() {
+    local name=$1 path
+    [ -e "$LIBDIR/$name" ] && return 0
+    path=$(find /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu -maxdepth 1 \
+        -name "$name" -type f -print -quit 2>/dev/null)
+    [ -n "$path" ] || path=$(find /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu \
+        -name "$name*" -type f -print -quit 2>/dev/null)
+    [ -n "$path" ] || return 1
+    cp -Lf "$path" "$LIBDIR/$name"
+    chmod 755 "$LIBDIR/$name"
+    copied=$((copied + 1))
+}
+SWRAST=$(find /usr/lib/x86_64-linux-gnu/dri /usr/lib/dri -name swrast_dri.so \
+    -type f -print -quit 2>/dev/null || true)
+if [ -z "$SWRAST" ]; then
+    echo "11-browser-deps: !! 宿主缺 dri/swrast_dri.so（CEF 截图会白屏）" >&2
+    exit 1
+fi
+mkdir -p "$LIBDIR/dri"
+cp -Lf "$SWRAST" "$LIBDIR/dri/swrast_dri.so"
+chmod 755 "$LIBDIR/dri/swrast_dri.so"
+echo "11-browser-deps: 收 swrast -> $(basename "$SWRAST") ($(stat -c%s "$SWRAST") B)"
+copy_deps "$SWRAST"
+for n in libGLX_mesa.so.0 libEGL_mesa.so.0 libglapi.so.0 libX11-xcb.so.1 \
+         libxcb-dri3.so.0 libxcb-present.so.0 libxcb-sync.so.1 \
+         libxcb-xfixes.so.0 libxshmfence.so.1; do
+    copy_soname "$n" || echo "11-browser-deps: 可选 GL 库缺 $n" >&2
+done
+# libGLX_mesa 的 ldd 闭包还要 libxcb-glx/dri2/randr 等；逐个再收一遍。
+GLX_MESA=$(find /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu -maxdepth 1 \
+    -name libGLX_mesa.so.0 -type f -print -quit 2>/dev/null || true)
+[ -n "$GLX_MESA" ] && copy_deps "$GLX_MESA"
+
+# CEF 的字体枚举依赖 fontconfig；只读根没有 /etc/fonts，也没有 TTF。
+# 不带字体时 CEF 日志 `Could not find any font: Sans, sans`，页面文字不绘制。
+FONT_SRC=$(find /usr/share/fonts -name DejaVuSans.ttf -type f -print -quit 2>/dev/null || true)
+if [ -n "$FONT_SRC" ]; then
+    mkdir -p "$OUT/share/fonts" "$OUT/share/fontconfig"
+    cp -Lf "$FONT_SRC" "$OUT/share/fonts/DejaVuSans.ttf"
+    install -m 644 "$SRC/scripts/agent-cef-fonts.conf" "$OUT/share/fontconfig/fonts.conf"
+    echo "11-browser-deps: 字体 $(basename "$FONT_SRC") + fontconfig 最小配置"
+else
+    echo "11-browser-deps: !! 宿主缺 DejaVuSans.ttf，CEF 页面将无字" >&2
+    exit 1
+fi
+
 # NSS 的 softokn/freebl 是 libnss3 运行时 dlopen 的，不会出现在 ldd 闭包里；
 # 真浏览器做 TLS 时会需要，按目录一并收进来（有就收，没有不硬造）。
 if [ -d /usr/lib/x86_64-linux-gnu/nss ]; then
@@ -127,12 +180,11 @@ if [ -d /usr/share/X11/xkb ]; then
     cp -a /usr/share/X11/xkb "$OUT/browser/xkb"
 fi
 
-# 第九十八轮 QEMU 实测：external 模式直接 exec cefclient 时，CEF 在
-# x11::InitXlib() 里 trap int3；只加 Xvfb 仍不够，必须同时带 Chromium 的
-# --headless=new --ozone-platform=headless。反过来只加 headless 也不行：
-# cefclient 的 GTK 窗口在 DevTools 起来后仍报 "cannot open display" 退出。
-# 两者同时具备才能从 /json/list 读回真实页面标题（CEF_PAGE_OK_97）。
-# 生成一个可执行包装器，供 custombrowser 的 CUSTOMBROWSER_CEFCLIENT 使用。
+# E320 实测：external 模式不能再用 --headless=new --ozone-platform=headless。
+# guest 里该组合要么 OSR/GLX 初始化失败，要么 Page.captureScreenshot 挂住。
+# 包装器改为 Xvfb 窗口 + ANGLE GLX + Mesa swrast，并过滤后端追加的
+# --disable-gpu；这样 CDP 截图才能返回可见 PNG。包装器随 payload 分发，
+# 供 custombrowser 的 CUSTOMBROWSER_CEFCLIENT 使用。
 install -m 755 "$SRC/scripts/agent-cefclient-wrapper.sh" "$OUT/bin/agent-cefclient"
 chmod 755 "$OUT/bin/agent-cefclient"
 

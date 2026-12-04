@@ -20,6 +20,21 @@ for b in Xvfb xauth xkbcomp; do
 done
 
 rm -rf "$LIBDIR"; mkdir -p "$LIBDIR" "$OUT/bin" "$OUT/browser"
+# E320：窗口化 CEF 的 ANGLE GLX 需要 Mesa 的 swrast DRI；11c 的 .so 兜底
+# 只扫目录，不会进 dri 子目录，必须显式复制，否则 guest 截图白屏/挂住。
+SWRAST="$ROOT/usr/lib/aarch64-linux-gnu/dri/swrast_dri.so"
+[ -f "$SWRAST" ] || { echo "11c-arm64-browser-deps: 缺 $SWRAST" >&2; exit 1; }
+mkdir -p "$LIBDIR/dri"
+cp -Lf "$SWRAST" "$LIBDIR/dri/swrast_dri.so"
+chmod 755 "$LIBDIR/dri/swrast_dri.so"
+echo "11c-arm64-browser-deps: 收 swrast ($(stat -c%s "$SWRAST") B)"
+# CEF 字体枚举依赖 fontconfig；只读根没有 /etc/fonts，也没有 TTF。
+FONT_SRC="$ROOT/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+[ -f "$FONT_SRC" ] || { echo "11c-arm64-browser-deps: 缺 $FONT_SRC" >&2; exit 1; }
+mkdir -p "$OUT/share/fonts" "$OUT/share/fontconfig"
+cp -Lf "$FONT_SRC" "$OUT/share/fonts/DejaVuSans.ttf"
+install -m 644 "$SRC/scripts/agent-cef-fonts.conf" "$OUT/share/fontconfig/fonts.conf"
+echo "11c-arm64-browser-deps: 字体 DejaVuSans + fontconfig 最小配置"
 copied=0
 resolve() {
   local n=$1 d

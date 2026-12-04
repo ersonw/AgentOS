@@ -146,7 +146,25 @@ GGUF + squashfs-gzip，已接近熵极限，再上更强的算法只是烧 CPU �
 （`Adding CPU backend variant ggml-cpu: ...-mavx2`），运行期按 CPUID 自动选 AVX2，老 CPU 落 SSE，
 所以同一份产物在 2008 年的机器和最新桌面机上都不会 SIGILL。
 
-v1.0.0 发布资产实测（E302 起持续更新，下表为 E319 最新尺寸）：
+v1.0.0 发布资产实测（E302 起持续更新，下表为 E320 最新尺寸）：
+
+本版在 E319 基础上修复内置 CustomBrowser/CEF 在 guest 里无法正常渲染、
+`Page.captureScreenshot` SIGTRAP 或挂住、返回整页白屏的问题。原包装器强制的
+`--headless=new --ozone-platform=headless`（OSR）在只读根 guest 里无法加载 Mesa
+EGL/GLX vendor；退回 `X11SoftwareBitmapPresenter` 后 `XGetWindowAttributes` 失败，
+截图就纯白或超时。E320 改为私有 Xvfb 窗口 X11 + `--use-gl=angle --use-angle=gl` +
+Mesa `dri/swrast_dri.so`，过滤后端追加的 `--disable-gpu`/`--disable-gpu-compositing`
+/headless 参数，并把 `XDG_CACHE_HOME`、fontconfig 和 DejaVu Sans 一起随镜像发布；
+`LIBGL_ALWAYS_SOFTWARE=1`、`--use-angle=swiftshader`、`--headless=new` 均实测不可用，
+不再作为回退路径。x86_64 与 aarch64 用真实安装盘在 QEMU 里跑 `cb serve` →
+`cb create/start` → CDP `Page.captureScreenshot`，都返回 800×522 的可见 PNG，
+页面标题与正文正常（证据见 `build/e320-evidence/`）。
+
+Google 验收的 `/sorry/index` 是出口 IP 信誉拦截，不是 CEF 渲染缺陷：本轮 guest
+直连出口为 `115.190.114.174`，到 Google 的连接直接超时；CBP 节点 `103.49.60.205`
+会被 Google 判为自动化流量。AgentOS 不做验证码绕过，验收需换到未被拦截的出口
+（本地宽带 `network_mode=off`，或换一个未被 Google 拦截的 CBP 节点）；同一镜像
+访问本地页面和普通 HTTPS 站点不受影响。
 
 本版在 E317 基础上修复远程 MCP「必须填 key 才能用」：`/mcp add-http` 与
 `/mcp add-zenlayer` 的 key 改为可选，不填时按匿名请求发送，不创建 keyfile、
@@ -578,8 +596,11 @@ x86_64 与 arm64 的 CustomBrowser 安装包（用户上传的 `CustomBrowser-li
 “文件在、CEF 起不来”。
 
 浏览器配置和缓存必须落可写数据盘：`agent-cefclient` 包装器默认把 `HOME` 指向
-`/var/agent/cbhome`，并给 CEF 一个私有 Xvfb（`/opt/agentos/bin/Xvfb`）和 headless 参数；
-`/sh` 子进程会注入 `/opt/agentos/custombrowser/bin`、`/opt/agentos/custombrowser/lib` 和
+`/var/agent/cbhome`，并给 CEF 一个私有 Xvfb（`/opt/agentos/bin/Xvfb`），走窗口 X11 +
+ANGLE GLX + Mesa `swrast_dri.so` 软件渲染；包装器会过滤后端追加的 `--disable-gpu`、
+`--headless` 等参数，并显式设置 `XDG_CACHE_HOME=/var/agent/cbhome/.cache`（只读 squashfs
+的 `/root/.cache` 会让 CEF 关闭 GPU 合成，截图纯白或挂住）。`/sh` 子进程会注入
+`/opt/agentos/custombrowser/bin`、`/opt/agentos/custombrowser/lib` 和
 `/opt/agentos/lib/custombrowser`，并默认 `CUSTOMBROWSER_CEFCLIENT=/opt/agentos/bin/agent-cefclient`。
 
 E302 起 `/sh cb` 不再依赖 python3：`scripts/11b-custombrowser-full.sh` 会把

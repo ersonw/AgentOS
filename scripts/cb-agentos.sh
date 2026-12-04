@@ -96,6 +96,15 @@ start_headless_display() {
   # AgentOS 的只读 squashfs 没有 xvfb-run；上一版 cb serve 强制依赖它，
   # 在 guest 里直接 rc=127。CEF 只需要一个私有 X display，这里直接拉
   # /opt/agentos/bin/Xvfb，并显式检查 socket 真的起来，不再假设 xvfb-run 存在。
+  # E320：必须同时导出 Mesa swrast 与 fontconfig；否则 CEF 的 GPU 进程
+  # 初始化失败后退回软件位图，Page.captureScreenshot 在 guest 里纯白/挂住。
+  export LIBGL_DRIVERS_PATH="${CUSTOMBROWSER_LIBGL_DRIVERS_PATH:-/opt/agentos/lib/custombrowser/dri}"
+  if [ -f /opt/agentos/share/fontconfig/fonts.conf ]; then
+    export FONTCONFIG_FILE="${CUSTOMBROWSER_FONTCONFIG:-/opt/agentos/share/fontconfig/fonts.conf}"
+  fi
+  export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${HOME}/.cache}"
+  export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
+  mkdir -p "$XDG_CACHE_HOME" /var/agent/fc-cache 2>/dev/null || true
   display=${CUSTOMBROWSER_DISPLAY:-:99}
   num=${display#:}
   if [ -S "/tmp/.X11-unix/X$num" ]; then
@@ -105,7 +114,7 @@ start_headless_display() {
   fi
   xvfb=$(command -v Xvfb 2>/dev/null || true)
   if [ -z "$xvfb" ] && [ -x /opt/agentos/bin/Xvfb ]; then xvfb=/opt/agentos/bin/Xvfb; fi
-  [ -n "$xvfb" ] || die "Xvfb is required for headless CEF"
+  [ -n "$xvfb" ] || die "Xvfb is required for windowed CEF"
   mkdir -p /tmp/.X11-unix 2>/dev/null || true
   "$xvfb" "$display" -screen 0 "${CUSTOMBROWSER_SCREEN:-1280x800x24}" -nolisten tcp \
     >"$DATA_DIR/xvfb.log" 2>&1 &
@@ -152,7 +161,7 @@ cmd_serve() {
   # 而 AgentOS 的镜像里没有它；直接 exec custombrowser，由本脚本提供 DISPLAY。
   CUSTOMBROWSER_CEFCLIENT="${CUSTOMBROWSER_CEFCLIENT:-$PREFIX/cef/cefclient}" \
   CUSTOMBROWSER_PREFIX="$PREFIX" \
-  CUSTOMBROWSER_LAUNCH_MODE=headless \
+  CUSTOMBROWSER_LAUNCH_MODE=windowed \
   CUSTOMBROWSER_WEB_LISTEN="${CUSTOMBROWSER_WEB_LISTEN:-127.0.0.1:0}" \
   CUSTOMBROWSER_WEB_READY_FILE="$WEB_READY" \
     setsid "$PREFIX/bin/custombrowser" -config "$CFG" -socket "$SOCK" \
