@@ -427,6 +427,27 @@ E313 把 `cbmcpd` 固化进 AgentOS 的开机自启和 `/mcp` 默认列表。此
   `AgentOS-v1.0.0-aarch64.img.gz` 350,821,282 B；ISO 分别为 415,457,280 B /
   513,837,056 B。
 
+E314 修复安装器 `AGO_INSTALL_REBOOT=0` 路径的“装完不重启就丢 cbmcpd”缺陷。此前
+`install_to_disk()` 成功返回后，只有默认的自动重启分支会离开安装器；显式不重启时
+PID1 仍留在 initramfs，`/opt/agentos/bin/cbmcpd` 只存在于目标 p2，启动链必然报
+`cbmcpd: 缺 /opt/agentos/bin/cbmcpd`。更深一层：即使切到目标根，内核 cmdline 里的
+`AGO_INSTALL=auto` 会在目标 `/init` 的第二次 `env_from_cmdline()` 中重新出现，导致
+再次进入安装器、把刚装好的盘当目标重跑。
+- 成功且 `AGO_INSTALL_REBOOT=0` 时，现在先清 `AGO_INSTALL*`，再
+  `switch_to_real_root()` 切到 `/dev/vda2`（arm64 为 `/dev/vdb2`），由目标 p2 的
+  `/init` 继续启动，不再停在 initramfs。
+- 目标根 `/init` 看到 `AGO_SWITCHED_ROOT` 时，会在第二次 cmdline 解析后再次清掉
+  `AGO_INSTALL*`，避免二次安装。
+- 安装失败回退 media live 时保留 `umount /install`：`media_live_root()` 需要重新
+  mount 介质，已挂载会 `EBUSY`；E314 实测 300MB 小盘安装失败后成功从 `/dev/sr0`
+  的 `p2.img` 挂 live 根。
+- QEMU 回归：x86 安装成功 29.3 s，切目标根后 `cbmcpd pid=233` 1,820 ms，
+  `mcp.tsv` 为 `cb<TAB>http<TAB>http://127.0.0.1:9333/mcp<TAB>`，没有二次安装；
+  arm64 安装成功 20.2 s，切根后 `cbmcpd pid=185` 4,901 ms，同样没有二次安装；
+  两架构 `POST /mcp initialize` 均 200、335 B。证据在
+  `build/e314-evidence/x86-final-noreboot.log`、`arm64-fixed-noreboot.log`、
+  `x86-fail-live-fallback.log`。未 push、未发版。
+
 ### CustomBrowser（内置浏览器）
 
 x86_64 与 arm64 的 CustomBrowser 安装包（用户上传的 `CustomBrowser-linux-*.run`）由
