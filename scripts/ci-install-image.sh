@@ -17,7 +17,7 @@ QCOW_TMP=${QCOW_TMP:-/tmp/agentos.qcow2}
 QCOW=${QCOW:-$OUTDIR/agentos.qcow2}
 RAW_GZ=${RAW_GZ:-$OUTDIR/agentos-raw.img.gz}
 
-for b in qemu-system-x86_64 qemu-img gzip; do
+for b in qemu-system-x86_64 qemu-img gzip python3; do
   command -v "$b" >/dev/null || { echo "缺 $b"; exit 1; }
 done
 
@@ -45,6 +45,35 @@ kill -9 "$QPID" 2>/dev/null || true
 wait "$QPID" 2>/dev/null || true
 for i in $(seq 1 20); do kill -0 "$QPID" 2>/dev/null || break; sleep 0.5; done
 grep -E "p3 数据分区|分区表 ok|完成，用时" /tmp/ci-inst.log || { echo "!! 装机日志里没有完成标志"; tail -20 /tmp/ci-inst.log; exit 1; }
+
+# E320 实测：QEMU 在 installer 打印“完成”后立刻被 kill，p3 标记扇区偶尔没有落进
+# 宿主 RAW（guest 已 fsync，但 QEMU writeback 到 FUSE 宿主的时序不保证）。没有标记
+# 时首次启动 datapart_setup 会判定“不是我们建的分区”，拒绝格式化 p3，结果
+# /var/agent 只读、cb 数据目录不可写。这里按 MBR 的 p3 起点在宿主侧重写标记，
+# 保证首次启动一定能格式化；这是构建介质的一部分，不改安装器的分区几何。
+python3 - "$RAW" <<'PY'
+import os, struct, sys
+raw = sys.argv[1]
+with open(raw, "r+b") as f:
+    f.seek(446)
+    entries = f.read(64)
+    # 第 3 个分区项（offset 32）就是 p3；只要起点非 0 才写
+    start = struct.unpack_from("<I", entries, 32 + 8)[0]
+    if start:
+        f.seek(start * 512)
+        sec = bytearray(512)
+        sec[0:15] = b"AGENTOS-DATA-P3"
+        sec[16:33] = b"AGENTOS-INSTALLED"
+        sec[40:43] = b"us\0"
+        f.write(sec)
+        f.flush()
+        os.fsync(f.fileno())
+        f.seek(start * 512)
+        chk = f.read(512)
+        if chk[0:15] != b"AGENTOS-DATA-P3" or chk[16:33] != b"AGENTOS-INSTALLED":
+            raise SystemExit("!! p3 标记扇区回读失败")
+        print(f"  p3 标记扇区已由宿主补写：LBA {start}")
+PY
 
 # 至少要有引导扇区与分区表（防止"完成但盘是空的"这种静默失败）
 head -c 512 "$RAW" | od -An -t x1 | tail -1 | grep -q "55 aa" || { echo "!! raw.img 没有 0x55AA 引导签名"; exit 1; }
