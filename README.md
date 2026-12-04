@@ -146,7 +146,14 @@ GGUF + squashfs-gzip，已接近熵极限，再上更强的算法只是烧 CPU �
 （`Adding CPU backend variant ggml-cpu: ...-mavx2`），运行期按 CPUID 自动选 AVX2，老 CPU 落 SSE，
 所以同一份产物在 2008 年的机器和最新桌面机上都不会 SIGILL。
 
-v1.0.0 发布资产实测（E302 起持续更新，下表为 E317 最新尺寸）：
+v1.0.0 发布资产实测（E302 起持续更新，下表为 E319 最新尺寸）：
+
+本版在 E317 基础上修复远程 MCP「必须填 key 才能用」：`/mcp add-http` 与
+`/mcp add-zenlayer` 的 key 改为可选，不填时按匿名请求发送，不创建 keyfile、
+不发送 `Authorization`；有 key 时行为不变。真实服务端若仍返回 401，是服务端
+要求鉴权，不是 AgentOS 本地强制 key。E319 用修复后的源码重建了双架构镜像，
+并在 x86/arm64 QEMU guest 内用 `--no-auth` mock 实测 `initialize`、`tools/list`
+与 `tools/call` 均通过。
 
 本版在 E301 基础上修复 `/sh cb` 在 AgentOS 上报 `python3 is required`：原厂 `cb` 用
 `python3 -c` 处理 JSON，且默认数据目录落到只读 `/root`、`serve` 依赖 BusyBox 没有的
@@ -159,12 +166,16 @@ v1.0.0 发布资产实测（E302 起持续更新，下表为 E317 最新尺寸�
 
 | 资产 | 字节 |
 |---|---|
-| `AgentOS-v1.0.0-x86_64-install.iso` | 415,436,800 |
-| `AgentOS-v1.0.0-x86_64.img.gz` | 346,319,460（解压 8.0 GiB） |
-| `AgentOS-v1.0.0-x86_64.qcow2` | 342,884,352 |
-| `AgentOS-v1.0.0-arm64-install.iso` | 513,839,104 |
-| `AgentOS-v1.0.0-arm64.img.gz` | 350,823,418（解压 1.87 GiB） |
-| `AgentOS-v1.0.0-arm64.qcow2` | 353,566,720 |
+| `AgentOS-v1.0.0-x86_64-install.iso` | 412,528,640 |
+| `AgentOS-v1.0.0-x86_64-install.iso.zst` | 370,459,624 |
+| `AgentOS-v1.0.0-x86_64.img.gz` | 346,319,937（解压 8.0 GiB） |
+| `AgentOS-v1.0.0-x86_64.qcow2` | 341,180,416 |
+| `AgentOS-v1.0.0-x86_64-root.squashfs` | 298,844,160 |
+| `AgentOS-v1.0.0-aarch64-install.iso` | 545,492,992 |
+| `AgentOS-v1.0.0-aarch64-install.iso.zst` | 400,217,083 |
+| `AgentOS-v1.0.0-aarch64.img.gz` | 350,823,609（解压 1.87 GiB） |
+| `AgentOS-v1.0.0-aarch64.qcow2` | 352,976,896 |
+| `AgentOS-v1.0.0-aarch64-root.squashfs` | 329,252,864 |
 
 从 Release 拉回 `*.img.gz` → `gzip -t` 校验 → `gzip -dc \| cp --sparse=always`（或直接 dd）→
 QEMU 直接启动到 `interactive ready`，`/var/agent` 落盘、审计链写入正常。
@@ -547,6 +558,15 @@ aarch64 ISO 513,839,104 B、img.gz 350,823,418 B、qcow2 353,566,720 B。
 `build/e317-release/x86/SHA256SUMS.txt` 与
 `build/e317-release/arm64/SHA256SUMS-aarch64.txt`。本轮未改源码，只同步文档、
 重建、验证、推送并重发 Release；远端分支/tag/Release 状态见账本 E317。
+
+E319 修远程 MCP 无 key 的 401：`src/mcp_http.c:read_key()` 原来在 keyfile 为空时
+返回 0，调用方仍发 `Authorization: Bearer `（空值）；改为返回 -1，调用方不再发
+Authorization。`/mcp add-zenlayer` 的 key 参数改为 `[key]`，`/mcp` 列表对无 key
+服务端显示 `key=未配置（匿名）`。双架构 guest 均用 `tests/mcp_http_mock.py --no-auth`
+（只接受不带 Authorization 的请求）实测：x86_64 与 aarch64 都得到 `tools n=2`、
+`call rc=0`；arm64 安装 ISO 在 8G 空盘上 3.9 s 写 8191 MB。源码提交 `aaa16c1`，
+新 annotated tag `2dec8de` 指向该提交，Release 为 E319 重发的 12 件资产；
+完整哈希见 `build/e319-release/` 与账本 E319。
 
 ### CustomBrowser（内置浏览器）
 
