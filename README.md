@@ -448,6 +448,24 @@ PID1 仍留在 initramfs，`/opt/agentos/bin/cbmcpd` 只存在于目标 p2，启
   `build/e314-evidence/x86-final-noreboot.log`、`arm64-fixed-noreboot.log`、
   `x86-fail-live-fallback.log`。未 push、未发版。
 
+E315 补齐 `AGO_INSTALL_REBOOT=0` 的另一个分支：目标盘已经装过 AgentOS 时，
+`install_to_disk()` 返回 `rc=2`，旧代码无条件 `reboot(RB_POWER_OFF)`，显式“不重启”
+照样关机。现在先固定本轮 `reboot_wanted`，`rc=2` 且 `AGO_INSTALL_REBOOT=0` 时只记录
+“跳过写盘”，卸载 `/install`、清 `AGO_INSTALL*`，再 `switch_to_real_root()` 切到已有
+目标 p2；未设置或非 0 时保持原来的关机行为。切根前会清 `AGO_INSTALL_REBOOT`，所以
+同时把重启判断前移，并让成功/已装/失败回退三个切根分支都 `goto install_path_done`，
+避免“切根失败后又因为环境变量被清掉而误走默认重启”。
+- x86 QEMU：已装 8G 盘 + `AGO_INSTALL=auto AGO_INSTALL_REBOOT=0`，13,166 ms 判
+  `rc=2`，13,177 ms 切到 `/dev/vda2`，目标根 7 ms 忽略 cmdline 二次安装，
+  `cbmcpd pid=234` 1,222 ms；SSH 读到 35 B 默认 `cb` 行，`POST /mcp initialize`
+  200、335 B；90 s 内没有 `Power down`。同一 ISO 不带 `AGO_INSTALL_REBOOT=0` 的
+  对照仍在 13,026 ms 判 `rc=2` 后 `Power down`。
+- arm64 QEMU：已装 8G `vdb` + 同一组参数，2,647 ms 判 `rc=2`，2,754 ms 切到
+  `/dev/vdb2`，目标根 9 ms 忽略二次安装，`cbmcpd pid=187` 1,198 ms；SSH 同样读到
+  35 B 默认行，`POST /mcp initialize` 200、335 B。证据在
+  `build/e315-evidence/x86-rc2-baseline.log`、`x86-rc2-fixed.log`、
+  `x86-rc2-ssh.out`、`arm64-rc2-fixed.log`、`arm64-rc2-ssh.out`。未 push、未发版。
+
 ### CustomBrowser（内置浏览器）
 
 x86_64 与 arm64 的 CustomBrowser 安装包（用户上传的 `CustomBrowser-linux-*.run`）由
