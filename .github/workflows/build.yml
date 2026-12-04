@@ -23,7 +23,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            build-essential gcc-aarch64-linux-gnu file
+            build-essential gcc-aarch64-linux-gnu libc6-dev-arm64-cross file
 
       - name: 宿主编译 + ABI/审计测试 + PID1 冒烟
         run: bash scripts/build-check.sh

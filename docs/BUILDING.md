@@ -26,7 +26,7 @@ make test          # 非 PID1 冒烟
 arm64 交叉编译（需要 `gcc-aarch64-linux-gnu`）：
 
 ```bash
-sudo apt-get install -y gcc-aarch64-linux-gnu
+sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 make BUILD=build-arm64 CC=aarch64-linux-gnu-gcc init
 file build-arm64/agent-init-static   # 应为 ARM aarch64, statically linked
 ```
