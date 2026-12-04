@@ -59,15 +59,28 @@ cp "$INITRD" "$WORK/p1/boot/agentos/initramfs.cpio.gz"
 # 串口名是架构事实：x86 的 8250 是 ttyS0，arm64 QEMU virt/多数服务器是 ttyAMA0。
 # 旧模板两架构都写 ttyS0，arm64 装出来的盘会完全没有串口日志。
 case "$ARCH" in
-  x86_64)  SERIAL_CONSOLE=ttyS0 ;;
-  aarch64) SERIAL_CONSOLE=ttyAMA0 ;;
+  x86_64)
+    SERIAL_CONSOLE=ttyS0
+    # x86 的 GRUB serial 对 com0/8250 有效，保留串口输入输出，服务器无显示器也能选菜单。
+    SERIAL_SETUP="serial --unit=0 --speed=115200
+terminal_input console serial
+terminal_output console serial"
+    ;;
+  aarch64)
+    SERIAL_CONSOLE=ttyAMA0
+    # arm64 的 GRUB serial 模块只实现 com0（8250/ISA），没有 PL011；QEMU virt 与多数
+    # arm64 服务器都没有 com0。写 serial --unit=0 会在每次开机先打印
+    # "serial port \`com0' isn't found." 与两条 "terminal \`serial' isn't found."。
+    # EFI 控制台本身会被固件重定向到串口，GRUB 菜单仍能在串口看到；内核阶段由
+    # console=ttyAMA0 接管。所以 arm64 只显式设 console，不注册不存在的 serial 终端。
+    SERIAL_SETUP="terminal_input console
+terminal_output console"
+    ;;
 esac
 cat > "$WORK/p1/grub/grub.cfg" <<EOF
 set timeout=5
 set default=0
-serial --unit=0 --speed=115200
-terminal_input console serial
-terminal_output console serial
+${SERIAL_SETUP}
 
 menuentry "AgentOS (standard boot)" {
     set gfxpayload=1024x768x24

@@ -389,6 +389,24 @@ p3 710656/16064513；冷启动 SSH `X86_E311_OK`、`v1.0.0-6-gdff36b7
 2026-12-03T22:30:34Z x86_64`。`07` 只在本地/等价 CI 路径实测，未触发
 GitHub Actions、未 push、未发版。
 
+E312 修 arm64 安装盘 p1 的 GRUB serial 终端。`08-install-assets.sh` 的 p1 菜单原先
+两架构共用 `serial --unit=0 --speed=115200`、`terminal_input console serial`、
+`terminal_output console serial`；x86 的 com0/8250 可用，但 arm64 GRUB 的 serial
+模块只实现 com0，没有 PL011，QEMU virt 与多数 arm64 服务器都没有 com0。结果每次
+从 08 生成的 p1 启动都会先打印 `serial port \`com0' isn't found.` 和两条
+`terminal \`serial' isn't found.`，然后才出菜单；无显示器的 arm64 机器在 GRUB
+阶段没有串口菜单。修复后 `08` 按架构生成 `SERIAL_SETUP`：x86_64 保留三行串口
+配置，aarch64 只写 `terminal_input console` / `terminal_output console`，内核仍用
+`console=ttyAMA0,115200`；`13` 的直装盘 p1 本来就没有这三行，不受影响。E312 实测：
+修复前 p1 69MB、`grub.cfg` 三行 serial，QEMU 日志 `arm64-p1-grub-serial-pre.log`
+正好 3 条错误；修复后 p1 仍 69MB，`grub.cfg` 只剩 console 两行，直接启动到
+`interactive ready` 1,591 ms、0 条 serial/terminal 错误。按正式 `07→08→16` 路径
+重建 `AgentOS-e312-arm64-install.iso` 510,136,320 B / `3ec6cba9...7f3d`，装 8G 空盘
+`install: [GPT] 完成，用时 7.1 s`，p1 LBA 2048/143359（69MB）、p2
+143360/782335（312MB）、p3 782336/16775168；冷启动目标盘无串口错误，
+`datapart` 把 p3 格式化为 ext4 并 resize，dropbear 监听 22，5,448 ms
+`interactive ready`。x86 回归的 p1 仍 64MB 并保留三行串口配置。未 push、未发版。
+
 ### CustomBrowser（内置浏览器）
 
 x86_64 与 arm64 的 CustomBrowser 安装包（用户上传的 `CustomBrowser-linux-*.run`）由
