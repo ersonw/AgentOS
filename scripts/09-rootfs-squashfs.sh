@@ -53,13 +53,13 @@ if [ -d "$PAYLOAD/custombrowser" ]; then
   sudo mkdir -p "$ROOT/opt/agentos/custombrowser"
   sudo cp -a "$PAYLOAD/custombrowser/." "$ROOT/opt/agentos/custombrowser/"
   echo "  CustomBrowser 本体：$(du -sh "$ROOT/opt/agentos/custombrowser" | cut -f1) -> /opt/agentos/custombrowser"
-  for b in custombrowser custombrowser-headless; do
+  for b in custombrowser custombrowser-headless cb; do
     [ -x "$ROOT/opt/agentos/custombrowser/bin/$b" ] || continue
-    sudo mkdir -p "$ROOT/usr/bin"
+    sudo mkdir -p "$ROOT/usr/bin" "$ROOT/bin"
     sudo ln -sf "/opt/agentos/custombrowser/bin/$b" "$ROOT/usr/bin/$b"
     sudo ln -sf "/opt/agentos/custombrowser/bin/$b" "$ROOT/bin/$b"
   done
-  echo "  /usr/bin/custombrowser -> /opt/agentos/custombrowser/bin/custombrowser"
+  echo "  /usr/bin/{custombrowser,custombrowser-headless,cb} -> /opt/agentos/custombrowser/bin"
 fi
 # custombrowser/CEF 的运行时依赖：Xvfb 的键位数据必须落在绝对路径 /usr/share/X11/xkb，
 # 只放 /opt/agentos/share 下 Xvfb 不会去读（第九十五轮实测）。

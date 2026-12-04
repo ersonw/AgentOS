@@ -1868,6 +1868,53 @@ static void cbmcpd_spawn(void)
     logline("cbmcpd: pid=%d 监听 127.0.0.1:9333/mcp（日志 /var/agent/cbmcpd.log）", (int)p);
 }
 
+/* CustomBrowser 后端：cbmcpd 只是 HTTP→stdio 网关，workspace_* / browser_* 真正
+ * 要连的是 custombrowser 的控制 socket。E313 只在文档里写明“不自动启动”，
+ * 结果镜像首启后 /mcp 能 initialize，但一调 workspace_* 就 isError:true。
+ * 这里在 PID1 里启动 cb serve；它自己是 setsid 的，启动完成就退出，Xvfb 与
+ * custombrowser 留在后台。数据目录必须落 /var/agent/cbhome，不能落只读 /root。
+ * AGO_NO_CB_SERVE=1 给内存/无浏览器取证场景留关闭开关。 */
+static void cb_serve_spawn(void)
+{
+    if (getenv("AGO_NO_CB_SERVE")) { logline("cbserve: AGO_NO_CB_SERVE 已设，跳过"); return; }
+    const char *cb = "/opt/agentos/custombrowser/bin/cb";
+    if (access(cb, X_OK) != 0) {
+        logline("cbserve: 没有 %s，跳过浏览器后端", cb);
+        return;
+    }
+    if (access("/opt/agentos/custombrowser/bin/custombrowser", X_OK) != 0) {
+        logline("cbserve: 没有 custombrowser，跳过浏览器后端");
+        return;
+    }
+    if (access("/opt/agentos/bin/Xvfb", X_OK) != 0 && access("/usr/bin/Xvfb", X_OK) != 0) {
+        logline("cbserve: 没有 Xvfb，跳过浏览器后端（cb serve 会报错）");
+        return;
+    }
+    mkdir("/var/agent", 0755);
+    mkdir("/var/agent/cbhome", 0755);
+    pid_t p = fork();
+    if (p == 0) {
+        setsid();
+        int f = open("/var/agent/cbserve.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
+        setenv("HOME", "/var/agent/cbhome", 1);
+        setenv("CUSTOMBROWSER_DATA_DIR", "/var/agent/cbhome/.local/share/CustomBrowser", 1);
+        setenv("CUSTOMBROWSER_DISPLAY", ":99", 1);
+        if (access("/opt/agentos/bin/agent-cefclient", X_OK) == 0)
+            setenv("CUSTOMBROWSER_CEFCLIENT", "/opt/agentos/bin/agent-cefclient", 1);
+        execl(cb, "cb", "serve", (char *)NULL);
+        _exit(127);
+    }
+    if (p <= 0) { logline("cbserve: fork 失败 errno=%d", errno); return; }
+    usleep(300 * 1000);
+    int st = 0;
+    if (waitpid(p, &st, WNOHANG) == p) {
+        logline("cbserve: cb serve 启动后退出 status=%d（看 /var/agent/cbserve.log）", st);
+        return;
+    }
+    logline("cbserve: pid=%d 启动中（socket /var/agent/cbhome/.local/share/CustomBrowser/custombrowser.sock，日志 /var/agent/cbserve.log）", (int)p);
+}
+
 /* 定时任务到点就真的跑一轮：当成一条用户输入走同一条 dispatch，
  * 这样 /timer /every 触发的东西和用户敲进去的完全一样，不存在两套语义。 */
 static int sched_tick(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
@@ -5159,6 +5206,7 @@ install_path_done:
      * 要么写进内存，事后没法取证。 */
     if (is_pid1) sshd_spawn();
     if (is_pid1) cbmcpd_spawn();
+    if (is_pid1) cb_serve_spawn();
     /* 测试/容器模式：没有 PID1 也允许起 TUI socket，方便在 chroot/QEMU 外复现 SSH 对话。
      * 生产路径仍然只在 PID1 启动，避免两个实例抢 /var/agent/tui.sock。 */
     if (is_pid1 || getenv("AGO_TUI_SERVER")) tui_server_start();

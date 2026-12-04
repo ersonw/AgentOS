@@ -14,18 +14,20 @@ LD_LIBRARY_PATH="/opt/agentos/lib/custombrowser:/opt/agentos/custombrowser/lib${
 export LD_LIBRARY_PATH
 
 # root 的 /root 在只读 squashfs 上：test -w 只看 mode，会误判可写。
-# 用真实 mkdir 探针判断 HOME，失败就落到数据盘上的固定 HOME。
-if [ -z "${HOME:-}" ] || ! mkdir -p "$HOME/.agentos-cb-probe" 2>/dev/null; then
-  if [ -d /var/agent ]; then HOME=/var/agent/cbhome; export HOME; fi
-else
-  rmdir "$HOME/.agentos-cb-probe" 2>/dev/null || true
+# AgentOS 的数据盘固定挂在 /var/agent；只要它在，就统一使用数据盘上的
+# HOME，避免 /root 只读时 custombrowser 把 profile/key 落到错误位置。
+if [ -d /var/agent ]; then
+  HOME=${AGENTOS_CB_HOME:-/var/agent/cbhome}
+  export HOME
 fi
 if [ -d /var/agent ] && [ -z "${CUSTOMBROWSER_DATA_DIR:-}" ]; then
   CUSTOMBROWSER_DATA_DIR=/var/agent/cbhome/.local/share/CustomBrowser
+  export CUSTOMBROWSER_DATA_DIR
 fi
 DATA_DIR="${CUSTOMBROWSER_DATA_DIR:-${XDG_DATA_HOME:-${HOME}/.local/share}/CustomBrowser}"
 SOCK="${CUSTOMBROWSER_SOCKET:-$DATA_DIR/custombrowser.sock}"
 CFG="$DATA_DIR/config.dat"
+KEY="$DATA_DIR/custombrowser.db.key"
 WEB_READY="${CUSTOMBROWSER_WEB_READY_FILE:-$DATA_DIR/web-console.json}"
 mkdir -p "$DATA_DIR" 2>/dev/null || true
 [ -d "$DATA_DIR" ] || { printf 'error: 数据目录不可写: %s\n' "$DATA_DIR" >&2; exit 1; }
@@ -69,33 +71,108 @@ wait_health() {
   return 1
 }
 
-cmd_serve() {
-  if [ -S "$SOCK" ] && wait_health; then
-    printf 'backend already running: %s\n' "$SOCK"
+profile_key_ok() {
+  # custombrowser 的 profile key 必须是 base64 的 32 字节（正常 43 B）。
+  # 旧路径留下的 0 B key 会让后端报 database key must decode to 32 bytes。
+  [ -f "$KEY" ] || return 1
+  size=$(wc -c < "$KEY" 2>/dev/null || echo 0)
+  [ "$size" -ge 43 ] 2>/dev/null
+}
+
+reinit_profile() {
+  size=$(wc -c < "$KEY" 2>/dev/null || echo 0)
+  stamp=$(date +%s 2>/dev/null || echo 0)
+  backup="$DATA_DIR.broken-$stamp"
+  warn "browser profile key invalid (${size}B); 备份 $DATA_DIR -> $backup 并重新初始化"
+  mv "$DATA_DIR" "$backup" || die "无法备份损坏的 browser profile: $DATA_DIR"
+  mkdir -p "$DATA_DIR" || die "无法重建 browser profile: $DATA_DIR"
+  CFG="$DATA_DIR/config.dat"
+  KEY="$DATA_DIR/custombrowser.db.key"
+  SOCK="${CUSTOMBROWSER_SOCKET:-$DATA_DIR/custombrowser.sock}"
+  WEB_READY="${CUSTOMBROWSER_WEB_READY_FILE:-$DATA_DIR/web-console.json}"
+}
+
+start_headless_display() {
+  # AgentOS 的只读 squashfs 没有 xvfb-run；上一版 cb serve 强制依赖它，
+  # 在 guest 里直接 rc=127。CEF 只需要一个私有 X display，这里直接拉
+  # /opt/agentos/bin/Xvfb，并显式检查 socket 真的起来，不再假设 xvfb-run 存在。
+  display=${CUSTOMBROWSER_DISPLAY:-:99}
+  num=${display#:}
+  if [ -S "/tmp/.X11-unix/X$num" ]; then
+    DISPLAY=$display
+    export DISPLAY
     return 0
   fi
+  xvfb=$(command -v Xvfb 2>/dev/null || true)
+  if [ -z "$xvfb" ] && [ -x /opt/agentos/bin/Xvfb ]; then xvfb=/opt/agentos/bin/Xvfb; fi
+  [ -n "$xvfb" ] || die "Xvfb is required for headless CEF"
+  mkdir -p /tmp/.X11-unix 2>/dev/null || true
+  "$xvfb" "$display" -screen 0 "${CUSTOMBROWSER_SCREEN:-1280x800x24}" -nolisten tcp \
+    >"$DATA_DIR/xvfb.log" 2>&1 &
+  echo "$!" >"$DATA_DIR/xvfb.pid"
+  i=0
+  while [ $i -lt 40 ]; do
+    [ -S "/tmp/.X11-unix/X$num" ] && break
+    sleep 0.25
+    i=$((i + 1))
+  done
+  if [ ! -S "/tmp/.X11-unix/X$num" ]; then
+    [ -f "$DATA_DIR/xvfb.log" ] && tail -20 "$DATA_DIR/xvfb.log" >&2
+    die "Xvfb did not create $display"
+  fi
+  DISPLAY=$display
+  export DISPLAY
+}
+
+cmd_serve() {
+  if [ -S "$SOCK" ]; then
+    if wait_health; then
+      printf 'backend already running: %s\n' "$SOCK"
+      return 0
+    fi
+    warn "removing stale backend socket: $SOCK"
+    rm -f "$SOCK" "$SOCK.rpc"
+  fi
+  if [ -f "$CFG" ] && ! profile_key_ok; then
+    reinit_profile
+  fi
   [ -f "$CFG" ] || "$PREFIX/bin/custombrowser" -init -config "$CFG" >/dev/null 2>&1 || true
-  have xvfb-run || die "xvfb-run is required for headless CEF"
+  if [ -f "$CFG" ] && ! profile_key_ok; then
+    reinit_profile
+    "$PREFIX/bin/custombrowser" -init -config "$CFG" >/dev/null 2>&1 || true
+  fi
+  # 新建 profile 的 key 只有 43 B；AgentOS 的数据盘可能刚格式化，必须显式
+  # sync，否则 QEMU/真机硬断电后 ext4 只留下 0 B key，下次启动要重建 profile。
+  sync 2>/dev/null || true
+  start_headless_display
   rm -f "$WEB_READY" 2>/dev/null || true
   log="$DATA_DIR/backend.log"
   # BusyBox 有 setsid 没有 nohup；setsid 让后端脱离当前 SSH/TUI 会话。
+  # 不再经过包自带的 custombrowser-headless：那个脚本内部写死 xvfb-run，
+  # 而 AgentOS 的镜像里没有它；直接 exec custombrowser，由本脚本提供 DISPLAY。
   CUSTOMBROWSER_CEFCLIENT="${CUSTOMBROWSER_CEFCLIENT:-$PREFIX/cef/cefclient}" \
+  CUSTOMBROWSER_PREFIX="$PREFIX" \
+  CUSTOMBROWSER_LAUNCH_MODE=headless \
   CUSTOMBROWSER_WEB_LISTEN="${CUSTOMBROWSER_WEB_LISTEN:-127.0.0.1:0}" \
   CUSTOMBROWSER_WEB_READY_FILE="$WEB_READY" \
-    setsid "$PREFIX/bin/custombrowser-headless" -config "$CFG" -socket "$SOCK" \
+    setsid "$PREFIX/bin/custombrowser" -config "$CFG" -socket "$SOCK" \
+    -web-listen "${CUSTOMBROWSER_WEB_LISTEN:-127.0.0.1:0}" -web-ready-file "$WEB_READY" \
     >"$log" 2>&1 &
   i=0
   while [ $i -lt 40 ]; do
-    if [ -S "$SOCK" ]; then
+    if [ -S "$SOCK" ] && health; then
       printf 'backend started: %s\n' "$SOCK"
       cmd_health
+      sync 2>/dev/null || true
+      profile_key_ok || warn "profile key invalid after backend start; 下次启动会重建 profile"
       return 0
     fi
     sleep 0.5
     i=$((i + 1))
   done
+  rm -f "$SOCK" "$SOCK.rpc" 2>/dev/null || true
   [ -f "$log" ] && tail -20 "$log" >&2
-  die "backend did not create $SOCK"
+  die "backend did not become healthy on $SOCK"
 }
 
 cmd_health() { api GET /api/health; printf '\n'; }
