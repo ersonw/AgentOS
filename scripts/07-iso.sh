@@ -54,7 +54,9 @@ cp "$INITRD" "$WORK/iso/boot/agentos/initramfs.cpio.gz"
 # 安装资产（08 造）：p1.img / boot.img / core.img。放在介质上让 guest 挂 isofs 读，
 # 不塞进 initramfs，避免 700MB 分区镜像被装两遍。装机时 init 会把它们原样写到目标盘。
 ASSETS=${ASSETS:-$SRC/build/install}
+HAVE_ASSETS=0
 if [ -f "$ASSETS/p1.img" ]; then
+  HAVE_ASSETS=1
   # 第九十一轮：p1 必须内嵌**本次**构建的 kernel/initrd。07 原来只拷贝现成的 p1，
   # 只要 08 没跟着重跑，ISO 和装出来的磁盘就会带着几小时前（甚至上一版）的 boot 阶段
   # initrd：实测 14:16 打的对照 ISO，p1 里 initrd 还是 00:13 的 27,320,038 B
@@ -71,7 +73,19 @@ if [ -f "$ASSETS/p1.img" ]; then
   done
   echo "  安装资产已入介质：p1 $(du -h "$ASSETS/p1.img" | cut -f1) + p2 $(du -h "$ASSETS/p2.img" | cut -f1)"
 else
-  echo "  ! 缺 build/install（先跑 scripts/08-install-assets.sh），本次 ISO 不含安装器"
+  # 之前这里只打印一行警告就继续，仍生成一张带 "Install AgentOS" 菜单、却没有
+  # /boot/install/*.img 的 ISO。QEMU 实测：选安装项后 init 挂上 /dev/sr0，
+  # 报 "没有安装资产" / "没找到带安装资产的介质"，然后把用户丢回 live，rc 仍然是 0。
+  # 发布链一旦漏跑 08，这种“成功”的安装盘会被直接上传。默认必须 fail fast；
+  # 只有明确要纯 live 取证时才允许 ALLOW_LIVE_ONLY=1，并强制去掉安装菜单。
+  if [ "${ALLOW_LIVE_ONLY:-0}" != "1" ]; then
+    echo "!! 缺 $ASSETS/p1.img：拒绝生成带安装菜单却没有安装资产的 ISO" >&2
+    echo "   先跑 scripts/08-install-assets.sh + scripts/09-rootfs-squashfs.sh；" >&2
+    echo "   纯 live ISO 请显式 ALLOW_LIVE_ONLY=1（菜单不含安装项）" >&2
+    exit 1
+  fi
+  echo "  ! 缺 $ASSETS/p1.img，按 ALLOW_LIVE_ONLY=1 生成纯 live ISO（菜单不含安装项）"
+  DEFAULT=0
 fi
 
 # 两台机器内核命令行可以不一样，所以做成菜单：
@@ -112,11 +126,21 @@ menuentry "AgentOS (debug: serial shell + verbose engine)" {
     linux /boot/agentos/vmlinuz console=ttyS0,115200 AGO_SHELL=1 AGO_ENGINE_LOG=console AGO_ENGINE_WAIT=1800000
     initrd /boot/agentos/initramfs.cpio.gz
 }
+EOF
+
+# install 菜单只在资产真的存在时写入；纯 live 模式不能留下“点了装、其实没资产”的
+# 死菜单。资产存在时 3 仍是安装项，保持 DEFAULT=3 的无人值守安装语义。
+if [ "$HAVE_ASSETS" = 1 ]; then
+cat >> "$WORK/iso/boot/grub/grub.cfg" <<'EOF'
 menuentry "Install AgentOS to disk (wipes first hard disk)" {
     set gfxpayload=__GFXPAYLOAD__
     linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_INSTALL=auto AGO_INSTALL_SRC=/dev/sr0
     initrd /boot/agentos/initramfs.cpio.gz
 }
+EOF
+fi
+
+cat >> "$WORK/iso/boot/grub/grub.cfg" <<'EOF'
 menuentry "AgentOS (live, German keyboard)" {
     set gfxpayload=__GFXPAYLOAD__
     linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_KBD_LAYOUT=de
@@ -127,6 +151,10 @@ menuentry "AgentOS (live, French keyboard)" {
     linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_KBD_LAYOUT=fr
     initrd /boot/agentos/initramfs.cpio.gz
 }
+EOF
+
+if [ "$HAVE_ASSETS" = 1 ]; then
+cat >> "$WORK/iso/boot/grub/grub.cfg" <<'EOF'
 menuentry "Install AgentOS to disk (German keyboard, wipes first hard disk)" {
     set gfxpayload=__GFXPAYLOAD__
     linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_INSTALL=auto AGO_INSTALL_SRC=/dev/sr0 AGO_KBD_LAYOUT=de
@@ -137,6 +165,10 @@ menuentry "Install AgentOS to disk (French keyboard, wipes first hard disk)" {
     linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_INSTALL=auto AGO_INSTALL_SRC=/dev/sr0 AGO_KBD_LAYOUT=fr
     initrd /boot/agentos/initramfs.cpio.gz
 }
+EOF
+fi
+
+cat >> "$WORK/iso/boot/grub/grub.cfg" <<'EOF'
 menuentry "AgentOS (demo: auto-type nihao and ask)" {
     set gfxpayload=__GFXPAYLOAD__
     linux /boot/agentos/vmlinuz console=ttyS0,115200 quiet AGO_SKIP_PROBE=1 AGO_VKBD=nihao,spc,enter AGO_ENGINE_WAIT=1800000

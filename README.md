@@ -163,6 +163,7 @@ bash scripts/06-payload.sh  # build/payload = 安装后的 /opt/agentos（bin + 
 bash scripts/05c-root-initrd.sh  # 必须在 06 之后：initrd 要装 TUI/dropbear/curl
 bash scripts/09-rootfs-squashfs.sh && bash scripts/08-install-assets.sh
 OUT=build/agentos-install2.iso DEFAULT=3 bash scripts/07-iso.sh  # 07 自动取 05c 刚生成的 zst/gz
+# 纯 live 取证（没有安装资产）必须显式 ALLOW_LIVE_ONLY=1；07 默认拒绝缺 p1 的 ISO
 # arm64 本地：12 先产 build/install-arm64/{p2.img,initramfs-root.cpio.zst}；07 会自动转 16
 ARCH=aarch64 KERNEL=/home/user/agentos/arm64/k/boot/vmlinuz-6.1.0-50-arm64 \
   INITRD=build/install-arm64/initramfs-root.cpio.zst ASSETS=build/install-arm64 \
@@ -365,6 +366,28 @@ raw 哈希 `3a33cdf9...4659` 与 `gzip -dc` 流哈希一致，sha256 `5797444b..
 `ARM_FINAL2_OK`、`v1.0.0-7-g2420518 2026-12-03T23:43:14Z aarch64`，`uname -m`
 为 `aarch64`。`13` 修复前的相对 OUT 失败日志为 `build/e310-evidence/13-pre.log`。
 这些数字是本地 QEMU/打包实测，不是 GitHub Actions 实跑。
+
+E311 修 `07-iso.sh` 的静默降级。旧逻辑在 `ASSETS/p1.img` 不存在时只打印一行警告，
+仍返回 rc=0 并生成一张带 "Install AgentOS" 菜单、却没有 `/boot/install/*.img` 的
+ISO；QEMU 选安装项后 init 虽然挂上了 `/dev/sr0`，日志却是
+`/dev/sr0(iso9660) 上没有安装资产`、`没找到带安装资产的介质`，安装器 rc=-1 后
+把用户丢回 live。这样的“成功”安装盘如果漏跑 `08` 会被发布链直接上传。
+现在 `07` 默认缺 p1 直接 rc=1（不产 ISO），只有显式 `ALLOW_LIVE_ONLY=1` 才生成
+纯 live ISO，并且纯 live 菜单会去掉全部安装项、强制 `DEFAULT=0`；有资产时
+`DEFAULT=3` 仍是安装项。E311 实测：修复前空资产构建
+`build/e311-evidence/live-only-pre.iso` 51,437,568 B /
+`a4c014b73589d2d0486fd587e92953307f9ba96165fee3bd3e1c8c21ac7c4905`，rc=0，
+QEMU 日志 `live-only-pre-qemu.log` 在 17,787 ms 报安装失败、18,389 ms 仍
+`interactive ready`；修复后空资产默认 rc=1、不产 ISO，显式
+`ALLOW_LIVE_ONLY=1` 的 `live-only-allow.iso` 同样 51,437,568 B /
+`d00ddb4a8cfb610815d5aefc2cd385d69ad964cd0aabb217bdc8f177697c7855`，
+菜单只剩 6 项且 `set default=0`。用真实 `build/install` 资产重建
+`build/e311-evidence/x86-install.iso` 414,420,992 B /
+`df20e9d9ab887a1de94df28a275c85088645cdc937d132c9f7cf01fcd393d953`，装 8G 空盘：
+`install: 完成，用时 4.8 s，共写 347 MB`，p1 2048/131072、p2 133120/577536、
+p3 710656/16064513；冷启动 SSH `X86_E311_OK`、`v1.0.0-6-gdff36b7
+2026-12-03T22:30:34Z x86_64`。`07` 只在本地/等价 CI 路径实测，未触发
+GitHub Actions、未 push、未发版。
 
 ### CustomBrowser（内置浏览器）
 
