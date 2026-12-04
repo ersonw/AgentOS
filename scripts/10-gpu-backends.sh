@@ -15,7 +15,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
-SRC=${LLAMA_SRC:-/home/user/agentos/llama.cpp}
+AGO_ROOT=${AGO_ROOT:-/home/user/agentos}
+SRC=${LLAMA_SRC:-$AGO_ROOT/llama.cpp}
 OUT=${PAYLOAD:-$ROOT/build/payload}
 BUILD_ROOT=${BUILD_ROOT:-/tmp/agentos-gpu}
 BACKENDS=${BACKENDS:-"cuda hip vulkan"}

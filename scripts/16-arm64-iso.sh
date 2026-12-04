@@ -8,17 +8,18 @@
 # 目标盘的 GPT/ESP 写入仍由 guest 内 src/install.c 完成，宿主只预造 p1（ESP）与 p2。
 set -euo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd)
+AGO_ROOT=${AGO_ROOT:-/home/user/agentos}
 OUTDIR=${OUTDIR:-$SRC/build/install-arm64}
 KREL=${KREL:-6.1.0-50-arm64}
-K=${K:-/home/user/agentos/arm64/k/boot/vmlinuz-$KREL}
+K=${K:-$AGO_ROOT/arm64/k/boot/vmlinuz-$KREL}
 P2=${P2:-$OUTDIR/p2.img}
 ESP=${ESP:-$OUTDIR/esp.img}
 BOOTEFI=${BOOTEFI:-$OUTDIR/BOOTAA64.EFI}
 # CI runner 的 grub-efi-arm64-bin 把模块装在 /usr/lib/grub/arm64-efi；
 # 本机曾用 Debian 包解包到 /home/user/agentos/grub-arm64。两者都认，缺哪个报哪个。
 MODDIR=${MODDIR:-/usr/lib/grub/arm64-efi}
-if [ ! -d "$MODDIR" ] && [ -d /home/user/agentos/grub-arm64/usr/lib/grub/arm64-efi ]; then
-  MODDIR=/home/user/agentos/grub-arm64/usr/lib/grub/arm64-efi
+if [ ! -d "$MODDIR" ] && [ -d "$AGO_ROOT/grub-arm64/usr/lib/grub/arm64-efi" ]; then
+  MODDIR="$AGO_ROOT/grub-arm64/usr/lib/grub/arm64-efi"
 fi
 INITRD=${INITRD:-$OUTDIR/initramfs-root.cpio.zst}
 OUT=${OUT:-$OUTDIR/AgentOS-arm64-install.iso}

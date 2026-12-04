@@ -13,12 +13,13 @@
 set -euo pipefail
 
 SRC=$(cd "$(dirname "$0")/.." && pwd)
-AGO=/home/user/agentos
+AGO_ROOT=${AGO_ROOT:-/home/user/agentos}
+AGO=$AGO_ROOT
 TINY=${TINY:-/tmp/ago-initrd}
 if command -v zstd >/dev/null; then INITRD_EXT=zst; else INITRD_EXT=gz; fi
 OUT=${OUT:-$SRC/build/install/initramfs-root.cpio.$INITRD_EXT}
 KREL=${KREL:-6.1.0-50-amd64}
-KMOD=${KMOD:-/home/user/agentos/rootfs-clean/lib/modules}
+KMOD=${KMOD:-$AGO_ROOT/rootfs-clean/lib/modules}
 KMOD_WANT=${KMOD_WANT:-$SRC/scripts/kmod-want.txt}
 
 AGENT_INIT=${AGENT_INIT:-$SRC/build/agent-init-static}
@@ -37,7 +38,7 @@ file "$AGENT_INIT" | grep -q "$PAT" || {
   exit 1; }
 
 echo "[1/4] busybox（静态）"
-BB=${BB:-/home/user/agentos/busybox-static}
+BB=${BB:-$AGO_ROOT/busybox-static}
 [ -x "$BB" ] && file "$BB" | grep -q statically || { echo "缺静态 busybox"; exit 1; }
 
 echo "[2/4] 骨架 + PID1"

@@ -7,13 +7,14 @@
 # 也能直接被 QEMU 的 SeaBIOS 和 OVMF 分别加载——这是"能在所有物理机上跑"的前置条件。
 set -euo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd)
+AGO_ROOT=${AGO_ROOT:-/home/user/agentos}
 ARCH=${ARCH:-x86_64}
 case "$ARCH" in
   x86_64)  KREL_DEF=6.1.0-50-amd64 ;;
   aarch64) KREL_DEF=6.1.0-50-arm64 ;;
   *) echo "不支持的 ARCH=$ARCH"; exit 1;;
 esac
-KERNEL=${KERNEL:-/home/user/agentos/rootfs/boot/vmlinuz-$KREL_DEF}
+KERNEL=${KERNEL:-$AGO_ROOT/rootfs/boot/vmlinuz-$KREL_DEF}
 # 默认必须用 05c 刚构建的"磁盘形态"initrd：老 agentos-tiny.cpio.gz 是 553MB 时代
 # 的单体 initramfs，里面的 PID1 是旧 installment 逻辑（只写 p1、不写 p2），
 # 拿它做安装介质会"装完 65MB 就报成功"，磁盘根本开不了机（本轮实测踩到）。

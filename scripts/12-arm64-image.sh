@@ -12,12 +12,13 @@
 #   build/install-arm64/initramfs-root.cpio.zst                  引导 initrd（模块按 modules.dep 闭合）
 set -euo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd)
-AGO=/home/user/agentos/arm64
+AGO_ROOT=${AGO_ROOT:-/home/user/agentos}
+AGO=$AGO_ROOT/arm64
 KREL=${KREL:-6.1.0-50-arm64}
 PAYLOAD=${PAYLOAD:-/tmp/ago-payload-arm64}
 OUTDIR=${OUTDIR:-$SRC/build/install-arm64}
 SYSROOT=${SYSROOT:-/usr/aarch64-linux-gnu}
-LLBUILD=${LLBUILD:-/home/user/agentos/llama.cpp/build-arm64}
+LLBUILD=${LLBUILD:-$AGO_ROOT/llama.cpp/build-arm64}
 
 for f in "$AGO/k/boot/vmlinuz-$KREL" "$AGO/bb/bin/busybox" "$SRC/build-arm64/agent-init-static" "$LLBUILD/bin/llama-server"; do
   [ -e "$f" ] || { echo "缺 $f"; exit 1; }
@@ -33,7 +34,7 @@ cp -a "$LLBUILD/bin/." "$PAYLOAD/bin/"
 # CPU 变体后端（第五十七轮）：x86 有 avx2/avx512，arm64 侧 NEON 是基线、SVE 才是真变体。
 # PID1 的 dir_has_backend() 要求目录里"至少 2 个库、且是本机架构的 ELF"，
 # 所以每个目录都同时放 libggml-cpu* 与 libggml-base*。
-LLSVE=${LLSVE:-/home/user/agentos/llama.cpp/build-arm64-sve/bin}
+LLSVE=${LLSVE:-$AGO_ROOT/llama.cpp/build-arm64-sve/bin}
 for pair in "base:$LLBUILD/bin" "sve:$LLSVE"; do
   name=${pair%%:*}; dir=${pair#*:}
   [ -f "$dir/libggml-cpu.so.1.1.1" ] || { echo "!! 缺 $dir/libggml-cpu.so.1.1.1，跳过 $name"; continue; }
@@ -78,9 +79,9 @@ fi
 # SFTP 子系统（aarch64）：dropbear 编译期固定 /usr/libexec/sftp-server，与 x86 同一缺陷。
 # sftp-server 来自 Ubuntu ports 的 openssh-sftp-server:arm64；它依赖 libcrypto.so.3 与 libc.so.6。
 # 执行子系统不继承 init 的 LD_LIBRARY_PATH，统一用绝对 rpath 指向 /opt/agentos/bin。
-SFTP_SERVER_SRC=${SFTP_SERVER_SRC:-/home/user/agentos/arm64/sftp/sftp-server}
-SFTP_LIBCRYPTO=${SFTP_LIBCRYPTO:-/home/user/agentos/arm64/libssl/libcrypto.so.3}
-SFTP_LIBC=${SFTP_LIBC:-/home/user/agentos/arm64/libssl/libc.so.6}
+SFTP_SERVER_SRC=${SFTP_SERVER_SRC:-$AGO_ROOT/arm64/sftp/sftp-server}
+SFTP_LIBCRYPTO=${SFTP_LIBCRYPTO:-$AGO_ROOT/arm64/libssl/libcrypto.so.3}
+SFTP_LIBC=${SFTP_LIBC:-$AGO_ROOT/arm64/libssl/libc.so.6}
 for f in "$SFTP_SERVER_SRC" "$SFTP_LIBCRYPTO" "$SFTP_LIBC"; do
   [ -f "$f" ] || { echo "!! 缺 arm64 SFTP 依赖 $f" >&2; exit 1; }
   file "$f" | grep -q aarch64 || { echo "!! $f 不是 aarch64" >&2; exit 1; }
@@ -96,8 +97,8 @@ echo "  sftp-server: $(stat -c%s "$PAYLOAD/bin/sftp-server") B，rpath=$(patchel
 # 授权公钥不再预置；安装器把用户公钥写到目标盘 p1，首启复制到 /root/.ssh/authorized_keys。
 # 09-rootfs-squashfs.sh 会把 bin/ 装到 /opt/agentos/bin、share/ 装到 /opt/agentos/share，
 # 并写 /etc/passwd(root→/root)、/etc/shadow、/root/.ssh → /var/agent/ssh、/bin/{ssh,scp,dropbear} 软链。
-SSH_SRV=${SSH_SRV:-/home/user/agentos/dropbear/build-arm64-srv/dropbear}
-SSH_KEYDIR=${SSH_KEYDIR:-/home/user/agentos/keys}
+SSH_SRV=${SSH_SRV:-$AGO_ROOT/dropbear/build-arm64-srv/dropbear}
+SSH_KEYDIR=${SSH_KEYDIR:-$AGO_ROOT/keys}
 if [ -f "$SSH_SRV" ] && [ -f "$SSH_KEYDIR/dropbear_ed25519_host_key" ]; then
   file "$SSH_SRV" | grep -q aarch64 || { echo "!! $SSH_SRV 不是 aarch64"; exit 1; }
   mkdir -p "$PAYLOAD/share/ssh"
@@ -112,7 +113,7 @@ fi
 # e2fsprogs（aarch64）：数据分区 p3 首次格式化要 mke2fs。宿主 /usr/sbin/mke2fs 是 x86-64，
 # 直接拷进来 guest 会 rc=127（实测：装机后首启 p3 只回退到内存审计）→ 用 15 脚本取的 arm64 包。
 # .so 放 payload/lib（09 会装到 /opt/agentos/lib），二进制的 rpath 已是 $ORIGIN/../lib。
-E2FS=${E2FS:-/home/user/agentos/arm64/e2fs}
+E2FS=${E2FS:-$AGO_ROOT/arm64/e2fs}
 if [ -x "$E2FS/sbin/mke2fs" ]; then
   mkdir -p "$PAYLOAD/sbin" "$PAYLOAD/lib"
   cp -a "$E2FS/sbin/." "$PAYLOAD/sbin/"
@@ -124,7 +125,7 @@ else
 fi
 
 # 客户端（dbclient/scp 改名成 ssh/scp，远端执行要用）
-CLIBUILD=${CLIBUILD:-/home/user/agentos/dropbear/build-arm64-srv}
+CLIBUILD=${CLIBUILD:-$AGO_ROOT/dropbear/build-arm64-srv}
 if [ -f "$CLIBUILD/dbclient" ] && [ -f "$CLIBUILD/scp" ]; then
   for f in dbclient scp; do file "$CLIBUILD/$f" | grep -q aarch64 || { echo "!! $f 不是 aarch64"; exit 1; }; done
   cp -a "$CLIBUILD/dbclient" "$PAYLOAD/bin/ssh"
@@ -137,11 +138,11 @@ du -sh "$PAYLOAD"
 # 浏览器本体与 arm64 系统运行时：11b 从用户上传的 arm64 .run 铺 payload/custombrowser；
 # 11c 从真实 arm64 Ubuntu rootfs 收 GTK/X11/NSS/Xvfb 闭包。两者缺一都不出 p2。
 OUT="$PAYLOAD" AGENTOS_ARCH=aarch64 bash "$SRC/scripts/11b-custombrowser-full.sh"
-OUT="$PAYLOAD" ARM64_SYSROOT="${ARM64_SYSROOT:-/home/user/agentos/arm64-base}" \
+OUT="$PAYLOAD" ARM64_SYSROOT="${ARM64_SYSROOT:-$AGO_ROOT/arm64-base}" \
   bash "$SRC/scripts/11c-arm64-browser-deps.sh"
 
 echo "[2/3] squashfs 根（p2）"
-PAYLOAD="$PAYLOAD" SYSROOT="$SYSROOT" EXTRA_LIB="${ARM64_SYSROOT:-/home/user/agentos/arm64-base}/usr/lib/aarch64-linux-gnu" AGENTOS_ARCH=aarch64 \
+PAYLOAD="$PAYLOAD" SYSROOT="$SYSROOT" EXTRA_LIB="${ARM64_SYSROOT:-$AGO_ROOT/arm64-base}/usr/lib/aarch64-linux-gnu" AGENTOS_ARCH=aarch64 \
 AGENT_INIT="$SRC/build-arm64/agent-init-static" BB="$AGO/bb/bin/busybox" \
 ROOT=/tmp/ago-root-arm64 OUT="$OUTDIR/p2.img" bash "$SRC/scripts/09-rootfs-squashfs.sh"
 

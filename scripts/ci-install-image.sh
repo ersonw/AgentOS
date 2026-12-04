@@ -6,8 +6,9 @@
 # 回读校验通过 → 再用 gzip 压成 README/发布清单承诺的 .img.gz，并用 qemu-img 转 qcow2。
 set -euo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd)
+AGO_ROOT=${AGO_ROOT:-/home/user/agentos}
 ISO=${ISO:-$SRC/build/agentos-install2.iso}
-KERNEL=${KERNEL:-/home/user/agentos/rootfs/boot/vmlinuz-6.1.0-50-amd64}
+KERNEL=${KERNEL:-$AGO_ROOT/rootfs/boot/vmlinuz-6.1.0-50-amd64}
 INITRD=${INITRD:-$(ls $SRC/build/install/initramfs-root.cpio.zst 2>/dev/null || echo $SRC/build/install/initramfs-root.cpio.gz)}
 OUTDIR=${OUTDIR:-$SRC/build/release}
 SIZE=${SIZE:-8G}

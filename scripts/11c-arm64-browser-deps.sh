@@ -7,8 +7,9 @@
 # “浏览器装了但起不来”的镜像。
 set -euo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd)
+AGO_ROOT=${AGO_ROOT:-/home/user/agentos}
 OUT=${OUT:-$SRC/build/payload}
-ROOT=${ARM64_SYSROOT:-/home/user/agentos/arm64-base}
+ROOT=${ARM64_SYSROOT:-$AGO_ROOT/arm64-base}
 CEF=${CEF_BIN:-$OUT/custombrowser/cef/cefclient}
 LIBDIR="$OUT/lib/custombrowser"
 

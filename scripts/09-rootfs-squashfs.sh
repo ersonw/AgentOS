@@ -10,7 +10,8 @@
 # 产出 build/install/p2.img（安装器按 LBA 偏移原样写盘，不需要分区头）
 set -euo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd)
-AGO=/home/user/agentos
+AGO_ROOT=${AGO_ROOT:-/home/user/agentos}
+AGO=$AGO_ROOT
 PAYLOAD=${PAYLOAD:-$SRC/build/payload}
 MODEL=${MODEL:-$AGO/models/qwen2.5-1.5b-instruct-q4_k_m.gguf}
 BUNDLE_MODEL=${BUNDLE_MODEL:-0}   # 0=不把默认 GGUF 打进 p2；安装后由 /model add 下载
@@ -94,7 +95,7 @@ sudo mkdir -p "$ROOT/root"
 sudo chown 0:0 "$ROOT/root"
 sudo chmod 700 "$ROOT/root"
 sudo install -m 755 "${AGENT_INIT:-$SRC/build/agent-init-static}" "$ROOT/init"
-BB=${BB:-/home/user/agentos/busybox-static}
+BB=${BB:-$AGO_ROOT/busybox-static}
 [ -x "$BB" ] && file "$BB" | grep -q statically || { echo "缺静态 busybox"; exit 1; }
 sudo cp "$BB" "$ROOT/bin/busybox"; sudo chmod 755 "$ROOT/bin/busybox"
 # busybox 里有的常用 applet 全建软链：AI 想"用命令干活"（cat 读文件、sed 改行、

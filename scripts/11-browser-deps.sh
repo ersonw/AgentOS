@@ -14,7 +14,7 @@
 # 09-rootfs-squashfs.sh 会把它们分别装到 /opt/agentos、/usr/share/X11。
 set -euo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd)
-CB=${CB_DIR:-/home/user/agentos/cb}
+CB=${CB_DIR:-${AGO_ROOT:-/home/user/agentos}/cb}
 OUT=${OUT:-$SRC/build/payload}
 CEF=${CEF_BIN:-$CB/cef/cefclient}
 LIBDIR="$OUT/lib/custombrowser"

@@ -12,7 +12,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
-SRC=${SRC_ENGINE:-/home/user/agentos/llama.cpp/build-base/bin}
+AGO_ROOT=${AGO_ROOT:-/home/user/agentos}
+SRC=${SRC_ENGINE:-$AGO_ROOT/llama.cpp/build-base/bin}
 OUT=${1:-$ROOT/build/payload}
 
 echo "== 组装 payload =="
@@ -84,10 +85,10 @@ pack_variant() {
     done
     echo "-- 变体 $name: $(basename "$(readlink -f "$OUT/lib/backends/$name/libggml-cpu.so.1.1.1")") $(stat -c%s "$OUT/lib/backends/$name/libggml-cpu.so.1.1.1") B"
 }
-pack_variant avx2   "${VARIANT_AVX2:-/home/user/agentos/llama.cpp/build-avx2/bin}"
-pack_variant avx512 "${VARIANT_AVX512:-/home/user/agentos/llama.cpp/build-avx512/bin}"
+pack_variant avx2   "${VARIANT_AVX2:-$AGO_ROOT/llama.cpp/build-avx2/bin}"
+pack_variant avx512 "${VARIANT_AVX512:-$AGO_ROOT/llama.cpp/build-avx512/bin}"
 # arm64 侧：SVE 变体（第五十七轮）。NEON 是所有 arm64 的基线，所以没有单独的 neon 目录。
-pack_variant sve    "${VARIANT_SVE:-/home/user/agentos/llama.cpp/build-arm64-sve/bin}"
+pack_variant sve    "${VARIANT_SVE:-$AGO_ROOT/llama.cpp/build-arm64-sve/bin}"
 
 # 2b) TLS 下载工具：https 上的 GGUF（HF 等）只能靠有 TLS 栈的客户端拉。
 #     镜像自带的 busybox 1.30.1 wget 实测在 guest 里必 SIGSEGV（账本 E65），
@@ -112,7 +113,7 @@ fi
 # 2c) SSH 客户端：AgentOS 只有对话框，运维通道只能靠自己带（镜像里没有 openssh）。
 #     dropbear 的 dbclient/scp 是静态 musl 版本，放进 bin 后 /sh ssh <host> 就能用。
 #     二进制按宿主架构取；交叉场景（arm64 payload）由调用方用 SSH_BIN_DIR 指定。
-SSH_BIN_DIR=${SSH_BIN_DIR:-/home/user/agentos/dropbear/build-x86}
+SSH_BIN_DIR=${SSH_BIN_DIR:-$AGO_ROOT/dropbear/build-x86}
 if [ -x "$SSH_BIN_DIR/dbclient" ]; then
     install -m 755 "$SSH_BIN_DIR/dbclient" "$OUT/bin/ssh"
     [ -x "$SSH_BIN_DIR/scp" ] && install -m 755 "$SSH_BIN_DIR/scp" "$OUT/bin/scp"
@@ -125,7 +126,7 @@ fi
 #     dropbear 服务端是静态的；主机密钥在构建期生成（squashfs 只读，运行时 -R 生成不了）。
 #     授权公钥不再预置：安装器按用户输入/URL 注入到目标盘 p1，首启复制到
 #     /root/.ssh/authorized_keys；预制的 raw/qcow2 里没有固定公钥。
-SSH_KEYDIR=${SSH_KEYDIR:-/home/user/agentos/keys}
+SSH_KEYDIR=${SSH_KEYDIR:-$AGO_ROOT/keys}
 if [ -x "$SSH_BIN_DIR/dropbear" ]; then
     install -m 755 "$SSH_BIN_DIR/dropbear" "$OUT/bin/dropbear"
     mkdir -p "$OUT/share/ssh"

@@ -13,13 +13,14 @@
 #   BOOTX64.EFI GRUB EFI（同一套 config）
 set -euo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd)
+AGO_ROOT=${AGO_ROOT:-/home/user/agentos}
 ARCH=${ARCH:-x86_64}
 case "$ARCH" in
   x86_64)  KREL_DEF=6.1.0-50-amd64; EFI_NAME=BOOTX64.EFI;  EFI_FMT=x86_64-efi; ;;
   aarch64) KREL_DEF=6.1.0-50-arm64; EFI_NAME=BOOTAA64.EFI; EFI_FMT=arm64-efi; ;;
   *) echo "不支持的 ARCH=$ARCH"; exit 1;;
 esac
-KERNEL=${KERNEL:-/home/user/agentos/rootfs/boot/vmlinuz-$KREL_DEF}
+KERNEL=${KERNEL:-$AGO_ROOT/rootfs/boot/vmlinuz-$KREL_DEF}
 INITRD=${INITRD:-$(ls $SRC/build/install/initramfs-root.cpio.zst 2>/dev/null || echo $SRC/build/install/initramfs-root.cpio.gz)}   # 磁盘形态只放引导件（05c），不再塞模型
 OUTDIR=${OUTDIR:-$SRC/build/install}
 P1_MB=${P1_MB:-64}           # 只放引导件：内核 8MB + initrd 十几 MB + GRUB 模块；系统本体在 p2（09）

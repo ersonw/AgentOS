@@ -22,13 +22,24 @@ font/      生成产物（不入库）
 
 ## 构建
 
+干净 checkout 的源码编译（只依赖 `build-essential`）：
+
 ```bash
-make font        # 生成位图字体（需 DejaVuSansMono + 文鼎 gbsn00lp）
-make ime         # 生成拼音表（418 音节 / 4632 字）
-make demo        # 无头渲染一帧 → build/ui.png
-make abi         # 越权 50 例 + 审计重放（验收口径见 docs/PRODUCT_REQUIREMENTS_LEDGER.md）
-make init        # PID1
+bash scripts/build-check.sh   # make init + make abi + make test + arm64 交叉编译（若装了交叉编译器）
 ```
+
+分步等价命令：
+
+```bash
+make init        # PID1 + 静态 TUI
+make abi         # 越权 50 例 + 审计重放（验收口径见 docs/PRODUCT_REQUIREMENTS_LEDGER.md）
+make test        # 非 PID1 冒烟
+make demo        # 可选：无头渲染一帧 → build/ui.png（需要 font/ 产物与 ImageMagick）
+```
+
+字体和拼音表已经随仓库提供，不再要求新环境先装 TTF 字体。完整镜像需要的引擎、
+dropbear、arm64 sysroot、CustomBrowser `.run` 等第三方输入，以及 `AGO_ROOT` 的用法，
+见 [`docs/BUILDING.md`](docs/BUILDING.md)。
 
 ## 装机
 
@@ -117,8 +128,12 @@ GGUF + squashfs-gzip，已接近熵极限，再上更强的算法只是烧 CPU �
 
 仓库自带 `vendor/kernel/`（vmlinuz + 51 个 .ko + modules.dep + 静态 busybox，约 19MB），
 所以 CI 不需要 Debian rootfs 也能复现同一套 initrd；`scripts/ci-inputs.sh` 负责把它摆成
-脚本期望的 `/home/user/agentos` 布局。引擎按 `LLAMA_TAG` 从 llama.cpp 源码构建
+`AGO_ROOT`（默认 `/home/user/agentos`）布局。主线构建脚本都接受该变量，换 home 目录时
+`export AGO_ROOT="$HOME/agentos"` 即可，不必改脚本。引擎按 `LLAMA_TAG` 从 llama.cpp 源码构建
 （`GGML_NATIVE=OFF`，可移植基线）。
+
+`.github/workflows/build.yml` 只做干净 checkout 的源码编译检查，不依赖密钥、不构建镜像、
+不发布资产；完整镜像仍按 `docs/BUILDING.md` 的输入清单执行。
 
 镜像默认**不携带 GGUF**：`scripts/09-rootfs-squashfs.sh` 的 `BUNDLE_MODEL` 默认为 0，
 `/models` 保持为空，ISO/p2 不再为默认模型多背 1.1 GB。安装完成后的首次启动会提示

@@ -8,7 +8,8 @@
 #
 # 产出：/home/user/agentos/arm64/e2fs/{sbin/mke2fs,sbin/resize2fs,lib/*.so*}
 set -euo pipefail
-DEST=${DEST:-/home/user/agentos/arm64/e2fs}
+AGO_ROOT=${AGO_ROOT:-/home/user/agentos}
+DEST=${DEST:-$AGO_ROOT/arm64/e2fs}
 BASE=${BASE:-https://deb.debian.org/debian/dists/bookworm/main/binary-arm64}
 IDX=${IDX:-/tmp/ago-pkgs-arm64.gz}
 PKGS=${PKGS:-e2fsprogs libext2fs2 libcom-err2 libblkid1 libuuid1}

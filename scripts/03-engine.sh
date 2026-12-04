@@ -15,9 +15,10 @@
 set -euo pipefail
 
 VAR=${1:-base}
-SRC=${2:-/home/user/agentos/llama.cpp}
+AGO_ROOT=${AGO_ROOT:-/home/user/agentos}
+SRC=${2:-$AGO_ROOT/llama.cpp}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-OUTDIR=${OUTDIR:-/home/user/agentos/rootfs/opt/agentos/lib/backends}
+OUTDIR=${OUTDIR:-$AGO_ROOT/rootfs/opt/agentos/lib/backends}
 
 case "$VAR" in
   # 基线必须真的"基线"：GGML_BMI2 默认 ON，会往 ggml_graph_plan 里塞 shlx/bzhi，

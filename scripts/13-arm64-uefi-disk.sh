@@ -32,6 +32,7 @@ dd_sect() {  # $1=源 $2=目标 $3=目标内偏移(扇区)
   fi
 }
 SRC=$(cd "$(dirname "$0")/.." && pwd)
+AGO_ROOT=${AGO_ROOT:-/home/user/agentos}
 OUT=${OUT:-$SRC/build/install-arm64}
 # 13 会在 espdir 子目录里执行 mcopy -i "$OUT/esp.img"；OUT 若是相对路径，
 # 子 shell 切换 cwd 后绝对路径就变成两层嵌套，mcopy 报 “Can't open ... No such file”。
@@ -39,10 +40,10 @@ OUT=${OUT:-$SRC/build/install-arm64}
 OUT=$(realpath -m "$OUT")
 mkdir -p "$OUT"
 KREL=${KREL:-6.1.0-50-arm64}
-K=${K:-/home/user/agentos/arm64/k/boot/vmlinuz-$KREL}
+K=${K:-$AGO_ROOT/arm64/k/boot/vmlinuz-$KREL}
 P2=${P2:-$OUT/p2.img}
 INITRD=${INITRD:-$OUT/initramfs-root.cpio.zst}
-MODDIR=${MODDIR:-/home/user/agentos/grub-arm64/usr/lib/grub/arm64-efi}
+MODDIR=${MODDIR:-$AGO_ROOT/grub-arm64/usr/lib/grub/arm64-efi}
 FW=${FW:-/usr/share/qemu-efi-aarch64/QEMU_EFI.fd}
 ESP_MB=${ESP_MB:-64}
 P2_MB_MAX=${P2_MB_MAX:-$(( (600 - 65) ))}
