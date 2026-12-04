@@ -221,10 +221,10 @@ sudo chown "$(id -u):$(id -g)" "$OUT"
 # （grep -q 命中即退出 → 上游 SIGPIPE → 整条管道非 0），实测会让"装配校验"误报缺 agent-init。
 SLIST=/tmp/.ago-sqlist
 unsquashfs -l "$OUT" > "$SLIST"
-for chk in opt/agentos/bin/agent-init opt/agentos/bin/llama-server etc/shadow; do
+for chk in opt/agentos/bin/agent-init opt/agentos/bin/llama-server opt/agentos/bin/cbmcpd etc/shadow; do
   grep -q "squashfs-root/$chk" "$SLIST" || { echo "!! p2.img 缺 /$chk（mksquashfs 权限问题？）" >&2; exit 1; }
 done
-echo "  装配校验 ok：/init、llama-server、/etc/shadow 都在镜像里（无固定 authorized_keys）"
+echo "  装配校验 ok：/init、llama-server、cbmcpd、/etc/shadow 都在镜像里（无固定 authorized_keys）"
 # 补齐到 1MB 整数倍：squashfs 只按 bytes_used 读数据，尾部填充无副作用；
 # 而分区大小由镜像文件长度算出来，两边都对齐 1MB 才不会出现"镜像比分区大 4KB"→mount EINVAL（账本 E51）
 SZ=$(stat -c%s "$OUT"); PAD=$(( (SZ + 1048576 - 1) / 1048576 * 1048576 ))

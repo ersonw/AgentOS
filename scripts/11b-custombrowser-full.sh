@@ -18,6 +18,21 @@ case "$ARCH" in
   aarch64|arm64)    CB_ARCH=arm64 ;;
   *) echo "11b-custombrowser: 不支持的架构 $ARCH"; exit 1 ;;
 esac
+# cbmcpd：/mcp 的 HTTP -> stdio 网关。它的二进制与浏览器本体分开装，
+# 即使本次没有 CustomBrowser .run，也不能把已经放进 payload 的 cbmcpd 弄丢。
+CBMCPD_ARCH=$([ "$CB_ARCH" = x64 ] && echo x86_64 || echo aarch64)
+CBMCPD_SRC=${CBMCPD_SRC:-$SRC/vendor/cbmcpd/cbmcpd-$CBMCPD_ARCH}
+if [ ! -x "$CBMCPD_SRC" ]; then
+    echo "11b-custombrowser: 缺 $CBMCPD_SRC（cbmcpd $CBMCPD_ARCH），拒绝出镜像" >&2
+    exit 1
+fi
+file "$CBMCPD_SRC" | grep -q "$([ "$CBMCPD_ARCH" = x86_64 ] && echo x86-64 || echo aarch64)" || {
+    echo "11b-custombrowser: $CBMCPD_SRC 不是 $CBMCPD_ARCH ELF" >&2; exit 1; }
+if [ -n "${OUT:-}" ]; then
+    mkdir -p "$OUT/bin"
+    install -m 755 "$CBMCPD_SRC" "$OUT/bin/cbmcpd"
+    echo "11b-custombrowser: cbmcpd $(stat -c%s "$OUT/bin/cbmcpd") B（$CBMCPD_ARCH）"
+fi
 RUN=${CB_RUN:-$SRC/build/custombrowser-in/CustomBrowser-linux-$CB_ARCH.run}
 if [ ! -f "$RUN" ]; then
     echo "11b-custombrowser: 没有 $RUN，跳过（本次镜像不含浏览器本体）"

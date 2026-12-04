@@ -31,9 +31,33 @@ static const char *conf(void)
     return p;
 }
 
+/* 镜像首启默认带一个 cbmcpd 的 HTTP 服务端：/mcp 不能是空列表。
+ * 只在配置里完全没有 cb 时追加；用户已有同名项（包括旧 stdio 行）不动，
+ * 避免把用户的显式配置悄悄改掉。写失败只记日志，不阻断启动。 */
+static void mcp_seed_default(void)
+{
+    const char *p = conf();
+    FILE *f = fopen(p, "a+");
+    if (!f) { logline("mcp: 首启默认配置写不了 %s", p); return; }
+    char line[700];
+    int found = 0;
+    rewind(f);
+    while (fgets(line, sizeof(line), f)) {
+        char name[64] = "";
+        if (sscanf(line, "%63[^\t]", name) == 1 && !strcmp(name, "cb")) { found = 1; break; }
+    }
+    if (!found) {
+        fprintf(f, "cb\thttp\thttp://127.0.0.1:9333/mcp\t\n");
+        fflush(f);
+        logline("mcp: 首启已写入默认服务端 cb http://127.0.0.1:9333/mcp");
+    }
+    fclose(f);
+}
+
 int mcp_init(void)
 {
     g_n = 0;
+    mcp_seed_default();
     FILE *f = fopen(conf(), "r");
     if (!f) return 0;
     char line[700];

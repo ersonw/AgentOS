@@ -1822,6 +1822,52 @@ static void sshd_spawn(void)
     logline("sshd: dropbear pid=%d 监听 0.0.0.0:22（密码+公钥）", (int)p);
 }
 
+/* cbmcpd：CustomBrowser 的 MCP HTTP 网关，PID1 启动链里常驻。
+ * 它只监听 127.0.0.1:9333，真正的浏览器子进程由它按需拉起；
+ * /mcp 的默认行在 mcp.c 首启时写入，不在这里碰用户配置。
+ * 日志落 /var/agent/cbmcpd.log（p3 可写、重启还在）。 */
+static pid_t cbmcpd_launch(void)
+{
+    pid_t p = fork();
+    if (p == 0) {
+        setsid();
+        int f = open("/var/agent/cbmcpd.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
+        mkdir("/var/agent/cbhome", 0755);
+        setenv("HOME", "/var/agent/cbhome", 1);
+        setenv("CUSTOMBROWSER_DATA_DIR", "/var/agent/cbhome/.local/share/CustomBrowser", 1);
+        setenv("CUSTOMBROWSER_MCP_ENDPOINT",
+               "/var/agent/cbhome/.local/share/CustomBrowser/custombrowser.sock", 1);
+        {
+            const char *old = getenv("LD_LIBRARY_PATH");
+            char lp[1024];
+            snprintf(lp, sizeof(lp), "/opt/agentos/lib/custombrowser:/opt/agentos/custombrowser/lib%s%s",
+                     old && *old ? ":" : "", old && *old ? old : "");
+            setenv("LD_LIBRARY_PATH", lp, 1);
+        }
+        execl("/opt/agentos/bin/cbmcpd", "cbmcpd", (char *)NULL);
+        _exit(127);
+    }
+    return p;
+}
+
+static void cbmcpd_spawn(void)
+{
+    const char *bin = "/opt/agentos/bin/cbmcpd";
+    if (getenv("AGO_NO_CBMCPD")) { logline("cbmcpd: AGO_NO_CBMCPD 已设，跳过"); return; }
+    if (access(bin, X_OK) != 0) { logline("cbmcpd: 缺 %s，/mcp 默认服务端不可用", bin); return; }
+    mkdir("/var/agent", 0755);
+    pid_t p = cbmcpd_launch();
+    if (p <= 0) { logline("cbmcpd: fork 失败 errno=%d", errno); return; }
+    usleep(250 * 1000);
+    int st = 0;
+    if (waitpid(p, &st, WNOHANG) == p) {
+        logline("cbmcpd: 启动后退出 status=%d（看 /var/agent/cbmcpd.log）", st);
+        return;
+    }
+    logline("cbmcpd: pid=%d 监听 127.0.0.1:9333/mcp（日志 /var/agent/cbmcpd.log）", (int)p);
+}
+
 /* 定时任务到点就真的跑一轮：当成一条用户输入走同一条 dispatch，
  * 这样 /timer /every 触发的东西和用户敲进去的完全一样，不存在两套语义。 */
 static int sched_tick(ui_state_t *s, fb_t *fb, text_t *tx, int have_font)
@@ -5055,6 +5101,7 @@ int main(int argc, char **argv)
      * 早先放在 net 段（~3.3s）时 p3 还没挂（~7.1s），日志要么写只读 squashfs 失败、
      * 要么写进内存，事后没法取证。 */
     if (is_pid1) sshd_spawn();
+    if (is_pid1) cbmcpd_spawn();
     /* 测试/容器模式：没有 PID1 也允许起 TUI socket，方便在 chroot/QEMU 外复现 SSH 对话。
      * 生产路径仍然只在 PID1 启动，避免两个实例抢 /var/agent/tui.sock。 */
     if (is_pid1 || getenv("AGO_TUI_SERVER")) tui_server_start();
