@@ -466,14 +466,53 @@ E315 补齐 `AGO_INSTALL_REBOOT=0` 的另一个分支：目标盘已经装过 Ag
   `build/e315-evidence/x86-rc2-baseline.log`、`x86-rc2-fixed.log`、
   `x86-rc2-ssh.out`、`arm64-rc2-fixed.log`、`arm64-rc2-ssh.out`。未 push、未发版。
 
+E316 把浏览器后端真正接进 AgentOS 的启动链。E315 之后 guest 里
+`cbmcpd` 能在开机时监听 `/mcp`，但 `workspace_*` / `browser_*` 真正要连的
+`custombrowser` 控制 socket 没有进程，调用会 `isError`。原厂
+`custombrowser-headless` 又把数据目录写死在只读的 `/root/.local/share/CustomBrowser`，
+且依赖 guest 里不存在的 `xvfb-run`（rc=127），所以不能直接照搬。
+- `scripts/cb-agentos.sh`：只要 `/var/agent` 存在，就把 `HOME` 固定到
+  `/var/agent/cbhome`，并导出 `CUSTOMBROWSER_DATA_DIR`；`cb serve` 不再经过
+  `custombrowser-headless`，改为直接 `setsid custombrowser`，由脚本自己拉
+  `/opt/agentos/bin/Xvfb`，不再要求 `xvfb-run`。
+- `cb serve` 启动前先做 health 探测：旧 socket 存在但 health 不通时先删
+  `custombrowser.sock`/`.rpc`，不再把上一轮遗留 socket 当成“backend started”；
+  启动循环也改为“socket 存在且 health 通”才算成功。
+- profile key 只有 43 B 时正常；若上一轮硬断电留下 0 B key，
+  `custombrowser` 会报 `database key must decode to 32 bytes`。`cmd_serve`
+  检测到 key 小于 43 B 时，把整个 profile 备份到
+  `CustomBrowser.broken-<时间戳>`，重新 `-init`，并在初始化和后端 health
+  通过后各 `sync` 一次，避免刚格式化的 ext4 在硬断电后只留下空 key。
+- `src/init.c` 新增 `cb_serve_spawn()`：PID1 在 `sshd`、`cbmcpd` 之后启动
+  `cb serve`，日志落 `/var/agent/cbserve.log`，`HOME`/数据目录固定到
+  `/var/agent/cbhome`；缺 `cb`/`custombrowser`/`Xvfb` 时只记日志，不阻断启动；
+  `AGO_NO_CB_SERVE=1` 可关闭。
+- `scripts/09-rootfs-squashfs.sh` 把 `cb` 也加入 `/usr/bin`、`/bin` 软链；
+  新盘 shell 里 `cb health` 不再依赖 python3。
+
+x86 QEMU 实测（同一套新 ISO/新盘）：
+- 最终 ISO 全新安装 `build/e316-evidence/x86-final-install.log`：30,630 ms
+  `装机: 成功`，无重启切目标根；SSH `x86-final-install-ssh.out`：key 43 B、
+  `cb health` 200、`cbserve.log` 只有 `backend started` 和 health 200。
+  更早一版 `x86-install3.log` 的 30,751 ms 结果相同。
+- 随后**硬杀 QEMU** 冷启动同一张盘 `x86-final-coldboot.log`：key 仍为 43 B；
+  `x86-final-coldboot-ssh2.out` 显示只清理上一轮 stale socket，
+  `backend started`、health 200；`x86-cold4-mcp.out` 里 `mcp.tsv` 35 B、
+  `tools/list` 11,988 B、`workspace_list` 200/75 B（`[]`）；`/usr/bin/cb`
+  指向 `/opt/agentos/custombrowser/bin/cb`，`python3` 不存在。
+- 旧盘专门验证了 0 B key 的恢复：`x86-cold2-*` / `x86-cold3-*` 记录
+  `browser profile key invalid (0B)` 后备份并重初始化，health、MCP 均恢复。
+- 产物 sha256 在 `build/e316-evidence/SHA256SUMS.txt`（p2
+  `1166110e...`、initrd `48cfb070...`、ISO `7ff20191...`）。未 push、未发版。
+
 ### CustomBrowser（内置浏览器）
 
 x86_64 与 arm64 的 CustomBrowser 安装包（用户上传的 `CustomBrowser-linux-*.run`）由
 `scripts/11b-custombrowser-full.sh` 解包，铺到 payload 的 `custombrowser/`，再由
 `scripts/09-rootfs-squashfs.sh` 装进只读根 `/opt/agentos/custombrowser`；`/usr/bin` 和
-`/bin` 下的 `custombrowser`、`custombrowser-headless` 是指向该目录的软链。arm64 的系统
-运行时由 `scripts/11c-arm64-browser-deps.sh` 从真实 arm64 Ubuntu rootfs 收集，避免“文件
-在、CEF 起不来”。
+`/bin` 下的 `custombrowser`、`custombrowser-headless`、`cb` 是指向该目录的软链。arm64 的
+系统运行时由 `scripts/11c-arm64-browser-deps.sh` 从真实 arm64 Ubuntu rootfs 收集，避免
+“文件在、CEF 起不来”。
 
 浏览器配置和缓存必须落可写数据盘：`agent-cefclient` 包装器默认把 `HOME` 指向
 `/var/agent/cbhome`，并给 CEF 一个私有 Xvfb（`/opt/agentos/bin/Xvfb`）和 headless 参数；
@@ -483,7 +522,8 @@ x86_64 与 arm64 的 CustomBrowser 安装包（用户上传的 `CustomBrowser-li
 E302 起 `/sh cb` 不再依赖 python3：`scripts/11b-custombrowser-full.sh` 会把
 `scripts/cb-agentos.sh` 装成 `custombrowser/bin/cb`，并把静态 `jq` 1.7.1 放到
 `/opt/agentos/bin/jq`。`cb` 的默认数据目录是 `/var/agent/cbhome/.local/share/CustomBrowser`，
-HOME 不可写时自动回退；`cb serve` 用 BusyBox 自带的 `setsid` 脱离 TUI 会话。常用命令：
+只要 `/var/agent` 存在就把 HOME 固定到 `/var/agent/cbhome`；`cb serve` 用 BusyBox 自带的
+`setsid` 脱离 TUI 会话，自己拉 Xvfb，不再依赖 `custombrowser-headless` 或 `xvfb-run`。常用命令：
 
 ```sh
 /sh cb
