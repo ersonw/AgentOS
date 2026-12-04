@@ -184,16 +184,16 @@ Google 验收的 `/sorry/index` 是出口 IP 信誉拦截，不是 CEF 渲染缺
 
 | 资产 | 字节 |
 |---|---|
-| `AgentOS-v1.0.0-x86_64-install.iso` | 412,528,640 |
-| `AgentOS-v1.0.0-x86_64-install.iso.zst` | 370,459,624 |
-| `AgentOS-v1.0.0-x86_64.img.gz` | 346,319,937（解压 8.0 GiB） |
-| `AgentOS-v1.0.0-x86_64.qcow2` | 341,180,416 |
-| `AgentOS-v1.0.0-x86_64-root.squashfs` | 298,844,160 |
-| `AgentOS-v1.0.0-aarch64-install.iso` | 545,492,992 |
-| `AgentOS-v1.0.0-aarch64-install.iso.zst` | 400,217,083 |
-| `AgentOS-v1.0.0-aarch64.img.gz` | 350,823,609（解压 1.87 GiB） |
-| `AgentOS-v1.0.0-aarch64.qcow2` | 352,976,896 |
-| `AgentOS-v1.0.0-aarch64-root.squashfs` | 329,252,864 |
+| `AgentOS-v1.0.0-x86_64-install.iso` | 472,299,520 |
+| `AgentOS-v1.0.0-x86_64-install.iso.zst` | 430,120,965 |
+| `AgentOS-v1.0.0-x86_64.img.gz` | 406,096,733（解压 8.0 GiB） |
+| `AgentOS-v1.0.0-x86_64.qcow2` | 401,276,928 |
+| `AgentOS-v1.0.0-x86_64-root.squashfs` | 358,612,992 |
+| `AgentOS-v1.0.0-aarch64-install.iso` | 518,033,408 |
+| `AgentOS-v1.0.0-aarch64-install.iso.zst` | 376,458,636 |
+| `AgentOS-v1.0.0-aarch64.img.gz` | 360,443,788（解压 1.87 GiB） |
+| `AgentOS-v1.0.0-aarch64.qcow2` | 362,610,688 |
+| `AgentOS-v1.0.0-aarch64-root.squashfs` | 339,738,624 |
 
 从 Release 拉回 `*.img.gz` → `gzip -t` 校验 → `gzip -dc \| cp --sparse=always`（或直接 dd）→
 QEMU 直接启动到 `interactive ready`，`/var/agent` 落盘、审计链写入正常。
