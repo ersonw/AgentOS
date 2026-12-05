@@ -254,7 +254,9 @@ static int session(srv_t *s, const char *tool, const char *args, char *out, size
 {
     conn_t c;
     if (conn_open(s, &c) != 0) { logline("mcp: 起不来 %s", s->target); return -1; }
-    char line[8192];
+    /* 与 mcp_http.c 的 MAX_PAYLOAD 对齐：stdio 服务端的 tools/list 也可能
+     * 超过 8 KB，旧缓冲会把后半段工具名静默吃掉。 */
+    static char line[32768];
     send_line(&c, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"AgentOS\",\"version\":\"" AGENTOS_VERSION "\"}}}");
     if (read_line(&c, line, sizeof(line), 15000) != 0) { logline("mcp: initialize 无响应"); conn_close(&c); return -1; }
     logline("mcp: initialize ok %.120s", line);

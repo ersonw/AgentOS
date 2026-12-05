@@ -372,6 +372,23 @@ E322 修复命令候选的两个交互缺陷。其一，↑/↓ 选好命令后�
 `build/e322-evidence-arm64/`）。arm64 全程 TCG 模拟、回屏比 x86 慢，断言脚本的固定等待会读到
 上一帧，改成“连续 1.2 s 无新字节才算画完”后 10/10 通过，不是产品差异。
 
+E323 装用户提供的新 CustomBrowser 双架构包并修 `/mcp tools` 截断。新包
+（x64 sha256 `675ce061…c267b`、arm64 `21faa013…00fec`，2026-12-05 构建）与 E320
+相比 `cefclient`/`libcef.so` 字节相同，变化在启动器与 `custombrowser-headless`
+（web 控制台默认监听改成 `0.0.0.0:6081`）；两包经 `11b` 分别铺进 x86 与 arm64 的
+payload，镜像从首启就直接带浏览器，不再需要数据盘补装。同时修 `src/mcp_http.c`
+的 `tools/list` 缓冲：旧代码用 8 KB 栈缓冲装回包，cb 的 20 个工具实测 11,988 B，
+第 15 个起被静默截断，`/mcp tools cb` 只显示 14 个，`browser_screenshot`、
+`cdp_command` 都看不到；现在 `MAX_PAYLOAD=32768`，stdio 分支也一并对齐。x86_64 与
+aarch64 live ISO 实测：`mcp.tsv` 首启默认 `cb<TAB>http<TAB>http://127.0.0.1:9333/mcp`，
+`cbmcpd`/`cbserve` 开机自启、`cb health` 200；MCP `initialize` 200/335 B、
+`tools/list` 200/11,988 B/20 个工具，`/mcp tools cb` 完整显示 20 个；`cb create` +
+`CUSTOMBROWSER_CDP_PORT=9222 cb start` 后 CDP `/json/list` 标题正确，`/cdp shot`
+返回 800×522 RGB PNG（x86 11,498 B、arm64 11,308 B），白底、标题与色块均可见；
+MCP `browser_screenshot` 同样落盘 PNG。E322 的 Tab/回填四条断言在双架构复跑通过。
+（首次用无背景色页面截图会得到 RGBA、RGB 全 0 的透明位图，验收页显式给
+`body{background:#fff}` 即可，属 CEF 位图语义而非渲染失败。）
+
 E308 修复安装介质构建链。`05c-root-initrd.sh` 过去只接受 `1f8b0800` 作为 gzip 魔数，
 但它自己用 `gzip -c` 生成的头是 `1f8b0808`（FNAME 标志），合法的 `.gz` initrd 会被
 当场拒绝；同时 `05c` 有 zstd 时默认写 `.zst`，而 `release.yml` 与 README 又固定找

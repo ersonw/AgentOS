@@ -17,6 +17,11 @@
 
 #define CURL_BIN "/opt/agentos/bin/curl"
 #define MAX_BODY 65536
+/* tools/list 的 JSON 会随工具数增长：cb 的 20 个工具实测 11,988 字节，
+ * 旧代码用 8 KB 栈缓冲装 payload，第 15 个工具起被静默截掉，
+ * `/mcp tools cb` 只显示 14 个（browser_screenshot/cdp_command 都看不到）。
+ * 32 KB 覆盖这个量级，仍远小于 MAX_BODY。 */
+#define MAX_PAYLOAD 32768
 
 static const char *curl_path(void)
 {
@@ -219,7 +224,7 @@ static int session(const char *url, const char *keyfile, const char *tool,
 {
     char body[MAX_BODY], headers[4096], session[256] = "", proto[64] = "";
     int st = 0;
-    char payload[8192];
+    static char payload[MAX_PAYLOAD];   /* 32 KB：tools/list 全量，避免静默截断 */
     const char *versions[] = { "2025-06-18", "2024-11-05" };
     int init_ok = 0;
     for (int vi = 0; vi < 2 && !init_ok; vi++) {
