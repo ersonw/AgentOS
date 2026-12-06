@@ -428,6 +428,13 @@ E326 让 `cb web` 真正能远程打开。过去 `cb serve` 把 web 控制台绑
 另：根文件系统是只读 squashfs，`custombrowser-uninstall` 只能停进程、清数据目录，
 删不掉 `/opt` 下的文件；换新包仍要重新构建镜像。
 
+E327 换装 2026-12-07 的新包。x64 225,725,934 B（sha256 `d535af7a…`）、
+arm64 224,155,718 B（`c7b1f4b0…`），CEF 156.0.8078.100，`libcef.so`
+482,748,568/488,536,680 B，比 E325 包小约 100M。`11b` 仍按 `--disable-gui`
+清单装，payload 539M/557M，x86 ISO 424M、arm64 ISO 468M。QEMU 双架构实测：
+`cb health` ok、`listen=[::]:6081`、带 token 200/189,086 B、无 token 403、
+MCP 21 工具/14,600 B；`file://` 页面经 MCP 截图 800×522 正常出图。
+
 E308 修复安装介质构建链。`05c-root-initrd.sh` 过去只接受 `1f8b0800` 作为 gzip 魔数，
 但它自己用 `gzip -c` 生成的头是 `1f8b0808`（FNAME 标志），合法的 `.gz` initrd 会被
 当场拒绝；同时 `05c` 有 zstd 时默认写 `.zst`，而 `release.yml` 与 README 又固定找
