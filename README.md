@@ -389,6 +389,15 @@ MCP `browser_screenshot` 同样落盘 PNG。E322 的 Tab/回填四条断言在�
 （首次用无背景色页面截图会得到 RGBA、RGB 全 0 的透明位图，验收页显式给
 `body{background:#fff}` 即可，属 CEF 位图语义而非渲染失败。）
 
+E324 把 CB 卸载回“不含浏览器本体”的状态，准备换新版本：删掉
+`build/payload/custombrowser`（609M）与解包缓存 `build/custombrowser/{x64,arm64}`
+（1,235M），E323 的两个 `.run` 归档到 `build/custombrowser-in/archive-e323/`，
+`11b` 现在打印“没有 …CustomBrowser-linux-x64.run，跳过”（rc=0），
+`09` 的 CB 装配段以 `[ -d "$PAYLOAD/custombrowser" ]` 为条件整段跳过；
+CEF 系统库 `payload/lib/custombrowser`（222M）、`payload/browser/xkb`、
+`cbmcpd`/`jq`/`agent-cefclient` 保留。新包到位后放回
+`build/custombrowser-in/CustomBrowser-linux-{x64,arm64}.run` 再一次性全量重建。
+
 E308 修复安装介质构建链。`05c-root-initrd.sh` 过去只接受 `1f8b0800` 作为 gzip 魔数，
 但它自己用 `gzip -c` 生成的头是 `1f8b0808`（FNAME 标志），合法的 `.gz` initrd 会被
 当场拒绝；同时 `05c` 有 zstd 时默认写 `.zst`，而 `release.yml` 与 README 又固定找
