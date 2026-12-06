@@ -425,6 +425,9 @@ E326 让 `cb web` 真正能远程打开。过去 `cb serve` 把 web 控制台绑
 注意变量必须先在本 shell 定好再传给 `custombrowser`，前置赋值不参与同一命令行
 的后续展开，且注释不能夹在续行赋值中间。
 
+另：根文件系统是只读 squashfs，`custombrowser-uninstall` 只能停进程、清数据目录，
+删不掉 `/opt` 下的文件；换新包仍要重新构建镜像。
+
 E308 修复安装介质构建链。`05c-root-initrd.sh` 过去只接受 `1f8b0800` 作为 gzip 魔数，
 但它自己用 `gzip -c` 生成的头是 `1f8b0808`（FNAME 标志），合法的 `.gz` initrd 会被
 当场拒绝；同时 `05c` 有 zstd 时默认写 `.zst`，而 `release.yml` 与 README 又固定找
