@@ -159,13 +159,18 @@ cmd_serve() {
   # BusyBox 有 setsid 没有 nohup；setsid 让后端脱离当前 SSH/TUI 会话。
   # 不再经过包自带的 custombrowser-headless：那个脚本内部写死 xvfb-run，
   # 而 AgentOS 的镜像里没有它；直接 exec custombrowser，由本脚本提供 DISPLAY。
+  # Web 控制台默认监听所有网卡，远程浏览器才能打开；端口固定 6081 便于放行/映射。
+  # 只要本机访问时可设 CUSTOMBROWSER_WEB_LISTEN=127.0.0.1:0 回到回环临时端口。
+  # 注意：前置赋值里的变量不会参与同一命令后续参数的展开（Bash/ash 都如此），
+  # 所以监听地址必须先在本 shell 里定好，再传给 custombrowser。
+  CUSTOMBROWSER_WEB_LISTEN="${CUSTOMBROWSER_WEB_LISTEN:-0.0.0.0:${CUSTOMBROWSER_WEB_PORT:-6081}}"
   CUSTOMBROWSER_CEFCLIENT="${CUSTOMBROWSER_CEFCLIENT:-$PREFIX/cef/cefclient}" \
   CUSTOMBROWSER_PREFIX="$PREFIX" \
   CUSTOMBROWSER_LAUNCH_MODE=windowed \
-  CUSTOMBROWSER_WEB_LISTEN="${CUSTOMBROWSER_WEB_LISTEN:-127.0.0.1:0}" \
+  CUSTOMBROWSER_WEB_LISTEN="$CUSTOMBROWSER_WEB_LISTEN" \
   CUSTOMBROWSER_WEB_READY_FILE="$WEB_READY" \
     setsid "$PREFIX/bin/custombrowser" -config "$CFG" -socket "$SOCK" \
-    -web-listen "${CUSTOMBROWSER_WEB_LISTEN:-127.0.0.1:0}" -web-ready-file "$WEB_READY" \
+    -web-listen "$CUSTOMBROWSER_WEB_LISTEN" -web-ready-file "$WEB_READY" \
     >"$log" 2>&1 &
   i=0
   while [ $i -lt 40 ]; do
@@ -249,12 +254,34 @@ cmd_cdp() {
   printf '\n'
 }
 
+# 0.0.0.0 的 ready-file URL 不能直接给远端用；换成这块机器对外的主 IPv4。
+cb_local_ip() {
+  for cmd in "ip -4 route get 1.1.1.1" "busybox ip -4 route get 1.1.1.1"; do
+    ip=$($cmd 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)
+    [ -n "$ip" ] && { printf '%s\n' "$ip"; return 0; }
+  done
+  ip=$(hostname -i 2>/dev/null | awk '{print $1}')
+  [ -n "$ip" ] && { printf '%s\n' "$ip"; return 0; }
+  return 1
+}
+
 cmd_web() {
   ensure_backend
   i=0
   while [ $i -lt 40 ]; do [ -s "$WEB_READY" ] && break; sleep 0.25; i=$((i + 1)); done
   [ -s "$WEB_READY" ] || die "web console is not ready: $WEB_READY"
-  "$JQ" -r '.url' "$WEB_READY"
+  url=$("$JQ" -r '.url' "$WEB_READY")
+  listen=$("$JQ" -r '.listen' "$WEB_READY")
+  case "$listen" in
+    0.0.0.0:*)
+      ip=$(cb_local_ip 2>/dev/null || true)
+      if [ -n "$ip" ]; then
+        printf '%s\n' "$url" | sed "s|//0\.0\.0\.0:|//$ip:|"
+        return 0
+      fi
+      ;;
+  esac
+  printf '%s\n' "$url"
 }
 
 cmd_view() {
@@ -264,6 +291,7 @@ cmd_view() {
   [ -s "$WEB_READY" ] || cmd_web >/dev/null || die "web console is not available"
   token=$("$JQ" -r '.token' "$WEB_READY")
   listen=$("$JQ" -r '.listen' "$WEB_READY")
+  case "$listen" in 0.0.0.0:*) listen="127.0.0.1:${listen#*:}";; esac
   [ -n "$token" ] && [ -n "$listen" ] || die "web console ready file incomplete"
   id=$(find_id "$name")
   [ -n "$id" ] || die "workspace not found: $name"

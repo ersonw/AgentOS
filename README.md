@@ -416,6 +416,15 @@ MCP `tools/list` 200/11,988 B/20 工具、`/cdp shot` 800×522 正常出图，MC
 的工作区打 `http://127.0.0.1` 会落到 Chrome 错误页（`file://` 正常，
 `network_mode` 只接受 `cbp/proxy/off`），要访问本机 HTTP 服务需建 proxy/cbp 工作区。
 
+E326 让 `cb web` 真正能远程打开。过去 `cb serve` 把 web 控制台绑在
+`127.0.0.1:0`（随机回环端口），`cb web` 给出的 URL 也只能本机用。现在默认
+监听 `0.0.0.0:${CUSTOMBROWSER_WEB_PORT:-6081}`，`web-console.json` 里带
+`url`/`urls`/`token`/`listen`，`cb web` 直接打印可用地址；`cb view` 内部
+访问 0.0.0.0 时改走 127.0.0.1。带 token 访问 200，不带 token 403。
+只想本机用时设 `CUSTOMBROWSER_WEB_LISTEN=127.0.0.1:0` 回到回环临时端口。
+注意变量必须先在本 shell 定好再传给 `custombrowser`，前置赋值不参与同一命令行
+的后续展开，且注释不能夹在续行赋值中间。
+
 E308 修复安装介质构建链。`05c-root-initrd.sh` 过去只接受 `1f8b0800` 作为 gzip 魔数，
 但它自己用 `gzip -c` 生成的头是 `1f8b0808`（FNAME 标志），合法的 `.gz` initrd 会被
 当场拒绝；同时 `05c` 有 zstd 时默认写 `.zst`，而 `release.yml` 与 README 又固定找
