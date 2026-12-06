@@ -402,10 +402,15 @@ E325 换装 CustomBrowser 1.0.0（GUI 包）。x64 包 323,444,042 B
 （sha256 `07d69cb1…d4bbaf`）、arm64 包 328,993,808 B（`875e1442…684db8`），
 落在 `build/custombrowser-in/new-20261206/`，用软链接回
 `CustomBrowser-linux-{x64,arm64}.run`；tar.gz 偏移仍是 1002，`11b` 原样可用。
-新包 payload 896M/976M（CEF 156.0.8078.129，`libcef.so` 675M/703M，另带
-Qt6 宿主与 swiftshader），x86 ISO 548M、arm64 ISO 599M。QEMU 双架构实测：
-`cb health` ok、首启 `/var/agent/mcp.tsv` 有默认 `cb`、MCP `tools/list`
-200/11,988 B/20 工具、`/cdp shot` 800×522 正常出图，MCP
+`11b` 按原厂 `install.sh --disable-gui` 的清单装：Go 后端、`cb`、
+`custombrowser-headless`、`custombrowser-remote`、卸载器与完整 CEF；
+GUI 包的 Qt6 宿主（`CustomBrowserQtHost`/`custombrowser-qt`/
+`CustomBrowserDeveloper`）和 `payload/lib` 下的 Qt/ICU 不装——guest 缺
+glvnd/xcb-cursor/xkbcommon-x11，Qt 宿主本来就起不来，embedded 工作区因此不可用，
+AgentOS 继续走 Xvfb + 外部 cefclient。装完 `payload/custombrowser` 821M/901M
+（CEF 156.0.8078.129，`libcef.so` 675M/703M），x86 ISO 519M、arm64 ISO 570M。
+QEMU 双架构实测：`cb health` ok、首启 `/var/agent/mcp.tsv` 有默认 `cb`、
+MCP `tools/list` 200/11,988 B/20 工具、`/cdp shot` 800×522 正常出图，MCP
 `browser_navigate`/`browser_screenshot` 也可用。
 注意新后端给 cefclient 加了 `--proxy-bypass-list=<-loopback>`，`network_mode=off`
 的工作区打 `http://127.0.0.1` 会落到 Chrome 错误页（`file://` 正常，

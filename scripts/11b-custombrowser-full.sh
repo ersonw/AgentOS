@@ -50,11 +50,24 @@ fi
 [ -x "$CACHE/payload/cef/cefclient" ] || { echo "11b-custombrowser: payload 缺 cefclient"; exit 1; }
 
 rm -rf "$OUT/custombrowser"
-mkdir -p "$OUT/custombrowser"
-cp -a "$CACHE/payload/." "$OUT/custombrowser/"
-# 浏览器本体带自己的 Qt/ICU 库，运行时不依赖宿主 Qt；CEF 仍用 11-browser-deps
-# 收进 /opt/agentos/lib/custombrowser 的 GTK/X11/NSS 闭包。
-chmod 755 "$OUT/custombrowser/bin/"* "$OUT/custombrowser/cef/cefclient" 2>/dev/null || true
+mkdir -p "$OUT/custombrowser/bin" "$OUT/custombrowser/cef" "$OUT/custombrowser/share/icons"
+# 按原厂 install.sh --disable-gui（= --headless）的清单装：Go 后端、cb、
+# headless 启动器、卸载器、remote 与完整 CEF。GUI 包里的 Qt 宿主
+# （CustomBrowserQtHost/custombrowser-qt/CustomBrowserDeveloper）和 payload/lib
+# 下的 Qt6/ICU 不装——AgentOS 是 Xvfb + 外部 cefclient 路线，Qt 宿主在
+# 无 glvnd/xcb-cursor/xkbcommon-x11 的 guest 里起不来，装进去只是白占 ~80M。
+for b in custombrowser custombrowser-headless custombrowser-uninstall custombrowser-remote; do
+    if [ -f "$CACHE/payload/bin/$b" ]; then
+        install -m 755 "$CACHE/payload/bin/$b" "$OUT/custombrowser/bin/$b"
+    fi
+done
+cp -a "$CACHE/payload/cef/." "$OUT/custombrowser/cef/"
+if [ -f "$CACHE/payload/share/icons/custombrowser.png" ]; then
+    install -m 644 "$CACHE/payload/share/icons/custombrowser.png" \
+        "$OUT/custombrowser/share/icons/custombrowser.png"
+fi
+# CEF 仍用 11-browser-deps 收进 /opt/agentos/lib/custombrowser 的 GTK/X11/NSS 闭包。
+chmod 755 "$OUT/custombrowser/cef/cefclient" 2>/dev/null || true
 # AgentOS 没有 python3；原厂 cb 的 JSON 片段改由静态 jq 承担。
 # jq 放在 payload/bin，09 会装到 /opt/agentos/bin/jq。
 JQ_ARCH=$([ "$CB_ARCH" = x64 ] && echo amd64 || echo arm64)
