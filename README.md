@@ -398,6 +398,19 @@ CEF 系统库 `payload/lib/custombrowser`（222M）、`payload/browser/xkb`、
 `cbmcpd`/`jq`/`agent-cefclient` 保留。新包到位后放回
 `build/custombrowser-in/CustomBrowser-linux-{x64,arm64}.run` 再一次性全量重建。
 
+E325 换装 CustomBrowser 1.0.0（GUI 包）。x64 包 323,444,042 B
+（sha256 `07d69cb1…d4bbaf`）、arm64 包 328,993,808 B（`875e1442…684db8`），
+落在 `build/custombrowser-in/new-20261206/`，用软链接回
+`CustomBrowser-linux-{x64,arm64}.run`；tar.gz 偏移仍是 1002，`11b` 原样可用。
+新包 payload 896M/976M（CEF 156.0.8078.129，`libcef.so` 675M/703M，另带
+Qt6 宿主与 swiftshader），x86 ISO 548M、arm64 ISO 599M。QEMU 双架构实测：
+`cb health` ok、首启 `/var/agent/mcp.tsv` 有默认 `cb`、MCP `tools/list`
+200/11,988 B/20 工具、`/cdp shot` 800×522 正常出图，MCP
+`browser_navigate`/`browser_screenshot` 也可用。
+注意新后端给 cefclient 加了 `--proxy-bypass-list=<-loopback>`，`network_mode=off`
+的工作区打 `http://127.0.0.1` 会落到 Chrome 错误页（`file://` 正常，
+`network_mode` 只接受 `cbp/proxy/off`），要访问本机 HTTP 服务需建 proxy/cbp 工作区。
+
 E308 修复安装介质构建链。`05c-root-initrd.sh` 过去只接受 `1f8b0800` 作为 gzip 魔数，
 但它自己用 `gzip -c` 生成的头是 `1f8b0808`（FNAME 标志），合法的 `.gz` initrd 会被
 当场拒绝；同时 `05c` 有 zstd 时默认写 `.zst`，而 `release.yml` 与 README 又固定找
