@@ -127,6 +127,25 @@ else
     echo "11-browser-deps: !! 宿主缺 DejaVuSans.ttf，CEF 页面将无字" >&2
     exit 1
 fi
+# E329：DejaVu 没有汉字，CEF 页面中文全是方框（QEMU 实测标题“中文渲染测试”
+# 显示成 6 个 □）。必须有第二份 CJK 回落字体；DroidSansFallbackFull 4.0MB、
+# 28,601 字形，体积最小且是简体优先，只覆盖 CJK 不覆盖拉丁，所以 DejaVu 仍要留。
+CJK_SRC=""
+for cand in \
+    /usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf \
+    /usr/share/fonts/truetype/droid/DroidSansFallback.ttf \
+    /usr/share/fonts/truetype/wqy/wqy-microhei.ttc \
+    /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc \
+    /usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf \
+    /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc; do
+    [ -f "$cand" ] && { CJK_SRC=$cand; break; }
+done
+[ -n "$CJK_SRC" ] || {
+    echo "11-browser-deps: !! 宿主缺 CJK 字体（apt install fonts-droid-fallback），中文会显示方框" >&2
+    exit 1
+}
+cp -Lf "$CJK_SRC" "$OUT/share/fonts/$(basename "$CJK_SRC")"
+echo "11-browser-deps: CJK 字体 $(basename "$CJK_SRC") ($(stat -c%s "$CJK_SRC") B)"
 
 # NSS 的 softokn/freebl 是 libnss3 运行时 dlopen 的，不会出现在 ldd 闭包里；
 # 真浏览器做 TLS 时会需要，按目录一并收进来（有就收，没有不硬造）。

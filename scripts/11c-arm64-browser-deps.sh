@@ -40,8 +40,25 @@ FONT_SRC="$ROOT/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 [ -f "$FONT_SRC" ] || { echo "11c-arm64-browser-deps: 缺 $FONT_SRC" >&2; exit 1; }
 mkdir -p "$OUT/share/fonts" "$OUT/share/fontconfig"
 cp -Lf "$FONT_SRC" "$OUT/share/fonts/DejaVuSans.ttf"
+# E329：DejaVu 没有汉字，CEF 页面中文会整段方框；补一份 CJK 回落字体。
+# 字体文件跨架构通用，直接取 amd64 构建机上的系统字体，不要求 arm64 rootfs 自带。
+CJK_SRC=""
+for cand in \
+    /usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf \
+    /usr/share/fonts/truetype/droid/DroidSansFallback.ttf \
+    /usr/share/fonts/truetype/wqy/wqy-microhei.ttc \
+    /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc \
+    /usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf \
+    /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc; do
+    [ -f "$cand" ] && { CJK_SRC=$cand; break; }
+done
+[ -n "$CJK_SRC" ] || {
+    echo "11c-arm64-browser-deps: !! 宿主缺 CJK 字体（apt install fonts-droid-fallback），中文会显示方框" >&2
+    exit 1
+}
+cp -Lf "$CJK_SRC" "$OUT/share/fonts/$(basename "$CJK_SRC")"
 install -m 644 "$SRC/scripts/agent-cef-fonts.conf" "$OUT/share/fontconfig/fonts.conf"
-echo "11c-arm64-browser-deps: 字体 DejaVuSans + fontconfig 最小配置"
+echo "11c-arm64-browser-deps: 字体 DejaVuSans + $(basename "$CJK_SRC") ($(stat -c%s "$CJK_SRC") B) + fontconfig 最小配置"
 copied=0
 resolve() {
   local n=$1 d

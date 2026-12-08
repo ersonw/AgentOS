@@ -444,6 +444,20 @@ AppleDouble `._*` 元数据，`11b` 拷完 cef 后按名字清掉，Linux 镜像
 QEMU 双架构实测同上：health ok、`[::]:6081`、带 token 200/189,086 B、
 无 token 403、MCP 21 工具/14,600 B，`file://` 截图 800×522 正常。
 
+E329 补齐 CEF 中文字库。镜像此前只把 `DejaVuSans.ttf` 铺进
+`/opt/agentos/share/fonts`，`agent-cef-fonts.conf` 也只 prefer DejaVu Sans；
+汉字没有字形，`cefclient` 打开中文页面全渲染成 □。现在
+`11-browser-deps.sh` / `11c-arm64-browser-deps.sh` 在 DejaVu 之后再拷
+`DroidSansFallbackFull.ttf`（4,033,420 B，28,601 字形），
+`agent-cef-fonts.conf` 把 Droid Sans Fallback 加进 sans-serif / Sans /
+system-ui 的 prefer 链并补 `lang=zh` 匹配；找不到 CJK 字体时构建直接失败。
+Droid 只有 CJK 字形、没有拉丁，两份必须同时在 `/opt/agentos/share/fonts`，
+只留一份另一类字会变方框。QEMU 双架构实测：`file://` 中文测试页
+（“中文渲染测试 / 你好，世界 / 简体字、标点、数字 ABC 123”）CDP 截图
+800×522，中英混排全部正常（修复前同一页中文全 □、截图 7,454 B，
+修复后 24,491 B）；`cb web` 带 token 仍 200/189,086 B。
+x86 ISO 690,450,432 B、arm64 752,914,432 B，p2 576,716,800 / 574,619,648 B。
+
 E308 修复安装介质构建链。`05c-root-initrd.sh` 过去只接受 `1f8b0800` 作为 gzip 魔数，
 但它自己用 `gzip -c` 生成的头是 `1f8b0808`（FNAME 标志），合法的 `.gz` initrd 会被
 当场拒绝；同时 `05c` 有 zstd 时默认写 `.zst`，而 `release.yml` 与 README 又固定找
