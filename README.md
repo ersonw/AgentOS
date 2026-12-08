@@ -435,6 +435,15 @@ arm64 224,155,718 B（`c7b1f4b0…`），CEF 156.0.8078.100，`libcef.so`
 `cb health` ok、`listen=[::]:6081`、带 token 200/189,086 B、无 token 403、
 MCP 21 工具/14,600 B；`file://` 页面经 MCP 截图 800×522 正常出图。
 
+E328 换装官方 release-v1.0.0 包。x64 462,861,831 B（sha256 `cd5bdbb7…`）、
+arm64 448,478,548 B（`47293274…`），后端与 CEF 版本都没变（156.0.8078.100），
+但这版 `libcef.so` 带调试信息（`with debug_info, not stripped`），
+1,945,630,504 / 2,114,372,896 B，payload 2.0G/2.2G（32 文件），比 E327 大一倍多；
+x86 ISO 688,353,280 B、arm64 750,817,280 B。另：这版 tar 里混进 macOS 的
+AppleDouble `._*` 元数据，`11b` 拷完 cef 后按名字清掉，Linux 镜像里不留。
+QEMU 双架构实测同上：health ok、`[::]:6081`、带 token 200/189,086 B、
+无 token 403、MCP 21 工具/14,600 B，`file://` 截图 800×522 正常。
+
 E308 修复安装介质构建链。`05c-root-initrd.sh` 过去只接受 `1f8b0800` 作为 gzip 魔数，
 但它自己用 `gzip -c` 生成的头是 `1f8b0808`（FNAME 标志），合法的 `.gz` initrd 会被
 当场拒绝；同时 `05c` 有 zstd 时默认写 `.zst`，而 `release.yml` 与 README 又固定找

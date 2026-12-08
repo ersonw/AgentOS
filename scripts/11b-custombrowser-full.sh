@@ -62,6 +62,8 @@ for b in custombrowser custombrowser-headless custombrowser-uninstall custombrow
     fi
 done
 cp -a "$CACHE/payload/cef/." "$OUT/custombrowser/cef/"
+# macOS 打包会把 AppleDouble 元数据（._*）塞进 tar；Linux 上没用，别装进镜像。
+find "$OUT/custombrowser" -type f -name '._*' -delete 2>/dev/null || true
 if [ -f "$CACHE/payload/share/icons/custombrowser.png" ]; then
     install -m 644 "$CACHE/payload/share/icons/custombrowser.png" \
         "$OUT/custombrowser/share/icons/custombrowser.png"
